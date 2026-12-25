@@ -1,0 +1,651 @@
+"""给 Agent 用的命令行。输出一行 JSON，被拒绝时退出码为 2，并说明缺什么和下一步。"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+from typing import Annotated, Optional
+from urllib.parse import quote
+
+import httpx
+import typer
+
+from . import workers
+from .config import APP_NAME, APP_VERSION, DATA, REPO_URL, URL, WEBSITE_URL, Refused
+
+
+class Cli(typer.Typer):
+    """入口。意外错误只输出一行，完整堆栈写入日志文件，不进入 Agent 的上下文。"""
+
+    def __call__(self, *args, **kwargs):
+        try:
+            return super().__call__(*args, **kwargs)
+        except Exception as e:
+            DATA.mkdir(parents=True, exist_ok=True)
+            with (DATA / "cli-errors.log").open("a") as f:
+                f.write(f"--- {time.strftime('%F %T')} {type(e).__name__}\n{traceback.format_exc()}\n")
+            print(json.dumps({"error": f"命令行内部错误：{type(e).__name__}", "log": str(DATA / "cli-errors.log")}, ensure_ascii=False))
+            sys.exit(1)
+
+
+app = Cli(no_args_is_help=True, add_completion=False, pretty_exceptions_enable=False, rich_markup_mode=None,
+          help="Gatehelm（闸舵）：AI 项目管理平台。不知道做什么时先运行 ap next。")
+WORKER = "AP_TOKEN_FILE" in os.environ
+TOKEN = Path(os.environ["AP_TOKEN_FILE"]) if WORKER else DATA / "token"
+Many = Optional[list[str]]
+Text = Optional[str]
+
+
+def out(data: dict, code: int = 0):
+    slim = {k: v for k, v in data.items() if v not in (None, [], "", {})}
+    print(json.dumps(slim, ensure_ascii=False, separators=(",", ":")))
+    raise typer.Exit(code)
+
+
+def _session_id() -> str:
+    return os.environ.get("AP_SESSION_ID") or os.environ.get("ORCA_TERMINAL_HANDLE") or f"tty-{os.getppid()}"
+
+
+def call(name: str, /, **args) -> dict:
+    try:
+        headers = {
+            "Authorization": f"Bearer {TOKEN.read_text()}",
+            "X-AP-Actor": quote(os.environ.get("AP_ACTOR", "主会话")),
+        }
+        if WORKER:
+            headers["X-AP-Worker"] = "1"
+        else:
+            headers["X-AP-Session"] = quote(_session_id())
+        r = httpx.post(f"{URL}/api/do/{name}", json={k: v for k, v in args.items() if v is not None}, timeout=310, trust_env=False, headers=headers)
+    except (httpx.ConnectError, FileNotFoundError):
+        out({"error": "平台服务没有运行", "next": "ap up"}, 3)
+    if r.status_code >= 400:
+        out(r.json() if "json" in r.headers.get("content-type", "") else {"error": f"服务出错 {r.status_code}", "next": f"看 {DATA / 'server.log'}"},
+            2 if r.status_code < 500 else 1)
+    return r.json()
+
+
+def alive() -> bool:
+    try:
+        return httpx.get(f"{URL}/api/health", timeout=2, trust_env=False).json().get("home") == str(DATA.parent)
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
+@app.command()
+def up():
+    """启动后台服务。已在运行时不重复启动。"""
+    if alive():
+        out({"ok": True, "url": URL, "existing": True})
+    DATA.mkdir(parents=True, exist_ok=True)
+    (DATA / "stopped").unlink(missing_ok=True)
+    env, saved = dict(os.environ), DATA / "path"
+    # 桌面 App 从系统启动，没有终端里的 PATH，沿用上次在终端启动时保存的
+    if "AP_FROM_APP" not in env:
+        saved.write_text(env.get("PATH", ""))
+    elif saved.exists():
+        env["PATH"] = saved.read_text()
+    # 服务长期运行，不能继承调用方沙箱的一次性临时目录（命令退出后即被清理）
+    from .pipeline import safe_tmpdir
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        env.pop(key, None)
+    env["TMPDIR"] = safe_tmpdir(None)
+    with (DATA / "server.log").open("ab") as f:
+        p = subprocess.Popen([sys.executable, "-P", "-m", "ap", "serve"], stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=True, env=env)
+    for _ in range(60):
+        if alive():
+            (DATA / "server.pid").write_text(str(p.pid))
+            out({"ok": True, "url": URL, "pid": p.pid})
+        if p.poll() is not None:
+            break
+        time.sleep(0.25)
+    out({"error": "启动失败", "next": f"看 {DATA / 'server.log'}"}, 1)
+
+
+@app.command()
+def down():
+    """停止后台服务，桌面 App 也不会再自动拉起。正在运行的流水线会在下次启动后继续。"""
+    if not alive():
+        out({"ok": True, "existing": True})
+    (DATA / "stopped").touch()
+    pid = httpx.get(f"{URL}/api/health", timeout=2, trust_env=False).json()["pid"]
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(60):
+        if not alive():
+            out({"ok": True})
+        time.sleep(0.25)
+    out({"error": "服务没有停下", "pid": pid}, 1)
+
+
+@app.command()
+def serve():
+    """在前台运行后台服务。"""
+    from .api import serve as run
+    run()
+
+
+@app.command("version")
+def version_cmd():
+    """当前版本、数据目录和官网。服务没有运行也能用。"""
+    out({"name": APP_NAME, "version": APP_VERSION, "home": str(DATA.parent), "website": WEBSITE_URL, "repo": REPO_URL})
+
+
+@app.command("clients")
+def clients_cmd():
+    """只读探测本机的 Agent 客户端。写入全局规则须由用户在看板里勾选。"""
+    from .clients import clients_overview
+    out(clients_overview())
+
+
+@app.command("install-cli")
+def install_cli_cmd(bin_dir: Annotated[Text, typer.Option("--bin-dir", help="安装目录，默认 ~/.local/bin")] = None):
+    """安装全局命令 ap 和 gatehelm。"""
+    from .clients import install_cli_shim
+    if WORKER:
+        out({"error": "Worker 不能安装全局命令"}, 2)
+    try:
+        out({"ok": True, **install_cli_shim(Path(bin_dir).expanduser().absolute() if bin_dir else None)})
+    except Refused as e:
+        out({"error": e.message, "missing": e.missing, "next": e.next}, 2)
+
+
+@app.command("next")
+def next_(project: Text = None):
+    """现在该做什么，最多 5 项。"""
+    out(call("next_steps", project=project))
+
+
+@app.command("import")
+def import_(path: str, id: Text = None, name: Text = None, prefix: Text = None):
+    """导入本地项目。只读原目录，平台另建副本。"""
+    out(call("project_add", path=os.path.abspath(os.path.expanduser(path)), id=id, name=name, prefix=prefix))
+
+
+@app.command()
+def trust(project: str, said: Annotated[Text, typer.Option("--quote", help="用户在对话中的原话")] = None):
+    """确认信任项目及其测试配置。"""
+    out(call("trust", project=project, quote=said))
+
+
+@app.command()
+def add(project: str, title: str, goal: str = "", non_goals: str = "", scope: Many = None, accept: Many = None,
+        risk: str = "medium", depends_on: Many = None,
+        topic: Annotated[Text, typer.Option(help="所属需求主题（Topic）编号，如 XY-T1")] = None,
+        standalone: Annotated[bool, typer.Option("--standalone", help="仅限紧急单点小修，不归属任何 Topic")] = False):
+    """新建任务。常规任务须绑定 --topic；--scope 和 --accept 可写多次。"""
+    out(call("task_add", project=project, title=title, goal=goal, non_goals=non_goals, scope=scope or [], accept=accept or [], risk=risk, depends_on=depends_on or [], topic=topic, standalone=standalone))
+
+
+@app.command()
+def edit(task: str, goal: Text = None, non_goals: Text = None, scope: Many = None, accept: Many = None, risk: Text = None,
+         topic: Annotated[Text, typer.Option(help="归属或变更需求主题编号")] = None):
+    """补充或修改任务要求（仅传 --topic 可随时整理历史任务归属）。"""
+    out(call("task_edit", task=task, goal=goal, non_goals=non_goals, scope=scope, accept=accept, risk=risk, topic=topic))
+
+
+@app.command()
+def amend(task: str, reason: Annotated[str, typer.Option(help="修订原因或依据")],
+          goal: Text = None, non_goals: Text = None, scope: Many = None, accept: Many = None,
+          note: Annotated[str, typer.Option(help="对 Worker 提问的裁决或补充说明")] = ""):
+    """在执行中/待审查/待验收阶段修订口径、安全扩权或落库裁决，保留审计日志并同步给后续 QA。"""
+    out(call("task_amend", task=task, reason=reason, goal=goal, non_goals=non_goals, scope=scope, accept=accept, note=note))
+
+
+@app.command()
+def show(task: str):
+    """任务摘要。"""
+    out(call("show", task=task))
+
+
+@app.command()
+def dispatch(task: str, agent: Annotated[Text, typer.Option(help="codex、claude 或 antigravity")] = None, model: Text = None, effort: Text = None,
+             auto: Annotated[bool, typer.Option("--auto", help="按当前额度池策略与异构规则自动选池和模型")] = False,
+             role: Annotated[str, typer.Option(help="角色偏好：general/backend/frontend/jobs/algo/qa")] = "general",
+             review: Annotated[bool, typer.Option("--review", help="派独立审查者")] = False,
+             manual: Annotated[bool, typer.Option("--manual", help="只建立工作目录，由当前会话自己做")] = False,
+             skip_quota: Annotated[Text, typer.Option(help="不检查额度，须填写用户同意的原话")] = None):
+    """检查条件、建立工作目录，并通过 Orca 启动 Worker。"""
+    if auto and agent:
+        out({"error": "--auto 与 --agent 不能同时使用"}, 2)
+    if not auto and not agent:
+        out({"error": "请指定 --agent，或加 --auto 自动选池"}, 2)
+    if review and manual:
+        out({"error": "审查须由独立的 Worker 完成，不能用 --manual"}, 2)
+    pool, route_reason = "", ""
+    eff_role = "qa" if review else role
+    if auto:
+        rec = call("route", task=task, review=review, role=eff_role, quota_pools=workers.pools())
+        agent = rec["agent"]
+        model = model or rec["model"]
+        effort = effort or rec["effort"]
+        pool = rec["pool"]
+        route_reason = rec["reason"]
+    elif not manual and not skip_quota:
+        qchk = call("check_quota_cmd", agent=agent, model=model or "", task=task, quota_pools=workers.pools())
+        if not qchk.get("ok"):
+            out({"error": f"没有派工：{qchk['error']}", "available": qchk.get("available", []),
+                 "next": "换一个 --agent 或 --model，或用 ap pool list 检查额度池"}, 2)
+        pool = qchk.get("pool", "")
+    who = {"tool": {"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity"}.get(agent, agent), "model": model or "默认",
+           "family": workers.model_family(agent, model or ""), "pool": pool, "effort": effort or "", "role": eff_role, "route_reason": route_reason}
+    r = call("dispatch_review" if review else "dispatch", task=task, **who)
+    if manual or r.get("existing"):
+        out(r)
+    info = call("prepare_worker", dispatch=r["dispatch"], quota_waived=skip_quota)
+    result, ref, detail = workers.launch(info, agent, model, effort)
+    call("worker_started", dispatch=r["dispatch"], result=result, ref=ref, detail=detail)
+    if result == "failed":
+        out({"error": "Worker 没有启动", "dispatch": r["dispatch"], "detail": detail[:300]}, 1)
+    out({"task": task, "dispatch": r["dispatch"], "orca": ref,
+         **({"agent": agent, "model": model, "effort": effort, "pool": pool, "route_reason": route_reason} if auto else {}),
+         "state": "已启动" if result == "started" else "启动结果不明，先核实，不要重派",
+         "next": f"结束本轮，完成后 Orca 会唤醒你；需要时用 ap worker {r['dispatch']} 查看"})
+
+
+pool_app = typer.Typer(no_args_is_help=True, rich_markup_mode=None, help="管理模型额度池暂停、下限与窗口策略。")
+app.add_typer(pool_app, name="pool")
+
+
+@pool_app.command("list")
+def pool_list_cmd():
+    """查看全部额度池策略与实时余量。"""
+    live = None
+    try:
+        live = workers.pools()
+    except Exception:
+        live = None
+    out(call("pool_list", quota_pools=live))
+
+
+@pool_app.command("pause")
+def pool_pause_cmd(pool: str, reason: Annotated[str, typer.Option(help="暂停原因")] = ""):
+    """暂停指定额度池，立即生效。"""
+    out(call("pool_pause", pool=pool, reason=reason))
+
+
+@pool_app.command("resume")
+def pool_resume_cmd(pool: str):
+    """恢复指定额度池。"""
+    out(call("pool_resume", pool=pool))
+
+
+@pool_app.command("config")
+def pool_config_cmd(pool: str,
+                    min_remaining: Annotated[Optional[float], typer.Option("--min-remaining", help="剩余下限百分比（0-90）")] = None,
+                    window_policy: Annotated[Text, typer.Option("--window-policy", help="all 或 weekly_only")] = None):
+    """配置单池剩余下限与时间窗口策略。"""
+    out(call("pool_config", pool=pool, min_remaining_pct=min_remaining, window_policy=window_policy))
+
+
+models_app = typer.Typer(no_args_is_help=True, rich_markup_mode=None, help="查看、自动/手动刷新、钉选和禁用模型库。")
+app.add_typer(models_app, name="models")
+
+
+@models_app.command("list")
+def models_list_cmd(pool: Annotated[Text, typer.Option(help="按额度池过滤")] = None,
+                    all_: Annotated[bool, typer.Option("--all", help="包含已下线的历史模型")] = False):
+    """查看当前模型库及各额度池生效的主副模型。"""
+    out(call("model_list", pool=pool, include_all=all_))
+
+
+@models_app.command("refresh")
+def models_refresh_cmd():
+    """立即从本机 Orca 刷新全部可用模型并更新模型库。"""
+    from .models import fetch_orca_models
+
+    entries, err = fetch_orca_models()
+    if err and not entries:
+        out({"error": f"刷新模型库失败：{err}"}, 2)
+    out(call("model_refresh", entries=entries))
+
+
+@models_app.command("pin")
+def models_pin_cmd(pool: str,
+                   lead: Annotated[Text, typer.Option(help="钉选该池主力（lead）模型 ID")] = None,
+                   lead_effort: Annotated[Text, typer.Option("--lead-effort", help="主力推理档位")] = None,
+                   sub: Annotated[Text, typer.Option(help="钉选该池副力（sub）模型 ID")] = None,
+                   sub_effort: Annotated[Text, typer.Option("--sub-effort", help="副力推理档位")] = None,
+                   clear: Annotated[bool, typer.Option("--clear", help="清除钉选，恢复按模型库自动选最新旗舰")] = False):
+    """手动钉选或清除额度池的主副默认模型。"""
+    out(call("model_pin", pool=pool, lead_model=lead, lead_effort=lead_effort, sub_model=sub, sub_effort=sub_effort, clear=clear))
+
+
+@models_app.command("disable")
+def models_disable_cmd(model: str, agent: Annotated[Text, typer.Option(help="仅禁用指定 agent 下该模型")] = None):
+    """禁用指定模型（派工与路由均会避开）。"""
+    out(call("model_toggle", model=model, disabled=True, agent=agent))
+
+
+@models_app.command("enable")
+def models_enable_cmd(model: str, agent: Annotated[Text, typer.Option(help="仅启用指定 agent 下该模型")] = None):
+    """重新启用指定模型。"""
+    out(call("model_toggle", model=model, disabled=False, agent=agent))
+
+
+@app.command("route")
+def route_cmd(task: str,
+              review: Annotated[bool, typer.Option("--review", help="为独立审查试算候选")] = False,
+              role: Annotated[str, typer.Option(help="角色偏好：general/backend/frontend/jobs/algo/qa")] = "general"):
+    """只读试算最佳额度池与模型。"""
+    out(call("route", task=task, review=review, role="qa" if review else role, quota_pools=workers.pools()))
+
+
+@app.command("claim")
+def claim_cmd(project: str,
+              ttl: Annotated[int, typer.Option(help="租约有效期（秒）")] = 1800,
+              takeover: Annotated[bool, typer.Option("--takeover", help="显式接管其他会话持有的主控租约")] = False):
+    """申请、续期或接管项目单写主控租约。"""
+    out(call("claim_lease", project=project, ttl=ttl, takeover=takeover))
+
+
+@app.command("unclaim")
+def unclaim_cmd(project: str):
+    """主动释放项目主控租约。"""
+    out(call("release_lease", project=project))
+
+
+@app.command("doctor")
+def doctor_cmd(project: Annotated[Text, typer.Argument()] = None):
+    """主会话只读自检：服务、信任、租约、失联 Worker 与额度池。"""
+    live = None
+    try:
+        live = workers.pools()
+    except Exception:
+        live = None
+    out(call("doctor", project=project, quota_pools=live))
+
+
+@app.command("context")
+def context_cmd(project: str):
+    """单项目最小恢复上下文摘要。"""
+    out(call("project_context", project=project))
+
+
+@app.command("checkpoint")
+def checkpoint_cmd(project: str,
+                   doing: Annotated[str, typer.Option(help="主会话当前正在推进什么")],
+                   goal: Annotated[str, typer.Option(help="当前批次或阶段目标")] = "",
+                   topic: Annotated[Text, typer.Option(help="关联的需求主题编号")] = None,
+                   agree: Annotated[Many, typer.Option("--agree", help="已与用户达成的关键约束/共识，可写多次")] = None,
+                   next_action: Annotated[str, typer.Option("--next", help="留给下一棒会话/模型的精确下一步")] = "",
+                   notes: Annotated[str, typer.Option(help="风险提示或备注")] = ""):
+    """持久化主会话检查点，确保换任何 Agent/模型/新会话都能零失真接管。"""
+    out(call("checkpoint_save", project=project, doing=doing, goal=goal, topic=topic, agreements=agree or [], next_action=next_action, notes=notes))
+
+
+topic_app = typer.Typer(no_args_is_help=True, rich_markup_mode=None, help="管理需求主题（Topic / 里程碑）：设计文档、实施计划、进度与上线版本。")
+app.add_typer(topic_app, name="topic")
+
+
+@topic_app.command("add")
+def topic_add_cmd(project: str, name: str,
+                  goal: Annotated[str, typer.Option(help="需求背景与核心目标")],
+                  non_goals: Annotated[str, typer.Option(help="明确不做什么")] = "",
+                  slug: Annotated[str, typer.Option(help="可读短标识")] = "",
+                  design: Annotated[str, typer.Option(help="设计文档 Markdown 正文")] = "",
+                  design_file: Annotated[Text, typer.Option("--design-file", help="从本地 Markdown 文件读取设计文档正文")] = None,
+                  spec_path: Annotated[Text, typer.Option("--spec-path", help="关联仓库内相对文档路径")] = None,
+                  plan: Annotated[Many, typer.Option(help="实施计划步骤（可写多次，支持 '步骤：说明'）")] = None,
+                  exit_: Annotated[Many, typer.Option("--exit", help="达成条件（可写多次）")] = None,
+                  planned: Annotated[int, typer.Option(help="原计划任务数")] = 0,
+                  target_days: Annotated[int, typer.Option("--target-days", help="距离目标完成的天数（0 表示不设截止日）")] = 0,
+                  auto_deploy: Annotated[bool, typer.Option("--auto-deploy/--no-auto-deploy", help="验收完成后是否自动触发集成验证与分级部署")] = True,
+                  target_env: Annotated[Text, typer.Option("--target-env", help="自动部署目标环境（默认首个生产环境）")] = None):
+    """立项一个新的需求主题（Topic）。"""
+    doc = Path(design_file).expanduser().read_text() if design_file else design
+    out(call("topic_add", project=project, name=name, goal=goal, non_goals=non_goals, slug=slug, design_doc=doc,
+             spec_path=spec_path, plan=plan or [], exit_criteria=exit_ or [], planned_tasks=planned, target_days=target_days,
+             auto_deploy=auto_deploy, target_env=target_env))
+
+
+@topic_app.command("list")
+def topic_list_cmd(project: Annotated[Text, typer.Argument()] = None,
+                   all_: Annotated[bool, typer.Option("--all", help="包含已归档主题")] = False):
+    """列出项目的全部需求主题、任务完成进度与生产上线状态。"""
+    out(call("topic_list", project=project, include_archived=all_))
+
+
+@topic_app.command("show")
+def topic_show_cmd(topic: str):
+    """查看单个需求主题的完整设计文档、计划、关联任务与上线版本。"""
+    out(call("topic_show", topic=topic))
+
+
+@topic_app.command("edit")
+def topic_edit_cmd(topic: str,
+                   name: Text = None, goal: Text = None, non_goals: Text = None, slug: Text = None,
+                   design: Text = None, design_file: Annotated[Text, typer.Option("--design-file")] = None,
+                   spec_path: Annotated[Text, typer.Option("--spec-path")] = None,
+                   plan: Many = None, exit_: Annotated[Many, typer.Option("--exit")] = None,
+                   planned: Optional[int] = None, target_days: Annotated[Optional[int], typer.Option("--target-days")] = None,
+                   status: Text = None,
+                   auto_deploy: Annotated[Optional[bool], typer.Option("--auto-deploy/--no-auto-deploy")] = None,
+                   target_env: Annotated[Text, typer.Option("--target-env")] = None):
+    """更新需求主题的设计文档、实施计划、达成条件或状态。"""
+    doc = Path(design_file).expanduser().read_text() if design_file else design
+    out(call("topic_edit", topic=topic, name=name, goal=goal, non_goals=non_goals, slug=slug, design_doc=doc,
+             spec_path=spec_path, plan=plan, exit_criteria=exit_, planned_tasks=planned, target_days=target_days, status=status,
+             auto_deploy=auto_deploy, target_env=target_env))
+
+
+@topic_app.command("integrate")
+def topic_integrate_cmd(topic: str, skip_verify: Annotated[bool, typer.Option("--skip-verify", help="仅在特殊情况下跳过集成交叉验证")] = False):
+    """合并 Topic 下全部已关闭任务分支并运行交叉门禁，绿灯后进入待合入主线闸门。"""
+    out(call("topic_integrate", topic=topic, skip_verify=skip_verify))
+
+
+@topic_app.command("merge")
+def topic_merge_cmd(topic: str,
+                    no_deploy: Annotated[bool, typer.Option("--no-deploy", help="仅合入原仓库主线，暂不触发自动部署")] = False,
+                    env: Annotated[Text, typer.Option(help="指定部署环境（默认自动选生产环境）")] = None):
+    """确认将已通过交叉验证的集成提交 fast-forward 合入原仓库主线，并按风险分级自动触发部署。"""
+    out(call("topic_merge", topic=topic, auto_deploy=not no_deploy, env=env))
+
+
+@topic_app.command("plan")
+def topic_plan_cmd(topic: str, step: int, undone: Annotated[bool, typer.Option("--undone", help="取消勾选")] = False):
+    """勾选或取消勾选需求主题计划的第 N 步。"""
+    out(call("topic_plan_check", topic=topic, step=step, done=not undone))
+
+
+@topic_app.command("exit")
+def topic_exit_cmd(topic: str, item: int, unmet: Annotated[bool, typer.Option("--unmet", help="取消达成标记")] = False):
+    """标记需求主题的第 N 条达成条件已满足或未满足。"""
+    out(call("topic_exit_check", topic=topic, item=item, met=not unmet))
+
+
+@app.command("resume")
+def resume_cmd(project: str,
+               claim: Annotated[bool, typer.Option("--claim", help="空闲时顺便申领主控租约")] = False,
+               takeover: Annotated[bool, typer.Option("--takeover", help="显式接管其他会话持有的主控租约")] = False,
+               ttl: Annotated[int, typer.Option(help="租约有效期（秒）")] = 1800):
+    """新会话/换模型一键接班：返回自检、租约、最新检查点、活跃任务/Worker、近期决策与下一步。"""
+    live = None
+    try:
+        live = workers.pools()
+    except Exception:
+        live = None
+    out(call("resume", project=project, claim=claim, takeover=takeover, ttl=ttl, quota_pools=live))
+
+
+@app.command("scorecard")
+def scorecard_cmd(project: Annotated[Text, typer.Option(help="按项目过滤")] = None,
+                  since_days: Annotated[Optional[int], typer.Option("--since-days", help="仅统计最近 N 天")] = None,
+                  markdown: Annotated[bool, typer.Option("--markdown", help="输出 Markdown 表格")] = False):
+    """质量-效率-成本计分板与北极星指标。"""
+    data = call("scorecard", project=project, since_days=since_days)
+    if markdown:
+        from .scorecard import to_markdown
+
+        print(to_markdown(data), end="")
+        raise typer.Exit(0)
+    out(data)
+
+
+@app.command()
+def worker(dispatch: str, ended: Annotated[Text, typer.Option(help="已确认停止但没有交付，写明原因")] = None):
+    """现场核实 Worker 是否还在、停在哪里、用了多少。"""
+    out(call("worker_ended", dispatch=dispatch, reason=ended) if ended else call("worker_info", dispatch=dispatch))
+
+
+@app.command()
+def usage(task: Annotated[Text, typer.Argument()] = None):
+    """用量汇总和各额度池余量。"""
+    out(call("usage_summary", task=task))
+
+
+@app.command()
+def note(task: str, text: str):
+    """Worker 报告进展。"""
+    out(call("progress", task=task, text=text))
+
+
+@app.command()
+def submit(task: str, summary: Annotated[str, typer.Option()], tokens: Optional[int] = None, no_tokens: Text = None):
+    """Worker 交付。提交号和改动范围由平台检查。"""
+    out(call("submit", task=task, summary=summary, tokens=tokens, no_tokens=no_tokens))
+
+
+@app.command()
+def review(task: str, verdict: Annotated[str, typer.Option(help="pass 或 changes")], tool: str = "", family: str = "", model: str = "未提供", note: str = "",
+           finding: Many = None, resolved: Optional[list[int]] = None, exempt: Text = None, tokens: Optional[int] = None, no_tokens: Text = None):
+    """登记审查结果。通过后测试代码被锁定。"""
+    out(call("review", task=task, verdict=verdict, tool=tool, family=family, model=model, note=note, finding=finding or [], resolved=resolved or [],
+             exempt=exempt, tokens=tokens, no_tokens=no_tokens))
+
+
+def wait_for(run: str, seconds: int) -> dict:
+    end = time.monotonic() + seconds
+    while (r := call("run_status", run=run))["status"] == "运行中" and time.monotonic() < end:
+        time.sleep(1)
+    return r
+
+
+@app.command()
+def test(task: str, trial: Annotated[bool, typer.Option("--trial", help="试跑，结果不能用来关闭任务")] = False,
+         rerun: Annotated[bool, typer.Option("--rerun", help="已通过也重新运行")] = False,
+         profile: Annotated[Text, typer.Option(help="验证档位（default 全量或项目定义的轻档位，只升不降）")] = None,
+         wait: Annotated[bool, typer.Option("--wait")] = False, seconds: int = 900):
+    """由平台运行验证流水线，只返回 1 KB 以内的回执。"""
+    r = call("test", task=task, trial=trial, rerun=rerun, profile=profile)
+    if wait:
+        done = wait_for(r["run"], seconds)
+        out({**done, **({"reused": True} if r.get("reused") else {}), **({"profile": r["profile"]} if r.get("profile") else {})},
+            0 if done["status"] == "通过" else 1)
+    out(r)
+
+
+@app.command()
+def run(run: str, wait: Annotated[bool, typer.Option("--wait")] = False, seconds: int = 900):
+    """查看一次运行的回执。"""
+    out(wait_for(run, seconds) if wait else call("run_status", run=run))
+
+
+@app.command("cancel-run")
+def cancel_run_cmd(run: str, reason: Annotated[str, typer.Option(help="取消原因")] = ""):
+    """取消运行中或排队的验证流水线并释放槽位。"""
+    out(call("run_cancel", run=run, reason=reason))
+
+
+@app.command()
+def release(project: str, env: str, commit: Text = None, service: Annotated[Many, typer.Option(help="只部署这些服务，可写多次")] = None,
+            topic: Annotated[Text, typer.Option(help="显式关联的需求主题编号，记在部署记录上")] = None,
+            version: Annotated[Text, typer.Option(help="指定版本号 vX.Y.Z，不写则自动分配")] = None,
+            bump: Annotated[Text, typer.Option(help="自动分配时升哪一位：major、minor、patch")] = None,
+            note: str = "",
+            go: Annotated[bool, typer.Option("--deploy", help="准备好后直接部署，不用再批准一次")] = False,
+            handled: Annotated[str, typer.Option(help="不能自动部署的文件已经怎么处理。写了就改由用户批准")] = ""):
+    """准备部署：测试、构建、检查，并分配版本号（首次 v1.0.0，新主题升 minor，其余升 patch）。"""
+    out(call("release", project=project, env=env, commit=commit, service=service or [], topic=topic, note=note, handled=handled, auto=go, version=version, bump=bump))
+
+
+@app.command()
+def services(project: str):
+    """列出每个环境的服务：现网版本、状态、落后多少提交。"""
+    out(call("services", project=project))
+
+
+@app.command()
+def deploy(release: str, wait: Annotated[bool, typer.Option("--wait")] = False, seconds: int = 1800):
+    """批准部署。包含数据库迁移，或项目没有授权主会话时，只能由用户批准。"""
+    r = call("deploy", release=release)
+    end = time.monotonic() + seconds
+    while wait and (r := call("release_status", release=release))["status"] in ("部署中", "退回中") and time.monotonic() < end:
+        time.sleep(1)
+    out(r, 1 if wait and r["status"] != "已上线" else 0)
+
+
+@app.command()
+def rel(release: str, wait: Annotated[bool, typer.Option("--wait")] = False, seconds: int = 1800):
+    """查看一次部署。--wait 等到需要批准或结束。"""
+    end = time.monotonic() + seconds
+    while (r := call("release_status", release=release))["status"] in ("准备中", "部署中", "退回中") and wait and time.monotonic() < end:
+        time.sleep(1)
+    out(r, 1 if wait and "失败" in r["status"] else 0)
+
+
+@app.command()
+def cancel(release: str):
+    """取消一次等待批准的部署。"""
+    out(call("release_cancel", release=release))
+
+
+@app.command()
+def rollback(release: str, reason: Annotated[str, typer.Option()]):
+    """退回到这次部署之前的版本。"""
+    out(call("rollback", release=release, reason=reason))
+
+
+@app.command()
+def excerpt(artifact: str, grep: str = "", tail: bool = False):
+    """按关键字读日志的一小段，最多 2 KB。"""
+    out(call("excerpt", artifact=artifact, grep=grep, tail=tail))
+
+
+@app.command()
+def accept(task: str, item: int, run: Annotated[str, typer.Option()]):
+    """用一次通过的运行证明第几条验收标准。"""
+    out(call("accept", task=task, item=item, run=run))
+
+
+@app.command()
+def close(task: str, risk_left: Annotated[Text, typer.Option(help="剩余风险，没有也要写明")] = None):
+    """关闭任务。缺证据时会被拒绝。"""
+    out(call("close", task=task, risk_left=risk_left))
+
+
+@app.command("return")
+def return_(task: str, reason: Annotated[str, typer.Option()]):
+    """退回返修。"""
+    out(call("send_back", task=task, reason=reason))
+
+
+@app.command()
+def archive(task: str):
+    """归档并清理工作目录。"""
+    out(call("archive", task=task))
+
+
+@app.command()
+def ask(task: str, question: str, option: Annotated[list[str], typer.Option()], why: str = "", recommend: str = ""):
+    """把问题交给用户决定。"""
+    out(call("ask", task=task, question=question, option=option, why=why, recommend=recommend))
+
+
+@app.command()
+def answer(question: str, answer: str, said: Annotated[str, typer.Option("--quote", help="用户在对话中的原话")]):
+    """转述用户在对话里的答复。"""
+    out(call("answer", question=question, answer=answer, quote=said))
+
+
+@app.command()
+def log(task: Text = None, project: Text = None, limit: int = 10):
+    """最近的事件，最多 30 条。"""
+    out(call("history", task=task, project=project, limit=limit))
+
+
+def main():
+    app()

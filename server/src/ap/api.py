@@ -1,0 +1,229 @@
+"""本机 HTTP 服务。命令行和看板都通过它读写，是唯一的写入方。"""
+import asyncio
+import hmac
+import os
+import secrets
+import socket
+from urllib.parse import unquote
+
+from fastapi import Body, FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+from sqlalchemy import select, text
+from sse_starlette.sse import EventSourceResponse
+
+from . import clients, integration, lease, models, monitor, pipeline, pod_logs, routing, scorecard, services, topics  # noqa: F401
+from .config import APP_NAME, APP_VERSION, DATA, PORT, REPO_URL, URL, WEB, WEBSITE_URL, Refused
+from .core import COMMANDS, Actor, blob, get, inbox, number, state
+from .db import Artifact, Run, Step, last_seq, open_db, read, version
+from .workers import check_worker, worker_actor
+
+TOKEN_FILE = DATA / "token"
+HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+TYPES = {".log": "text/plain; charset=utf-8", ".xml": "text/plain; charset=utf-8", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+         ".webm": "video/webm", ".mp4": "video/mp4"}
+
+
+def token() -> str:
+    if not TOKEN_FILE.exists():
+        DATA.mkdir(parents=True, exist_ok=True)
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(32))
+    return TOKEN_FILE.read_text()
+
+
+app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    # 核对 Host，防止外部网页借域名解析访问本机服务
+    if request.headers.get("host") not in HOSTS:
+        return JSONResponse({"error": "只接受本机访问"}, 403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    return response
+
+
+def who(request: Request) -> Actor | None:
+    auth = request.headers.get("authorization", "")
+    if request.headers.get("x-ap-worker") == "1" and auth.startswith("Bearer "):
+        return worker_actor(auth[7:])
+    if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].encode(), token().encode()):
+        return Actor(
+            "agent",
+            unquote(request.headers.get("x-ap-actor") or "主会话")[:40],
+            session=unquote(request.headers.get("x-ap-session") or "")[:80],
+        )
+    if request.headers.get("x-ap-web") == "1" and request.headers.get("origin") in {f"http://{h}" for h in HOSTS}:
+        return Actor("user")
+    return None
+
+
+@app.post("/api/do/{name}")
+def do(name: str, request: Request, args: dict = Body(default={})):
+    actor = who(request)
+    if not actor:
+        return JSONResponse({"error": "身份无效。Worker 的令牌在派工结束后失效"}, 401)
+    f = COMMANDS.get(name)
+    if not f:
+        return JSONResponse({"error": f"没有这个操作：{name}"}, 404)
+    try:
+        if actor.kind == "worker":
+            check_worker(actor, name, args)
+        elif actor.kind == "agent":
+            lease.enforce_write_lease(actor, name, args)
+        return f(actor, **{k: v for k, v in args.items() if k != "actor"})
+    except Refused as e:
+        return JSONResponse({k: v for k, v in {"error": e.message, "missing": e.missing, "next": e.next}.items() if v}, 409)
+    except ValidationError as e:
+        return JSONResponse({"error": "参数不正确", "missing": [f"{'.'.join(map(str, x['loc']))}：{x['msg']}" for x in e.errors()[:5]]}, 422)
+
+
+@app.get("/api/health")
+def health():
+    with read() as s:
+        s.execute(text("select 1"))
+    return {"ok": True, "home": str(DATA.parent), "pid": os.getpid(), "seq": last_seq()}
+
+
+@app.get("/api/meta")
+def meta():
+    """产品信息和全局命令的安装情况。"""
+    cli = clients.shim_status()
+    return {"name": APP_NAME, "version": APP_VERSION, "repoUrl": REPO_URL, "websiteUrl": WEBSITE_URL, "home": str(DATA.parent),
+            "cliInstalled": cli["installed"], "cliInPath": cli["inPath"], "cliBinDir": cli["binDir"]}
+
+
+@app.get("/api/clients")
+def get_clients():
+    """只读探测本机的 Agent 客户端和基础工具。"""
+    return clients.clients_overview()
+
+
+@app.get("/api/update-check")
+def update_check(force: bool = False):
+    """查询有没有新版本。查询失败写在 error 里，不报错。"""
+    return clients.check_latest_version(force=force)
+
+
+@app.get("/api/state")
+def get_state():
+    data = state(monitor.health)
+    for e in data["environments"]:
+        got = services.found.get(tuple(e["id"].split("/", 1)))
+        e["services"], e["servicesAt"], e["servicesError"], e["head"] = (got["items"], got["at"], got["error"], got["head"]) if got else (None, 0, None, "")
+    with read() as s:
+        pool_policies = routing.evaluate_all(s, monitor.quota.get("pools") or [])
+        leases = lease.list_leases(s)
+        doc = lease.doctor_snapshot(s, Actor("user"), quota_pools=monitor.quota.get("pools") or [])
+        score = scorecard.compute(s)
+        catalog = models.snapshot(s)
+    return {**data, "quota": monitor.quota, "poolPolicies": pool_policies, "leases": leases,
+            "doctorChecks": doc["checks"], "scorecard": score, "models": catalog, "seq": last_seq()}
+
+
+@app.get("/api/inbox")
+def get_inbox():
+    return {"items": inbox()}
+
+
+@app.get("/api/stream")
+async def stream(request: Request):
+    async def gen():
+        seen = ""
+        while not await request.is_disconnected():
+            seq = await asyncio.to_thread(version)
+            if seq != seen:
+                seen = seq
+                yield {"event": "change", "data": seq}
+            await asyncio.sleep(1)
+    return EventSourceResponse(gen(), ping=15)
+
+
+@app.get("/api/artifacts/{id}")
+def artifact(id: str):
+    try:
+        with read() as s:
+            a = get(s, Artifact, number(id, "A"), "文件")
+            sha, suffix = a.sha, a.suffix
+    except Refused as e:
+        return JSONResponse({"error": e.message}, 404)
+    if not blob(sha).exists():
+        return JSONResponse({"error": "文件已到期清理"}, 410)
+    # 项目产生的内容不可信，按沙箱处理，不能以看板身份操作
+    return FileResponse(blob(sha), media_type=TYPES.get(suffix, "application/octet-stream"),
+                        headers={"Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'; media-src 'self'"})
+
+
+LOG_TAIL = 100_000
+
+
+@app.get("/api/runs/{id}/log")
+def live_log(id: str, step: int | None = None):
+    """运行期间某一步的日志末尾，默认是正在执行的那一步，只供看板查看。运行结束后改看保存的文件。"""
+    try:
+        with read() as s:
+            r = get(s, Run, number(id, "RUN"), "运行")
+            q = select(Step).where(Step.run == r.n)
+            x = s.scalar(q.where(Step.state == "running") if step is None else q.where(Step.i == step))
+            n, i, name = r.n, x.i if x else None, x.name if x else ""
+    except Refused as e:
+        return JSONResponse({"error": e.message}, 404)
+    path = pipeline.run_dir(n) / "out" / f"step-{i}.log"
+    if i is None or not path.is_file():
+        return {"step": name, "text": "", "bytes": 0}
+    with path.open("rb") as f:
+        size = f.seek(0, 2)
+        f.seek(max(0, size - LOG_TAIL))
+        data = f.read()
+    if size > LOG_TAIL:
+        data = data.partition(b"\n")[2]  # 去掉不完整的第一行，避免密钥被截断后漏掉遮盖
+    return {"step": name, "text": pipeline.redact(data.decode(errors="replace")), "bytes": size}
+
+
+@app.get("/api/services/{project}/{env}/{service:path}/pods")
+def service_pods(project: str, env: str, service: str):
+    """只读列出环境内某服务的全部 Pod / 容器实例（仅返回信任配置范围内服务）。"""
+    try:
+        return pod_logs.list_service_pods(project, env, unquote(service))
+    except Refused as e:
+        return JSONResponse({"error": e.message}, 409)
+
+
+@app.get("/api/services/{project}/{env}/{service:path}/logs")
+def service_pod_logs(project: str, env: str, service: str, pod: str = "", container: str = "", tail: int = 200, previous: bool = False):
+    """只读拉取单个 Pod / 容器末尾 N 行日志，经过强白名单复核与密钥脱敏。"""
+    try:
+        return pod_logs.read_pod_logs(project, env, unquote(service), pod=pod, container=container, tail=tail, previous=previous)
+    except Refused as e:
+        return JSONResponse({"error": e.message}, 409)
+
+
+if WEB.is_dir():
+    app.mount("/", StaticFiles(directory=WEB, html=True))
+
+
+def serve():
+    import uvicorn
+    # 先占住端口，避免两个服务同时打开数据库
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", PORT))
+    open_db()
+    token()
+    pipeline.start_engine()
+    pipeline.relaunch_missing()
+    pipeline.clean_expired()
+    monitor.start()
+    services.start()
+    print(f"{APP_NAME} 已启动：{URL}", flush=True)
+    try:
+        uvicorn.Server(uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=3)).run([sock])
+    finally:
+        monitor.stop()
+        services.stop()
+        pipeline.stop_engine()

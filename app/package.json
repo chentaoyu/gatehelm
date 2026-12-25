@@ -1,0 +1,12 @@
+{
+  "name": "agent-platform-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tauri build --bundles app",
+    "install-app": "sh install.sh"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

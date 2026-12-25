@@ -1,0 +1,6 @@
+{
+  "name": "ap-toolkit-web",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "@playwright/test": "1.65.1" }
+}

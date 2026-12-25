@@ -1,0 +1,33 @@
+{
+  "name": "agent-platform-web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "e2e": "pnpm build && playwright test",
+    "live": "pnpm build && node tests/live.mjs"
+  },
+  "dependencies": {
+    "@ant-design/icons": "6.3.4",
+    "@hello-pangea/dnd": "18.0.1",
+    "@tanstack/react-router": "1.172.1",
+    "@xyflow/react": "^13.1.0",
+    "antd": "6.7.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  }
+}

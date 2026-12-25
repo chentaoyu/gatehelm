@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Gatehelm 一键安装（macOS）：
+#   curl -fsSL https://chentaoyu.github.io/gatehelm/install.sh | bash
+# 指定版本：  curl -fsSL …/install.sh | GATEHELM_VERSION=v1.0.0 bash
+# 只看会做什么：curl -fsSL …/install.sh | bash -s -- --dry-run
+# 可选环境变量：GATEHELM_APP_DIR（默认 /Applications）、GATEHELM_BASE_URL（下载源，默认 GitHub Releases）
+
+# 全部写在函数里、最后一行才调用：下载中断时不会执行半截脚本
+set -euo pipefail
+
+SITE="https://chentaoyu.github.io/gatehelm/"
+
+die() { echo "错误：$*" >&2; exit 1; }
+step() { echo "==> $*"; }
+
+fetch() { # 地址 保存位置
+  curl -fsSL --retry 2 --connect-timeout 15 -o "$2" "$1" ||
+    die "下载失败：$1
+请检查网络或代理；如果还没有发布任何版本，请到 ${SITE} 查看。"
+}
+
+field() { # 键 JSON文件。plutil 是系统自带的，不要求装 python 或 jq
+  plutil -extract "$1" raw -o - "$2" 2>/dev/null || die "版本信息缺少 $1"
+}
+
+check_system() {
+  [ "$(uname -s)" = Darwin ] || die "目前只支持 macOS 13 及以上。Windows 和 Linux 暂不支持。"
+  major="$(sw_vers -productVersion | cut -d. -f1)"
+  [ "${major}" -ge 13 ] || die "需要 macOS 13 及以上，当前是 $(sw_vers -productVersion)"
+  HOST_ARCH=x86_64
+  [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1 ] || HOST_ARCH=aarch64
+}
+
+main() {
+  dry=0
+  launch=1
+  for arg in "$@"; do
+    case "${arg}" in
+      --dry-run) dry=1 ;;
+      --no-launch) launch=0 ;;
+      *) die "不认识的参数：${arg}（可用 --dry-run、--no-launch）" ;;
+    esac
+  done
+
+  repo="${GATEHELM_REPO:-chentaoyu/gatehelm}"
+  base="${GATEHELM_BASE_URL:-https://github.com/${repo}/releases}"
+  want="${GATEHELM_VERSION:-}"
+  app_dir="${GATEHELM_APP_DIR:-/Applications}"
+  app="${app_dir}/Gatehelm.app"
+  port="${AP_PORT:-7430}"
+  if [ -n "${want}" ]; then
+    printf '%s' "${want}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "GATEHELM_VERSION 应为 vX.Y.Z，收到 ${want}"
+    meta="${base}/download/${want}/latest.json"
+  else
+    meta="${base}/latest/download/latest.json"
+  fi
+
+  check_system
+  if [ "${dry}" = 1 ]; then
+    cat <<PLAN
+预演模式，不联网、不改任何文件。将会：
+  1. 读取版本信息 ${meta}
+  2. 下载 .app.tar.gz 并用 SHA256SUMS.txt 校验
+  3. 安装到 ${app}，执行 xattr -cr 清除 Gatekeeper 隔离属性
+  4. 查找或安装 uv，初始化 ~/Library/Application Support/Gatehelm/.venv，安装 ~/.local/bin/ap 与 gatehelm
+  5. 启动服务和 App，打开 http://127.0.0.1:${port}/#/setup
+本机：macOS $(sw_vers -productVersion)，${HOST_ARCH}
+PLAN
+    return 0
+  fi
+
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/gatehelm.XXXXXX")"
+  trap 'rm -rf "${tmp}"' EXIT
+
+  step "读取版本信息"
+  fetch "${meta}" "${tmp}/latest.json"
+  tag="$(field tag "${tmp}/latest.json")"
+  arch="$(field arch "${tmp}/latest.json")"
+  printf '%s' "${tag}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "版本信息里的 tag 不正确"
+  [ -z "${want}" ] || [ "${tag}" = "${want}" ] || die "版本信息是 ${tag}，不是指定的 ${want}"
+  # Apple 芯片可以用 Rosetta 运行 x86_64，反过来不行
+  [ "${arch}" != aarch64 ] || [ "${HOST_ARCH}" = aarch64 ] || die "${tag} 只提供 Apple 芯片版本，这台 Mac 是 Intel 芯片"
+  name="$(field assets.tarball "${tmp}/latest.json")"
+  name="${name##*/}"
+  printf '%s' "${name}" | grep -Eq '^Gatehelm_[0-9A-Za-z._-]+\.app\.tar\.gz$' || die "版本信息里的文件名不正确"
+
+  step "下载 Gatehelm ${tag}"
+  fetch "${base}/download/${tag}/${name}" "${tmp}/${name}"
+  fetch "${base}/download/${tag}/SHA256SUMS.txt" "${tmp}/SHA256SUMS.txt"
+  expected="$(awk -v n="${name}" '$2 == n || $2 == "*" n {print $1}' "${tmp}/SHA256SUMS.txt")"
+  [ -n "${expected}" ] || die "SHA256SUMS.txt 里没有 ${name}"
+  actual="$(shasum -a 256 "${tmp}/${name}" | awk '{print $1}')"
+  [ "${actual}" = "${expected}" ] || die "校验和不一致，已放弃安装（应为 ${expected}，实际 ${actual}）"
+  echo "    SHA-256 一致：${actual}"
+
+  step "安装到 ${app}"
+  mkdir -p "${tmp}/unpacked"
+  tar -C "${tmp}/unpacked" -xzf "${tmp}/${name}"
+  [ -x "${tmp}/unpacked/Gatehelm.app/Contents/MacOS/gatehelm" ] || die "安装包内容不完整"
+  mkdir -p "${app_dir}" 2>/dev/null || true
+  [ -w "${app_dir}" ] || die "没有写入 ${app_dir} 的权限。可改装到个人目录：GATEHELM_APP_DIR=\"\$HOME/Applications\""
+  [ "${launch}" = 0 ] || osascript -e 'if application id "io.github.chentaoyu.gatehelm" is running then quit app id "io.github.chentaoyu.gatehelm"' </dev/null >/dev/null 2>&1 || true
+  # 旧版本先挪开，新版本放好后才删除
+  [ ! -e "${app}" ] || mv "${app}" "${tmp}/previous.app"
+  if ! mv "${tmp}/unpacked/Gatehelm.app" "${app}"; then
+    [ ! -e "${tmp}/previous.app" ] || mv "${tmp}/previous.app" "${app}"
+    die "安装失败，原版本未改动"
+  fi
+  xattr -cr "${app}"
+
+  step "初始化运行环境（首次约几分钟）"
+  "${app}/Contents/MacOS/gatehelm" --bootstrap </dev/null ||
+    die "初始化失败。解决上面的问题后重新运行本脚本，或直接打开 ${app} 重试。"
+  case ":${PATH}:" in
+    *":${HOME}/.local/bin:"*) ;;
+    *) echo "提示：~/.local/bin 不在 PATH 里，终端里还找不到 ap。执行：
+    echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc" ;;
+  esac
+
+  if [ "${launch}" = 0 ]; then
+    step "安装完成（未启动）：${app}"
+    return 0
+  fi
+  step "启动 Gatehelm"
+  # 从终端启动服务，会记下终端的 PATH，服务才找得到 git、docker 和各家 Agent 命令
+  up=0
+  "${HOME}/.local/bin/ap" up </dev/null >"${tmp}/up.log" 2>&1 || up=$?
+  open "${app}"
+  if [ "${up}" = 0 ]; then
+    open "http://127.0.0.1:${port}/#/setup"
+    step "安装完成。「接入与环境」引导页：http://127.0.0.1:${port}/#/setup"
+  else
+    cat "${tmp}/up.log" >&2
+    die "App 已安装，但服务没有启动。端口 ${port} 可能被另一个实例占用，先在那边执行 ap down。"
+  fi
+}
+
+main "$@"

@@ -1,0 +1,13 @@
+{
+  "version": "1.0.0",
+  "tag": "v1.0.0",
+  "publishedAt": null,
+  "website": "https://chentaoyu.github.io/gatehelm/",
+  "repo": "chentaoyu/gatehelm",
+  "arch": null,
+  "installCmd": "curl -fsSL https://chentaoyu.github.io/gatehelm/install.sh | bash",
+  "notes": "",
+  "assets": { "dmg": null, "tarball": null, "sha256": null },
+  "checksums": { "dmg": null, "tarball": null },
+  "releases": []
+}

@@ -1,0 +1,8 @@
+id: market-daily
+name: 市场日报
+instructions: [AGENTS.md]
+risk_high: ["submissions/**"]   # 投稿服务和凭据处理
+tests: platform                 # 项目本身没有测试框架，测试代码由平台保存
+verify:
+  - { name: 单元测试, use: pytest, path: unit, requirements: submissions/requirements.txt, timeout_s: 180 }
+  - { name: 浏览器测试, use: playwright, path: browser, serve: ., timeout_s: 300 }

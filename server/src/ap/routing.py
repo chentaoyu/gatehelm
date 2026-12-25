@@ -1,0 +1,336 @@
+"""多池治理与智能路由：默认四池全开、统一 5% 剩余下限，支持暂停池、分窗策略与异构审查选池。"""
+from datetime import UTC, datetime
+from typing import Literal
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .config import Refused
+from .core import Actor, command, dispatches, get
+from .db import PoolPolicy, Task, bump, log, now, read, tx
+
+POOLS = ("claude", "codex", "antigravity:gemini", "antigravity:claude/gpt")
+DEFAULT_MIN_REMAINING = 5.0  # 默认剩余下限 5%（已用 > 95% 停派）
+WINDOW_POLICIES = ("all", "weekly_only")
+EXPIRY_BOOST_HOURS = 48.0
+EXPIRY_BOOST_MIN_REMAINING = 15.0
+WEEK_HOURS = 168.0
+
+DISABLED_MODELS = frozenset({"claude-fable-5-2"})
+SMALL_MODELS = frozenset({"gemini-4-hydrogen", "claude-haiku-5-5", "gpt-6-luna"})
+
+# 每个池在不同档位（lead / sub）下的离线兜底默认模型（在线优先从动态模型库 model_catalog 选取）
+CATALOG: dict[str, dict[str, tuple[str, str, str]]] = {
+    "claude": {
+        "lead": ("claude", "claude-opus-5-6", "high"),
+        "sub": ("claude", "claude-sonnet-5-6", "medium"),
+    },
+    "codex": {
+        "lead": ("codex", "gpt-6.3-astra", "high"),
+        "sub": ("codex", "gpt-6.2-sol", "medium"),
+    },
+    "antigravity:gemini": {
+        "lead": ("antigravity", "gemini-4-neon", "high"),
+        "sub": ("antigravity", "gemini-helium", "medium"),
+    },
+    "antigravity:claude/gpt": {
+        "lead": ("antigravity", "claude-opus-5-5", "high"),
+        "sub": ("antigravity", "claude-sonnet-5-5", "medium"),
+    },
+}
+
+ROLE_PREFERENCE: dict[str, tuple[str, ...]] = {
+    "general": ("codex", "antigravity:gemini", "antigravity:claude/gpt", "claude"),
+    "backend": ("antigravity:gemini", "codex", "antigravity:claude/gpt", "claude"),
+    "frontend": ("antigravity:claude/gpt", "claude", "codex", "antigravity:gemini"),
+    "jobs": ("codex", "antigravity:gemini", "antigravity:claude/gpt", "claude"),
+    "algo": ("antigravity:gemini", "antigravity:claude/gpt", "claude", "codex"),
+    "qa": ("codex", "antigravity:gemini", "antigravity:claude/gpt", "claude"),
+}
+
+
+def pool_of(agent: str, model: str = "") -> str:
+    """将 agent + model 映射到平台逻辑额度池。"""
+    from .workers import model_family
+
+    a = agent.lower()
+    if a != "antigravity":
+        return a
+    return "antigravity:gemini" if model_family(a, model) == "gemini" else "antigravity:claude/gpt"
+
+
+def validate_model_guard(model: str | None, risk: str, s: Session | None = None) -> None:
+    if not model:
+        return
+    m = model.strip()
+    from . import models as mod_cat
+
+    if (mod_cat.is_disabled(s, m) if s is not None else (m in DISABLED_MODELS)):
+        raise Refused(f"模型 {m} 已禁用")
+    if risk in ("medium", "high") and (mod_cat.is_small_model(s, m) if s is not None else (m in SMALL_MODELS)):
+        raise Refused(f"中、高风险任务不能使用轻量小模型 {m}", next="改用标准或主力模型")
+
+
+def policies(s: Session) -> dict[str, dict]:
+    """读取全部默认池的有效策略（默认全开、下限 5%、校验全部窗口）。"""
+    rows = {r.pool: r for r in s.scalars(select(PoolPolicy))}
+    out = {}
+    for name in POOLS:
+        r = rows.get(name)
+        out[name] = {
+            "pool": name,
+            "paused": bool(r.paused) if r else False,
+            "pauseReason": r.pause_reason if r else None,
+            "minRemainingPct": float(r.min_remaining_pct) if r else DEFAULT_MIN_REMAINING,
+            "windowPolicy": r.window_policy if r else "all",
+            "updatedAt": r.updated_at if r else 0,
+        }
+    return out
+
+
+def _resets_hours(resets_at, now_ms: int) -> float | None:
+    if isinstance(resets_at, (int, float)) and resets_at > 0:
+        ms = resets_at * 1000 if resets_at < 10**12 else resets_at
+        return max(0.0, (ms - now_ms) / 3_600_000)
+    if isinstance(resets_at, str) and resets_at:
+        try:
+            dt = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return max(0.0, (dt.timestamp() * 1000 - now_ms) / 3_600_000)
+        except ValueError:
+            return None
+    return None
+
+
+def evaluate_pool(name: str, policy: dict, quota_windows: list[dict] | None, now_ms: int | None = None) -> dict:
+    """评估单个额度池是否可派工，计算剩余百分比、松弛度与临期加速标记。"""
+    t = now() if now_ms is None else now_ms
+    floor = float(policy["minRemainingPct"])
+    wpol = policy["windowPolicy"]
+    wins = list(quota_windows or [])
+    checked = [w for w in wins if w.get("name") == "本周"] if wpol == "weekly_only" else wins
+    if wpol == "weekly_only" and not checked:
+        checked = wins
+    weekly = next((w for w in wins if w.get("name") == "本周"), None)
+    max_used = max((float(w["used"]) for w in checked), default=None)
+    min_rem = None if max_used is None else round(max(0.0, 100.0 - max_used), 2)
+    weekly_rem = None if weekly is None else round(max(0.0, 100.0 - float(weekly["used"])), 2)
+    left_h = _resets_hours(weekly.get("resetsAt"), t) if weekly else None
+    slack = None
+    expiry_boost = False
+    if weekly is not None and left_h is not None:
+        elapsed_pct = max(0.0, min(100.0, (WEEK_HOURS - left_h) / WEEK_HOURS * 100.0))
+        slack = round(elapsed_pct - float(weekly["used"]), 2)
+        expiry_boost = left_h <= EXPIRY_BOOST_HOURS and (weekly_rem or 0.0) >= EXPIRY_BOOST_MIN_REMAINING
+
+    available, reason = True, None
+    if policy["paused"]:
+        available = False
+        reason = f"{name} 已暂停" + (f"（{policy['pauseReason']}）" if policy.get("pauseReason") else "")
+    elif not checked:
+        available = False
+        reason = f"查不到 {name} 的额度"
+    elif min_rem is not None and min_rem < floor:
+        available = False
+        reason = f"{name} 的额度已用 {max_used:g}%（剩余 {min_rem:g}% < 下限 {floor:g}%）"
+
+    return {
+        **policy,
+        "available": available,
+        "reason": reason,
+        "maxUsedPct": max_used,
+        "minRemaining": min_rem,
+        "weeklyRemaining": weekly_rem,
+        "weeklyLeftHours": None if left_h is None else round(left_h, 2),
+        "slackPct": slack,
+        "expiryBoost": expiry_boost,
+        "windows": wins,
+    }
+
+
+def evaluate_all(s: Session, quota_pools: list[dict], now_ms: int | None = None) -> list[dict]:
+    by_pool = {p["name"]: p.get("windows", []) for p in quota_pools}
+    pols = policies(s)
+    return [evaluate_pool(name, pols[name], by_pool.get(name), now_ms) for name in POOLS]
+
+
+def check_quota(s: Session, agent: str, model: str, quota_pools: list[dict], now_ms: int | None = None) -> tuple[str, list[str]] | None:
+    """供派工前硬校验使用。返回 (拒绝原因, 可用池列表) 或 None。"""
+    target = pool_of(agent, model)
+    evals = {e["pool"]: e for e in evaluate_all(s, quota_pools, now_ms)}
+    info = evals.get(target)
+    if info is None:
+        return f"未知额度池 {target}", [f"{e['pool']} 已用 {e['maxUsedPct']:g}%" for e in evals.values() if e["available"]]
+    if info["available"]:
+        return None
+    left = [f"{e['pool']} 已用 {e['maxUsedPct']:g}%" for e in evals.values() if e["available"] and e["maxUsedPct"] is not None]
+    return info["reason"] or f"{target} 不可用", left
+
+
+def recommend(s: Session, task_id: str, *, review: bool = False, role: str = "general",
+              quota_pools: list[dict] | None = None, now_ms: int | None = None) -> dict:
+    """按 pace 策略与异构约束推荐最佳派工候选。"""
+    from . import models as mod_cat
+    from .workers import model_family
+
+    t = get(s, Task, task_id, "任务")
+    ds = dispatches(s, task_id)
+    builders = {d.family for d in ds if d.kind != "审查"}
+    tier = "lead" if (review or t.risk in ("medium", "high")) else "sub"
+    pref_key = "qa" if review else (role if role in ROLE_PREFERENCE else "general")
+    order = {p: i for i, p in enumerate(ROLE_PREFERENCE[pref_key])}
+    evals = evaluate_all(s, quota_pools or [], now_ms)
+
+    eligible = []
+    for e in evals:
+        if not e["available"]:
+            continue
+        agent, model, effort, _src = mod_cat.resolve_tier(s, e["pool"], tier)
+        fam = model_family(agent, model)
+        same_family = bool(review and builders and fam in builders)
+        if same_family and t.risk == "high":
+            e["eligible"] = False
+            e["skipReason"] = f"高风险审查不能与实现者同族（{fam}）"
+            continue
+        e["eligible"] = True
+        eligible.append((e, agent, model, effort, fam, same_family))
+
+    if not eligible:
+        reasons = [f"{e['pool']}：{e.get('skipReason') or e['reason']}" for e in evals]
+        raise Refused("没有可用的额度池或异构候选", reasons, "调整池策略（ap pool list）或换用其他模型")
+
+    eligible.sort(key=lambda item: (
+        1 if item[5] else 0,
+        0 if item[0]["expiryBoost"] else 1,
+        -(item[0]["slackPct"] if item[0]["slackPct"] is not None else -999.0),
+        -(item[0]["minRemaining"] if item[0]["minRemaining"] is not None else -1.0),
+        order.get(item[0]["pool"], 99),
+    ))
+    best_e, agent, model, effort, fam, same_family = eligible[0]
+    why = (f"临期优先（剩 {best_e['weeklyLeftHours']}h，余 {best_e['weeklyRemaining']}%）" if best_e["expiryBoost"]
+           else f"pace 均衡（余 {best_e['minRemaining']}%，松弛 {best_e['slackPct']}%）" if best_e["slackPct"] is not None
+           else f"余量优先（剩余 {best_e['minRemaining']}%）")
+    if review and builders:
+        why += f" · 同族兜底（{fam}）" if same_family else f" · 异构避开 {','.join(sorted(builders))}"
+    return {
+        "task": task_id,
+        "review": review,
+        "role": pref_key,
+        "tier": tier,
+        "agent": agent,
+        "model": model,
+        "effort": effort,
+        "family": fam,
+        "pool": best_e["pool"],
+        "reason": why,
+        "pools": [{"pool": e["pool"], "available": e["available"], "eligible": e.get("eligible", False),
+                   "minRemaining": e["minRemaining"], "paused": e["paused"],
+                   "reason": e.get("skipReason") or e["reason"]} for e in evals],
+    }
+
+
+def _check_pool_name(pool: str) -> None:
+    if pool not in POOLS:
+        raise Refused(f"未知额度池 {pool}，可选：{'、'.join(POOLS)}")
+
+
+@command
+def pool_list(actor: Actor, quota_pools: list[dict] | None = None) -> dict:
+    """查看全部额度池策略与实时余量。"""
+    from . import monitor
+
+    live = quota_pools if quota_pools is not None else (monitor.quota.get("pools") or [])
+    with read() as s:
+        return {"pools": evaluate_all(s, live), "quotaAt": monitor.quota.get("at", 0), "quotaError": monitor.quota.get("error")}
+
+
+@command
+def check_quota_cmd(actor: Actor, agent: str, model: str = "", task: str | None = None, quota_pools: list[dict] | None = None) -> dict:
+    """派工前按数据库池策略校验额度、暂停状态与模型守卫。"""
+    from . import monitor
+
+    live = quota_pools if quota_pools is not None else (monitor.quota.get("pools") or [])
+    with read() as s:
+        if task:
+            t = get(s, Task, task, "任务")
+            validate_model_guard(None if model in ("", "默认", "未提供") else model, t.risk, s)
+        else:
+            validate_model_guard(None if model in ("", "默认", "未提供") else model, "low", s)
+        bad = check_quota(s, agent, model, live)
+        if bad:
+            return {"ok": False, "error": bad[0], "available": bad[1]}
+        return {"ok": True, "pool": pool_of(agent, model)}
+
+
+@command
+def pool_pause(actor: Actor, pool: str, reason: str = "") -> dict:
+    """暂停指定额度池，立即阻止后续自动和手动派工。"""
+    _check_pool_name(pool)
+    clean_reason = reason.strip()[:200] or None
+    with tx() as s:
+        row = s.get(PoolPolicy, pool) or PoolPolicy(pool=pool, min_remaining_pct=DEFAULT_MIN_REMAINING, window_policy="all")
+        row.paused = True
+        row.pause_reason = clean_reason
+        row.updated_at = now()
+        s.add(row)
+        log(s, "_platform", f"暂停额度池 {pool}" + (f"：{clean_reason}" if clean_reason else ""), source=actor.source, actor=actor.label)
+    bump()
+    return {"pool": pool, "paused": True, "reason": clean_reason}
+
+
+@command
+def pool_resume(actor: Actor, pool: str) -> dict:
+    """恢复指定额度池。"""
+    _check_pool_name(pool)
+    with tx() as s:
+        row = s.get(PoolPolicy, pool) or PoolPolicy(pool=pool, min_remaining_pct=DEFAULT_MIN_REMAINING, window_policy="all")
+        row.paused = False
+        row.pause_reason = None
+        row.updated_at = now()
+        s.add(row)
+        log(s, "_platform", f"恢复额度池 {pool}", source=actor.source, actor=actor.label)
+    bump()
+    return {"pool": pool, "paused": False}
+
+
+@command
+def pool_config(actor: Actor, pool: str, min_remaining_pct: float | None = None,
+                window_policy: Literal["all", "weekly_only"] | None = None) -> dict:
+    """配置单池剩余下限（0–90%）与校验窗口策略（all / weekly_only）。"""
+    _check_pool_name(pool)
+    if min_remaining_pct is not None and not (0.0 <= min_remaining_pct <= 90.0):
+        raise Refused("min_remaining_pct 须在 0 到 90 之间")
+    if window_policy is not None and window_policy not in WINDOW_POLICIES:
+        raise Refused(f"window_policy 须为 {' 或 '.join(WINDOW_POLICIES)}")
+    if min_remaining_pct is None and window_policy is None:
+        raise Refused("请至少提供 --min-remaining 或 --window-policy 之一")
+    with tx() as s:
+        row = s.get(PoolPolicy, pool) or PoolPolicy(pool=pool, min_remaining_pct=DEFAULT_MIN_REMAINING, window_policy="all")
+        if min_remaining_pct is not None:
+            row.min_remaining_pct = float(min_remaining_pct)
+        if window_policy is not None:
+            row.window_policy = window_policy
+        row.updated_at = now()
+        s.add(row)
+        eff_min, eff_win = row.min_remaining_pct, row.window_policy
+        log(s, "_platform", f"更新额度池 {pool}：下限 {eff_min:g}% · 窗口 {eff_win}", source=actor.source, actor=actor.label)
+    bump()
+    return {"pool": pool, "minRemainingPct": eff_min, "windowPolicy": eff_win}
+
+
+@command
+def route(actor: Actor, task: str, review: bool = False, role: str = "general", quota_pools: list[dict] | None = None) -> dict:
+    """只读试算最佳模型与额度池。"""
+    from . import monitor
+
+    live_pools = quota_pools if quota_pools is not None else (monitor.quota.get("pools") or [])
+    if not live_pools:
+        from .workers import pools as fetch_pools
+
+        try:
+            live_pools = fetch_pools()
+        except Exception:
+            live_pools = []
+    with read() as s:
+        return recommend(s, task, review=review, role=role, quota_pools=live_pools)

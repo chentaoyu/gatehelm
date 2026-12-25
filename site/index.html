@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Gatehelm 闸舵 · 本地多 Agent 任务、验收与发布平台</title>
+  <meta name="description" content="在自己的 Mac 上管理多个项目的 AI 任务：需求主题、多 Agent 派工与异构 QA、集成列车、语义化版本分级发布。">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f766e'/%3E%3Cpath d='M9 8v16M23 8v16M9 16h14' stroke='white' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="wrap top">
+    <a class="brand" href="./">Gatehelm <span>闸舵</span></a>
+    <nav aria-label="页面导航">
+      <a href="#flow">能力</a>
+      <a href="#clients">客户端</a>
+      <a href="#changelog">更新日志</a>
+      <a href="https://github.com/chentaoyu/gatehelm">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="wrap hero">
+      <p class="badge" id="version" role="status">v1.0.0</p>
+      <h1>让 Agent 干活，<br>闸门和舵在你手里。</h1>
+      <p class="lead">Gatehelm（闸舵）是跑在你自己 Mac 上的 AI 项目管理平台：把需求拆成任务派给多个 Agent，用独立 QA 和门禁验收，再按版本发布。任务记录和代码仓库保存在你的电脑上。</p>
+
+      <div class="install">
+        <p class="label" id="install-label">在终端里执行一行命令完成安装</p>
+        <div class="command">
+          <code id="command" aria-labelledby="install-label">curl -fsSL https://chentaoyu.github.io/gatehelm/install.sh | bash</code>
+          <button type="button" id="copy">复制</button>
+        </div>
+        <p class="hint">脚本会核对 SHA-256、安装到“应用程序”、准备运行环境和 <code>ap</code> 命令。<a href="install.sh">先看脚本内容</a></p>
+      </div>
+
+      <div class="actions">
+        <a class="button" id="dmg" href="https://github.com/chentaoyu/gatehelm/releases/latest">下载 macOS .dmg</a>
+        <a class="button quiet" href="https://github.com/chentaoyu/gatehelm">查看 GitHub 仓库</a>
+      </div>
+      <dl class="facts">
+        <div><dt>系统要求</dt><dd id="arch">macOS 13 及以上</dd></div>
+        <div id="sha-row" hidden><dt>.dmg 的 SHA-256</dt><dd><code id="sha"></code></dd></div>
+      </dl>
+      <details>
+        <summary>手动安装 .dmg 时打不开怎么办（Gatekeeper）</summary>
+        <p>安装包没有 Apple 公证，系统会拦截从浏览器下载的副本。先把 Gatehelm 拖进“应用程序”，核对 SHA-256，然后执行：</p>
+        <pre><code>xattr -cr /Applications/Gatehelm.app</code></pre>
+        <p>也可以在“系统设置 → 隐私与安全性”里选择“仍要打开”。首次启动需要联网准备运行环境。</p>
+      </details>
+    </section>
+
+    <section class="wrap" id="flow">
+      <h2>从一句需求到线上版本</h2>
+      <ol class="flow">
+        <li><h3>需求主题</h3><p>先立 Topic，写清目标、不做什么和达成条件，再拆成有范围边界的任务。</p></li>
+        <li><h3>多 Agent 派工与异构 QA</h3><p>按各家额度路由到合适的模型；实现和审查分开，高风险改动强制换一个模型家族复核。</p></li>
+        <li><h3>集成列车</h3><p>任务全部关闭后在隔离副本里合并、交叉验证，你确认后才写入主线。</p></li>
+        <li><h3>语义化版本分级发布</h3><p>每次发布带 vX.Y.Z 版本号；高风险、数据库迁移和避让时段停下来等你批准。</p></li>
+        <li><h3>部署工厂与只读日志</h3><p>零交叉的 2D 画布看清每个环境跑着什么版本，只读查看 Pod 实例和脱敏日志。</p></li>
+      </ol>
+    </section>
+
+    <section class="wrap" id="clients">
+      <h2>支持的 Agent 客户端</h2>
+      <table>
+        <thead><tr><th scope="col">层级</th><th scope="col">客户端</th><th scope="col">接入方式</th></tr></thead>
+        <tbody>
+          <tr>
+            <th scope="row"><span class="tier">Tier 1</span>原生全闭环编排</th>
+            <td>Claude Code、Codex、Antigravity，配合 Orca</td>
+            <td>可做主会话，也可经 Orca 受管派工：按额度路由、启动 Worker、登记交付与审查。</td>
+          </tr>
+          <tr>
+            <th scope="row"><span class="tier">Tier 2</span>经 Orca 动态发现</th>
+            <td>OpenCode、DeepSeek Harness</td>
+            <td>模型由 Orca 动态发现。OpenCode 可做主会话；DeepSeek Harness 不写入全局规则。</td>
+          </tr>
+          <tr>
+            <th scope="row"><span class="tier">Tier 3</span>通用终端主会话</th>
+            <td>Gemini CLI、Cursor、Windsurf、Aider</td>
+            <td>在终端里用 <code>ap</code> 做主会话。Cursor、Windsurf 的全局规则须在各自设置里手动添加。</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="pair">
+        <div>
+          <h3>和 CC Switch、Orca 是搭档</h3>
+          <p>CC Switch 管“用哪个账号和供应商配置”，Orca 管“Agent 在哪个终端和工作树里运行”，Gatehelm 管“做什么、派给谁、怎么验收、何时发布”。三者各管一段，Gatehelm 不接管前两者的配置。</p>
+        </div>
+        <div>
+          <h3>零侵入的受管规则块</h3>
+          <p>Claude Code、Codex、Antigravity、OpenCode 和 Gemini CLI 支持写入全局规则，且只在你手动勾选后写入。内容限定在起止标记之间，标记外的文字不改动，移除时也只删这一块。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap" id="changelog">
+      <h2>更新日志</h2>
+      <div id="releases"><p class="hint">还没有正式发布的版本。</p></div>
+      <p class="hint"><a href="https://github.com/chentaoyu/gatehelm/releases">在 GitHub 查看全部版本</a></p>
+    </section>
+  </main>
+
+  <footer class="wrap">Gatehelm 闸舵 · 本地运行，仅支持 macOS</footer>
+  <script src="app.js"></script>
+</body>
+</html>

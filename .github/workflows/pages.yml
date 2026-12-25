@@ -1,0 +1,104 @@
+name: pages
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths: ["site/**", "scripts/install.sh", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.event_name == 'release' && 'dispatch' || 'deploy' }}
+  cancel-in-progress: false
+
+jobs:
+  # github-pages 环境默认只允许默认分支部署，Tag 上触发的发布事件转到默认分支重新运行
+  redispatch:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+
+  deploy:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 按最新 Release 生成 version.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          if ! gh api "repos/${{ github.repository }}/releases/latest" > "$work/latest.json" 2> "$work/error"; then
+            grep -q "HTTP 404" "$work/error" || { cat "$work/error" >&2; exit 1; }
+            echo "还没有发布版本，沿用仓库里的 version.json"
+            exit 0
+          fi
+          gh api "repos/${{ github.repository }}/releases?per_page=10" > "$work/list.json"
+          tag="$(jq -r .tag_name "$work/latest.json")"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$work/assets" --pattern SHA256SUMS.txt --pattern latest.json
+          python3 - "$work" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          release = json.loads((work / "latest.json").read_text())
+          built = json.loads((work / "assets/latest.json").read_text())
+          sums = dict(reversed(line.split()) for line in (work / "assets/SHA256SUMS.txt").read_text().splitlines())
+          urls = {a["name"]: a["browser_download_url"] for a in release["assets"]}
+
+          def pick(end):
+              return next((name for name in urls if name.endswith(end)), None)
+
+          dmg, tarball = pick(".dmg"), pick(".app.tar.gz")
+          if not dmg or not tarball:
+              sys.exit(f"{release['tag_name']} 缺少 .dmg 或 .app.tar.gz")
+          out = Path("site/version.json")
+          data = json.loads(out.read_text())
+          data.update({
+              "version": release["tag_name"].removeprefix("v"),
+              "tag": release["tag_name"],
+              "publishedAt": release["published_at"],
+              "repo": os.environ["GITHUB_REPOSITORY"],
+              "arch": built.get("arch"),
+              "notes": release.get("body") or "",
+              "assets": {"dmg": urls[dmg], "tarball": urls[tarball], "sha256": urls.get("SHA256SUMS.txt")},
+              "checksums": {"dmg": sums.get(dmg), "tarball": sums.get(tarball)},
+              "releases": [
+                  {"tag": r["tag_name"], "publishedAt": r["published_at"], "notes": r.get("body") or ""}
+                  for r in json.loads((work / "list.json").read_text())
+                  if not r["draft"] and not r["prerelease"]
+              ],
+          })
+          out.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+          PY
+
+      - name: 同步安装脚本
+        run: cp scripts/install.sh site/install.sh
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

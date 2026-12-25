@@ -1,0 +1,90 @@
+# 示例：把一个前后端项目部署到本机 Kubernetes。
+# 复制到 projects/<你的项目>/project.yaml 再改名称、路径和命令。字段说明见 docs/DEPLOY.md。
+id: example-k8s
+name: K8s 示例项目
+instructions: [AGENTS.md]
+risk_high: ["backend/migrations/**", "deploy/**"]
+tests: project
+test_files: ["backend/tests/**", "web/tests/**"]
+rules:
+  - match: ["backend/**"]
+    notes:
+      - "Python 单模块不超过 800 行，只跑与改动有关的测试，不跑全量"
+  - match: ["web/**"]
+    notes:
+      - "工作目录缺少 node_modules 时，先运行 pnpm --dir web install --frozen-lockfile"
+verify:
+  - { name: 卫生检查, use: hygiene, max_py_lines: 800, max_ui_lines: 600 }
+  - { name: 后端测试, cmd: [uv, run, --project, backend, pytest, backend/tests], timeout_s: 300 }
+  - name: 前端测试
+    cmd: [bash, -euc, "pnpm --dir web install --frozen-lockfile && pnpm --dir web test && pnpm --dir web build"]
+    timeout_s: 300
+  - { name: 全量门禁, cmd: [bash, scripts/test-all.sh], timeout_s: 1800 }
+verify_profiles:
+  docs_only:
+    match: ["docs/**", "README.md", "AGENTS.md", "CLAUDE.md"]   # 只写真正的文档。会打进镜像的 .md（如 prompts）不能算，否则改了内容却不跑测试
+    steps: ["卫生检查"]
+  web_only:
+    match: ["web/**"]
+    steps: ["卫生检查", "前端测试"]
+  backend_only:
+    match: ["backend/src/**", "backend/tests/**"]
+    steps: ["卫生检查", "后端测试"]
+  full:
+    match: ["**"]
+    steps: ["卫生检查", "全量门禁"]
+
+services:
+  api:
+    image: example-api
+    file: deploy/Dockerfile
+    target: api
+    paths: &backend [".dockerignore", "deploy/Dockerfile", "backend/pyproject.toml", "backend/uv.lock", "backend/src/**", "backend/migrations/**", "prompts/**", "skills/**"]
+  worker:               # 与 api 用同一份代码，单独一个镜像名，才能分开部署
+    { image: example-worker, file: deploy/Dockerfile, target: worker, paths: *backend, avoid: ["19:00-20:30"] }
+  web:
+    image: example-web
+    context: web
+    file: web/Dockerfile
+    paths: ["web/**"]
+
+environments:
+  prod:
+    name: 本机 K8s
+    production: true
+    approve: user       # 改成 agent 后主会话可以批准；包含数据库迁移时仍须用户批准
+    use: kubernetes
+    context: docker-desktop
+    namespace: example-prod
+    url: http://127.0.0.1:30080
+    block_paths: ["deploy/k8s/**"]   # 平台只更新镜像和 settings，清单改动须人工处理
+    workloads:
+      api: [deployment/api]
+      worker: [deployment/worker]
+      web: [deployment/web]
+    settings:           # 功能开关，不能写密钥
+      deployment/api: { FEATURE_SEARCH: "1" }
+    timeout_s: 420
+    health: { url: "http://127.0.0.1:30080/api/health", contains: ok, wait_s: 120 }
+    smoke:
+      - name: 观察 40 秒没有重启
+        cmd:
+          - bash
+          - -euo
+          - pipefail
+          - -c
+          - |
+            pods() { kubectl --context docker-desktop -n example-prod get pods -o json -l 'app.kubernetes.io/name in (api,worker,web)'; }
+            show='import json,sys
+            rows = []
+            for p in json.load(sys.stdin)["items"]:
+                if p["metadata"].get("deletionTimestamp"): continue   # 滚动更新中正在退场的旧 Pod 不算重启
+                if (p["metadata"].get("ownerReferences") or [{}])[0].get("kind") != "ReplicaSet": continue
+                for c in p["status"].get("containerStatuses") or [{"name": "?", "ready": False, "restartCount": -1}]:
+                    rows.append(" ".join(map(str, (p["metadata"]["name"], c["name"], c["ready"], c["restartCount"]))))
+            print("\n".join(sorted(rows)))'
+            before=$(pods | /usr/bin/python3 -c "$show"); sleep 40; after=$(pods | /usr/bin/python3 -c "$show")
+            echo "$after"
+            [ -n "$after" ] || { echo "没有找到运行中的 Pod"; exit 1; }
+            [ "$before" = "$after" ] || { echo "40 秒内有变化，之前是："; echo "$before"; exit 1; }
+            ! grep -q False <<< "$after"

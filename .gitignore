@@ -1,0 +1,11 @@
+repos/
+data/
+.env
+.env.*
+__pycache__/
+.venv/
+node_modules/
+.DS_Store
+dist/
+# 本机私有项目配置，不进公开仓库。其他名称的写进 .git/info/exclude
+projects/*.local/
