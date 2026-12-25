@@ -2,6 +2,7 @@ import { Link, useNavigate } from '@tanstack/react-router'
 import { Alert, App, Button, Card, Input, Modal, Tooltip } from 'antd'
 import { useEffect, useState, type ReactNode } from 'react'
 import { RISK, SOURCE, STATUS, clock, inbox, isClosed, missingForClose, type Decision, type LogEvent, type Risk, type Source, type Status, type Task, type Tone } from './model'
+import { ProjectScaffold } from './project-scaffold'
 import { store, useScoped, useStore, live } from './store'
 
 export const Mark = ({ tone, children }: { tone: Tone; children: ReactNode }) => <span className={`mark ${tone}`}>{children}</span>
@@ -93,6 +94,8 @@ export function InboxList({ onNavigate }: { onNavigate?: () => void }) {
   const scoped = useScoped()
   const box = inbox(scoped)
   const [trusting, setTrusting] = useState<string>()
+  /** 纯代码合并交付或没有部署环境的项目，合入后没有部署这一步 */
+  const deploys = (project: string) => scoped.allProjects.find((p) => p.id === project)?.deliveryMode !== 'merge_only' && scoped.environments.some((e) => e.project === project)
   if (!useInboxCount()) return <div className="empty">没有等你处理的事</div>
   return (
     <>
@@ -116,7 +119,7 @@ export function InboxList({ onNavigate }: { onNavigate?: () => void }) {
           <li key={`merge-${m.id}`}>
             <div className="meta"><span className="mono">{m.integration?.id}</span><Link to="/topics" search={{ id: m.id }} onClick={onNavigate}>{m.id}</Link></div>
             <div style={{ fontWeight: 500, margin: '2px 0' }}>可以合入主线：{m.name}</div>
-            <div className="muted">交叉验证已通过（{m.integration?.commit}）。<Link to="/topics" search={{ id: m.id }} onClick={onNavigate} style={whole}>前往画布合入并部署</Link></div>
+            <div className="muted">交叉验证已通过（{m.integration?.commit}）。<Link to="/topics" search={{ id: m.id }} onClick={onNavigate} style={whole}>前往画布{deploys(m.project) ? '合入并部署' : '合入主线'}</Link></div>
           </li>
         ))}
         {box.failed.map((r) => (
@@ -155,17 +158,23 @@ export function TrustModal({ id, onClose }: { id?: string; onClose: () => void }
   const [seen, setSeen] = useState<string>()
   const [shown, setShown] = useState<string>()
   const [diff, setDiff] = useState<string>()
-  useEffect(() => { setSeen(project?.configHash); setShown(project?.testCommand); setDiff(project?.configDiff) }, [id])
-  return (
-    <Modal title={`确认信任：${project?.name ?? ''}`} open={!!project} okText="确认信任" cancelText="取消" okButtonProps={{ disabled: !live && !command.trim() }} onCancel={onClose}
+  /** 打开配置与编排时先收起本窗口；回来时配置可能已经改过，重新记录看到的内容 */
+  const [configuring, setConfiguring] = useState(false)
+  useEffect(() => { setConfiguring(false) }, [id])
+  useEffect(() => { if (!configuring) { setSeen(project?.configHash); setShown(project?.testCommand); setDiff(project?.configDiff) } }, [id, configuring])
+  return (<>
+    <Modal title={`确认信任：${project?.name ?? ''}`} open={!!project && !configuring} okText="确认信任" cancelText="取消" okButtonProps={{ disabled: live ? !!project?.configError : !command.trim() }} onCancel={onClose}
       onOk={() => act(async () => { await store.trust(id!, live ? seen ?? '' : command); setCommand(''); onClose() }, '已确认，可以派工')}>
       <p>确认后，Worker 可以在这个项目的独立工作树里修改代码，平台会运行下面的测试命令。</p>
+      {project?.configError && <Alert type="error" showIcon title="项目配置有误" description={project.configError} style={{ marginBottom: 12 }} />}
       {live ? <div>将运行：<b>{shown ?? '配置有误，请先修正'}</b><div className="muted">来自 projects/{id}/project.yaml，之后改动需要重新确认</div>{diff && <><div style={{ marginTop: 12 }}>上次确认后的改动（- 原来，+ 现在）</div><pre className="log" tabIndex={0} aria-label="配置改动">{diff}</pre></>}</div> : <>
         <label htmlFor="command">测试命令</label>
         <Input id="command" className="mono" value={command} onChange={(e) => setCommand(e.target.value)} placeholder="pnpm test" style={{ marginTop: 8 }} />
       </>}
+      <Button type="link" style={{ padding: 0, marginTop: 8 }} onClick={() => setConfiguring(true)}>配置与 Agent 编排</Button>
     </Modal>
-  )
+    <ProjectScaffold id={configuring ? id : undefined} onClose={() => setConfiguring(false)} onTrust={() => setConfiguring(false)} />
+  </>)
 }
 
 export function ReturnModal({ id, onClose }: { id?: string; onClose: () => void }) {

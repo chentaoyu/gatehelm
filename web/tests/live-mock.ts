@@ -1,9 +1,9 @@
 import type { Page } from '@playwright/test'
-import type { Environment, Milestone, Project, Task, TopicIntegration } from '../src/model'
+import { DELIVERY, DELIVERY_MODES, type DeliveryMode, type Environment, type Milestone, type ProbeResult, type Project, type ScaffoldInfo, type Task, type TopicIntegration } from '../src/model'
 import type { State } from '../src/store'
 
 /** 用浏览器路由模拟平台后台，让页面走真实数据源（live）分支。EventSource 换成可手动触发的假对象。 */
-const project: Project = { id: 'demo', name: '演示项目', path: '/tmp/demo', branch: 'main', trusted: true, mode: '半自动', paused: false }
+export const project: Project = { id: 'demo', name: '演示项目', path: '/tmp/demo', branch: 'main', trusted: true, mode: '半自动', paused: false }
 
 export const task = (id: string, milestone: string, patch: Partial<Task> = {}): Task => ({
   id, project: 'demo', milestone, title: `任务 ${id}`, status: 'done', risk: 'low', goal: id, nonGoals: '无', scope: ['src/**'], updatedAt: 1000,
@@ -52,3 +52,22 @@ export async function mockLive(page: Page, state: State = liveState()) {
   await page.route('**/api/state', (r) => r.fulfill({ json: backend.state }))
   return Object.assign(backend, { push: () => page.evaluate(() => (window as unknown as { __push: () => void }).__push()) })
 }
+
+export const probeResult = (deliveryMode: DeliveryMode = 'docker_compose', patch: Partial<ProbeResult> = {}): ProbeResult => ({
+  ok: true, path: '/tmp/sample', name: 'sample', id: 'sample', prefix: 'SAM', branch: 'main', dirtyFiles: 2, testFilesFound: 7,
+  stacks: ['Node · pnpm', 'Python · uv', 'Docker Compose'], recommendedMode: 'docker_compose', modeReason: '发现 compose.yaml',
+  modes: DELIVERY_MODES.map((id) => ({ id, label: DELIVERY[id].label, summary: DELIVERY[id].summary, recommended: id === 'docker_compose' })),
+  verify: [{ name: '卫生检查', use: 'hygiene' }, { name: `步骤-${deliveryMode}`, cmd: ['pnpm', 'test'] }], services: [],
+  draftYaml: `id: sample\ndelivery_mode: ${deliveryMode}\n`, warnings: [], ...patch,
+})
+
+export const scaffoldInfo = (patch: Partial<ScaffoldInfo> = {}): ScaffoldInfo => ({
+  project: 'demo', name: '演示项目', path: '/tmp/demo', configPath: '/tmp/gh/projects/demo/project.yaml',
+  deliveryMode: 'merge_only', recommendedMode: 'kubernetes', modeReason: '发现 deploy 目录下的清单', stacks: ['Python · uv'],
+  prompt: '请起草演示项目的 project.yaml。\n只改这一个文件。', cliCommand: 'ap project scaffold demo', validateCommand: 'ap project validate demo',
+  availableAgents: [
+    { id: 'claude', name: 'Claude Code', installed: true, bin: '/usr/local/bin/claude' },
+    { id: 'codex', name: 'Codex', installed: false, bin: null },
+  ],
+  ...patch,
+})

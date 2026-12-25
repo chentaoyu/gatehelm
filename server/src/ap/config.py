@@ -1,8 +1,11 @@
 """产品信息、路径、端口与项目配置。"""
 import hashlib
+import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -31,6 +34,27 @@ DATA, REPOS, PROJECTS = ROOT / "data", ROOT / "repos", ROOT / "projects"
 PORT = int(os.environ.get("AP_PORT", "7430"))
 URL = f"http://127.0.0.1:{PORT}"
 USES = {"pytest", "playwright", "hygiene"}
+DELIVERY_MODES = ("merge_only", "local_service", "docker_compose", "kubernetes", "package_release", "custom_command")
+MODE_TEXT = {
+    "merge_only": ("纯代码合并主线", "测试通过并合入主分支即交付，不配置部署环境"),
+    "local_service": ("本地服务", "用本地命令启动或重启服务，并做健康检查"),
+    "docker_compose": ("Docker Compose", "构建镜像并用本机 Compose 启动"),
+    "kubernetes": ("Kubernetes 集群", "构建镜像并滚动更新已有 Deployment"),
+    "package_release": ("客户端 / 发包发布", "构建并发布安装包或软件包，发布前须用户批准"),
+    "custom_command": ("自定义命令", "用项目自己的部署与退回命令"),
+}
+MAX_CONFIG = 32 * 1024      # 看板可读写的 project.yaml 上限（字符）
+PLACEHOLDER = "待填写"
+SCHEMA_GUIDE = """project.yaml 的字段：
+- id、name、delivery_mode（merge_only、local_service、docker_compose、kubernetes、package_release、custom_command）
+- tests：project（测试在仓库里，须写 test_files）或 platform（测试由平台保存）
+- verify：非空列表，每步有 name，并且只能填 cmd（参数数组）或 use（pytest、playwright、hygiene）之一。验证在全新检出的目录里运行，需要先装依赖
+- risk_high、instructions：路径列表
+- services：{名称: {image（不带标签）, context, file, target, paths}}
+- environments：merge_only 不写。每个环境有 use（docker、kubernetes、command）
+  docker：file 指向 Compose 文件；kubernetes：context、namespace、workloads {服务名: [deployment/名称:容器名]}
+  command：deploy 与 rollback（步骤列表）、baseline；生产环境（production: true）须有 health（url 或 cmd）
+要求：命令必须是仓库里实际存在、可以运行的命令；不能写任何密钥；不能留占位内容。"""
 
 
 class Refused(Exception):
@@ -72,7 +96,121 @@ def parse_config(text: str) -> dict:
     check_rules(cfg)
     check_verify_profiles(cfg)
     check_delivery(cfg)
+    check_delivery_mode(cfg)
     return cfg
+
+
+def checked_config(text: str) -> dict:
+    """parse_config 之外，结构异常和占位内容也一律拒绝。"""
+    try:
+        cfg = parse_config(text)
+        flat = json.dumps(cfg, ensure_ascii=False, default=str)
+    except Refused:
+        raise
+    except Exception as e:
+        raise Refused(f"项目配置结构不正确：{type(e).__name__}") from e
+    if PLACEHOLDER in flat:
+        raise Refused(f"项目配置里还有“{PLACEHOLDER}”占位内容", next="填写真实的命令后再试")
+    return cfg
+
+
+def read_config(project: str) -> str:
+    path = config_path(project)
+    return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+
+
+def write_config(project: str, text: str) -> None:
+    """原子写入。覆盖前把原文件留一份 project.yaml.bak。"""
+    path = config_path(project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file() and path.read_bytes() != text.encode():
+        shutil.copyfile(path, path.with_name("project.yaml.bak"))
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".project.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def declared_mode(text: str) -> str:
+    """配置解析不了时，尽量读出写明的交付形态。"""
+    try:
+        cfg = yaml.safe_load(text)
+        mode = cfg.get("delivery_mode") if isinstance(cfg, dict) else None
+    except (yaml.YAMLError, ValueError, RecursionError):
+        mode = None
+    return mode if mode in DELIVERY_MODES else "merge_only"
+
+
+def state_fields(text: str, cfg: dict | None) -> dict:
+    """看板项目卡片里与配置有关的字段。"""
+    error = None
+    if cfg is None and text:
+        try:
+            parse_config(text)
+        except Refused as e:
+            error = e.message
+    return {"deliveryMode": infer_delivery_mode(cfg) if cfg else declared_mode(text), "configYaml": text[:MAX_CONFIG], "configError": error}
+
+
+def kept_config(path: Path) -> tuple[str, list[str]]:
+    """导入时已有配置文件：保留不覆盖，按它的内容报告交付形态。"""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        return infer_delivery_mode(checked_config(text)), ["已有 project.yaml，保留原文件，没有按这次的参数生成"]
+    except Refused as e:
+        return declared_mode(text), [f"已有 project.yaml，保留原文件，但它还不能通过校验：{e.message}"]
+
+
+def check_options(delivery_mode: str | None, env_url: str | None) -> None:
+    if delivery_mode and delivery_mode not in DELIVERY_MODES:
+        raise Refused(f"交付形态须为 {'、'.join(DELIVERY_MODES)} 之一")
+    if env_url and not env_url.startswith(("http://", "https://")):
+        raise Refused("环境地址须以 http:// 或 https:// 开头")
+
+
+def referenced_files(cfg: dict) -> list[str]:
+    """配置里引用的相对路径。只提示，不阻塞。"""
+    out = list(cfg.get("instructions") or [])
+    services = cfg.get("services") or {}
+    for e in (cfg.get("environments") or {}).values():
+        if e["use"] == "docker":
+            out.append(e.get("file", "compose.yaml"))
+        steps = [*(e.get("before") or []), *(e.get("deploy") or []), *(e.get("rollback") or [])]
+        out += [a for x in steps for a in x.get("cmd") or [] if re.fullmatch(r"\S+/\S+\.sh", a)]
+    built = {s for e in (cfg.get("environments") or {}).values() if e["use"] != "command"
+             for s in (e.get("workloads") or e.get("services", services))}
+    out += [services[s].get("file") or str(Path(services[s].get("context", ".")) / "Dockerfile") for s in built]
+    for step in cfg["verify"]:
+        out += [a for a in step.get("cmd") or [] if re.fullmatch(r"\S+/\S+\.sh", a)]
+        out += [step[k] for k in ("requirements", "serve") if step.get(k)]
+    return [p for p in dict.fromkeys(out) if isinstance(p, str) and not Path(p).is_absolute() and ".." not in Path(p).parts]
+
+
+def check_delivery_mode(cfg: dict) -> None:
+    """delivery_mode 可省略（存量配置按环境推断）；写了就须是已知形态。"""
+    if "delivery_mode" not in cfg:
+        return
+    if cfg["delivery_mode"] not in DELIVERY_MODES:
+        raise Refused(f"delivery_mode 须为 {'、'.join(DELIVERY_MODES)} 之一")
+    if cfg["delivery_mode"] == "merge_only" and cfg.get("environments"):
+        raise Refused("delivery_mode 为 merge_only 时不应配置 environments，请清空 environments 或改选对应部署形态")
+
+
+def infer_delivery_mode(cfg: dict | None) -> str:
+    """交付形态：显式写明的优先，否则按 environments 的类型推断。"""
+    cfg = cfg or {}
+    if cfg.get("delivery_mode"):
+        return cfg["delivery_mode"]
+    envs = cfg.get("environments")
+    if not envs:
+        return "merge_only"
+    uses = {e.get("use") for e in envs.values() if isinstance(e, dict)}
+    if "kubernetes" in uses:
+        return "kubernetes"
+    return "docker_compose" if "docker" in uses else "custom_command"
 
 
 def check_rules(cfg: dict) -> None:

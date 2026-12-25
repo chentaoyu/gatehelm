@@ -1,3 +1,4 @@
+import type { DeliveryMode, ImportOptions } from './model'
 import type { Sample, State, View } from './store'
 
 /** 真实后台的数据源。方法与示例数据源相同，只是返回 Promise。 */
@@ -45,7 +46,14 @@ export function createLive(first: State): Sample {
     releaseLease: (project: string) => call('release_lease', { project }),
     refreshModels: () => call('model_refresh', {}),
     toggleModelDisabled: (model: string, disabled: boolean, agent?: string) => call('model_toggle', { model, disabled, ...(agent ? { agent } : {}) }),
-    importProject: (name: string, path: string) => call('project_add', { name, path }),
+    importProject: (name: string, path: string, options: ImportOptions = {}) => call('project_add', { name, path, ...options }),
+    probeProject: (path: string, deliveryMode?: DeliveryMode) => post('/api/projects/probe', { path, ...(deliveryMode ? { deliveryMode } : {}) }),
+    // 只读接口也要带 X-AP-Web：浏览器同源 GET 不会自动带，后台据此拒绝
+    projectScaffold: (project: string) => request(`/api/projects/${encodeURIComponent(project)}/scaffold`, { cache: 'no-store', headers: { 'X-AP-Web': '1' } }),
+    validateProject: (project: string) => call('project_validate', { project }),
+    saveProjectConfig: (project: string, yaml: string) => call('project_config_save', { project, yaml_text: yaml }),
+    runScaffold: (project: string, agent: string, deliveryMode?: DeliveryMode, notes?: string) =>
+      call('project_scaffold_run', { project, agent, ...(deliveryMode ? { delivery_mode: deliveryMode } : {}), ...(notes ? { notes } : {}) }),
     trust: (id: string, seen: string) => call('trust', { project: id, seen }),
     verify: async (id: string) => {
       try { return { missing: [], ...await call('test', { task: id }) as { run: string; reused?: boolean } } } catch (e) {
@@ -65,11 +73,21 @@ export function createLive(first: State): Sample {
   return live as unknown as Sample
 }
 
-class Refused extends Error { constructor(message: string, public missing: string[]) { super(message) } }
+export class Refused extends Error { constructor(message: string, public missing: string[]) { super(message) } }
 
-export async function send(name: string, args: Record<string, unknown>): Promise<unknown> {
-  const r = await fetch(`/api/do/${name}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AP-Web': '1' }, body: JSON.stringify(args) })
-  const body = await r.json() as { error?: string; missing?: string[]; next?: string }
-  if (!r.ok) throw new Refused([body.error, body.missing?.length ? '' : body.next].filter(Boolean).join('。'), body.missing ?? [])
+/** 给界面看的错误说明：带上门禁缺少的内容 */
+export const errorText = (e: unknown) => [(e as Error).message, ...(e instanceof Refused ? e.missing : [])].filter(Boolean).join('；')
+
+export const send = (name: string, args: Record<string, unknown>) => post(`/api/do/${name}`, args)
+
+const post = (url: string, args: Record<string, unknown>) =>
+  request(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AP-Web': '1' }, body: JSON.stringify(args) })
+
+async function request(url: string, init: RequestInit): Promise<unknown> {
+  const r = await fetch(url, init)
+  // 旧后台没有的接口可能返回 HTML 或空内容
+  const body = await r.json().catch(() => undefined) as { error?: string; missing?: string[]; next?: string } | undefined
+  if (!r.ok) throw new Refused([body?.error, body?.missing?.length ? '' : body?.next].filter(Boolean).join('。') || `请求失败（${r.status}）`, body?.missing ?? [])
+  if (body === undefined) throw new Error('后台返回了无法识别的内容')
   return body
 }

@@ -49,7 +49,7 @@ def _session_id() -> str:
     return os.environ.get("AP_SESSION_ID") or os.environ.get("ORCA_TERMINAL_HANDLE") or f"tty-{os.getppid()}"
 
 
-def call(name: str, /, **args) -> dict:
+def request(method: str, path: str, **kwargs) -> dict:
     try:
         headers = {
             "Authorization": f"Bearer {TOKEN.read_text()}",
@@ -59,13 +59,17 @@ def call(name: str, /, **args) -> dict:
             headers["X-AP-Worker"] = "1"
         else:
             headers["X-AP-Session"] = quote(_session_id())
-        r = httpx.post(f"{URL}/api/do/{name}", json={k: v for k, v in args.items() if v is not None}, timeout=310, trust_env=False, headers=headers)
+        r = httpx.request(method, f"{URL}{path}", timeout=310, trust_env=False, headers=headers, **kwargs)
     except (httpx.ConnectError, FileNotFoundError):
         out({"error": "平台服务没有运行", "next": "ap up"}, 3)
     if r.status_code >= 400:
         out(r.json() if "json" in r.headers.get("content-type", "") else {"error": f"服务出错 {r.status_code}", "next": f"看 {DATA / 'server.log'}"},
             2 if r.status_code < 500 else 1)
     return r.json()
+
+
+def call(name: str, /, **args) -> dict:
+    return request("POST", f"/api/do/{name}", json={k: v for k, v in args.items() if v is not None})
 
 
 def alive() -> bool:
@@ -158,10 +162,47 @@ def next_(project: Text = None):
     out(call("next_steps", project=project))
 
 
+Mode = Annotated[Text, typer.Option("--mode", help="交付形态：merge_only、local_service、docker_compose、kubernetes、package_release、custom_command")]
+
+
 @app.command("import")
-def import_(path: str, id: Text = None, name: Text = None, prefix: Text = None):
+def import_(path: str, id: Text = None, name: Text = None, prefix: Text = None, mode: Mode = None,
+            env_url: Annotated[Text, typer.Option("--env-url", help="部署环境地址，同时用作健康检查")] = None,
+            service_cmd: Annotated[Text, typer.Option("--service-cmd", help="本地服务的启动或重启命令")] = None,
+            release_cmd: Annotated[Text, typer.Option("--release-cmd", help="发包或自定义部署命令")] = None):
     """导入本地项目。只读原目录，平台另建副本。"""
-    out(call("project_add", path=os.path.abspath(os.path.expanduser(path)), id=id, name=name, prefix=prefix))
+    out(call("project_add", path=os.path.abspath(os.path.expanduser(path)), id=id, name=name, prefix=prefix,
+             delivery_mode=mode, env_url=env_url, service_cmd=service_cmd, release_cmd=release_cmd))
+
+
+project_app = typer.Typer(no_args_is_help=True, rich_markup_mode=None, help="接入项目：导入、探测技术栈、校验和起草配置。")
+app.add_typer(project_app, name="project")
+project_app.command("add")(import_)
+
+
+@project_app.command("probe")
+def project_probe_cmd(path: str, mode: Mode = None):
+    """只读预览：技术栈、推荐的交付形态和配置草案。不导入。"""
+    body = {"path": os.path.abspath(os.path.expanduser(path)), **({"deliveryMode": mode} if mode else {})}
+    out(request("POST", "/api/projects/probe", json=body))
+
+
+@project_app.command("validate")
+def project_validate_cmd(project: str):
+    """静态校验 project.yaml 和它引用的文件，不运行任何命令。"""
+    out(call("project_validate", project=project))
+
+
+@project_app.command("scaffold")
+def project_scaffold_cmd(project: str,
+                         agent: Annotated[Text, typer.Option(help="直接调用本机 claude、codex、opencode 或 gemini 起草")] = None,
+                         mode: Mode = None,
+                         notes: Annotated[str, typer.Option(help="给起草者的补充说明")] = ""):
+    """不带 --agent 时输出提示词供复制；带上时起草并落盘，仍须用户确认信任。"""
+    if agent:
+        out(call("project_scaffold_run", project=project, agent=agent, delivery_mode=mode, notes=notes))
+    params = {k: v for k, v in (("mode", mode), ("notes", notes)) if v}
+    out(request("GET", f"/api/projects/{quote(project, safe='')}/scaffold", params=params))
 
 
 @app.command()

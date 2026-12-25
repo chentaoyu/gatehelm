@@ -1,18 +1,16 @@
 import { PlusOutlined } from '@ant-design/icons'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { Button, Card, Form, Input, Modal, Progress, Radio } from 'antd'
+import { Button, Card, Progress } from 'antd'
 import { useState } from 'react'
-import { HEALTH, QUOTA_LIMIT, clock, day, isClosed, liveIn, milestoneState, tokens, type Project } from '../model'
+import { DELIVERY, HEALTH, QUOTA_LIMIT, clock, day, isClosed, liveIn, milestoneState, tokens, type Project } from '../model'
 import { InboxList, Mark, Activity, TrustModal, useAct, useInboxCount } from '../parts'
+import { ProjectImport } from '../project-import'
+import { ProjectScaffold } from '../project-scaffold'
 import { store, useScoped } from '../store'
-
-/** 在桌面 App 里才有，用来打开系统的选择文件夹窗口 */
-const desktop = (window as { __TAURI__?: { core: { invoke: (cmd: string, args: unknown) => Promise<unknown> } } }).__TAURI__
-const pickFolder = () => desktop!.core.invoke('plugin:dialog|open', { options: { directory: true, multiple: false } }) as Promise<string | null>
 
 const POOL: Record<string, string> = { claude: 'Claude', codex: 'Codex', 'antigravity:gemini': 'Antigravity · Gemini', 'antigravity:claude/gpt': 'Antigravity · Claude 和 GPT' }
 
-function ProjectCard({ p, onTrust }: { p: Project; onTrust: () => void }) {
+function ProjectCard({ p, onTrust, onConfigure }: { p: Project; onTrust: () => void; onConfigure: () => void }) {
   const { tasks: all, milestones, environments, releases, connected } = useScoped()
   const go = useNavigate()
   const act = useAct()
@@ -27,12 +25,14 @@ function ProjectCard({ p, onTrust }: { p: Project; onTrust: () => void }) {
   const prod = environments.find((e) => e.project === p.id && e.production)
   const waiting = own.filter((t) => isClosed(t) && !liveIn(t, releases, environments)).length
   const reached = road.filter((r) => r.s.health === '已达成').length
+  const mergeOnly = p.deliveryMode === 'merge_only'
+  const configure = <Button size="small" disabled={!connected} onClick={onConfigure}>配置与编排</Button>
   return (
-    <Card size="small" title={p.name} extra={<span className="marks"><Mark tone="neutral">{p.mode}</Mark>{p.paused && <Mark tone="warn">已暂停派工</Mark>}{!p.trusted && <Mark tone="warn">未确认信任</Mark>}</span>}>
+    <Card size="small" className="ob-card" title={p.name} extra={<span className="marks ob-wrap"><Mark tone="neutral">{p.mode}</Mark>{p.paused && <Mark tone="warn">已暂停派工</Mark>}{!p.trusted && <Mark tone="warn">未确认信任</Mark>}{p.deliveryMode && <Mark tone="accent">{DELIVERY[p.deliveryMode]?.short ?? p.deliveryMode}</Mark>}</span>}>
       <div className="stack" style={{ gap: 12 }}>
         <div className="meta"><span className="mono">{p.path}</span><span>分支 {p.branch}</span></div>
         {!p.trusted ? (
-          <div className="between"><span className="muted">已完成只读扫描。确认信任和测试命令后才能派工。</span><Button size="small" disabled={!connected} onClick={onTrust}>确认信任</Button></div>
+          <div className="between"><span className="muted">已完成只读扫描。确认信任和测试命令后才能派工。</span><span className="between">{configure}<Button size="small" disabled={!connected} onClick={onTrust}>确认信任</Button></span></div>
         ) : <>
           {current ? (
             <div>
@@ -40,7 +40,7 @@ function ProjectCard({ p, onTrust }: { p: Project; onTrust: () => void }) {
                 <strong>当前里程碑：{current.m.name}</strong>
                 <span className="marks">
                   <Mark tone={HEALTH[current.s.health]}>{current.s.health}</Mark>
-                  {current.m.deploy && <Mark tone={current.m.deploy.state === '已上线' ? 'ok' : current.m.deploy.state === '部分上线' ? 'accent' : 'neutral'}>{current.m.deploy.state}</Mark>}
+                  {current.m.deploy && !(mergeOnly && current.m.deploy.state === '未部署') && <Mark tone={current.m.deploy.state === '已上线' ? 'ok' : current.m.deploy.state === '部分上线' ? 'accent' : 'neutral'}>{current.m.deploy.state}</Mark>}
                 </span>
               </div>
               <Progress size="small" percent={Math.round((current.s.closed / Math.max(1, current.s.tasks.length)) * 100)} format={() => `${current.s.closed}/${current.s.tasks.length}`} />
@@ -48,10 +48,13 @@ function ProjectCard({ p, onTrust }: { p: Project; onTrust: () => void }) {
             </div>
           ) : <span className="muted">{road.length ? '所有里程碑都已达成' : '还没有里程碑'}</span>}
           <div>{p.controller ? <><span className="muted">{p.controller} 正在：</span>{p.doing ?? '没有上报'}</> : <span className="muted">没有主会话</span>}</div>
-          <div><span className="muted">线上：</span>{prod ? <>{prod.version || '平台还没有部署过'} · {prod.health}{waiting > 0 && <> · <Link to="/releases">{waiting} 个已完成任务还没上线</Link></>}</> : '还没有配置部署环境'}</div>
+          {!prod && mergeOnly
+            ? <div><span className="muted">交付方式：</span>测试通过合入主线即完成</div>
+            : <div><span className="muted">线上：</span>{prod ? <>{prod.version || '平台还没有部署过'} · {prod.health}{waiting > 0 && <> · <Link to="/releases">{waiting} 个已完成任务还没上线</Link></>}</> : '还没有配置部署环境'}</div>}
           <div className="between">
             <span className="muted">执行中 {n('running')} · 待审查 {n('review')} · 待验收 {n('accept')} · 今天完成 {doneToday} · 用量 {tokens(known.reduce((a, d) => a + d.tokens!, 0))}{known.length < used.length && `（${used.length - known.length} 次派工未统计）`}</span>
             <span className="between">
+              {configure}
               <Button size="small" disabled={!connected} onClick={() => act(() => store.togglePause(p.id))}>{p.paused ? '恢复派工' : '暂停派工'}</Button>
               <Button size="small" onClick={() => { store.selectProject(p.id); void go({ to: '/flow' }) }}>查看工作流</Button>
             </span>
@@ -66,15 +69,15 @@ export function Overview() {
   const { projects, connected, quota, poolPolicies } = useScoped()
   const policyByPool = new Map((poolPolicies ?? []).map((p) => [p.pool, p]))
   const count = useInboxCount()
-  const act = useAct()
   const [trusting, setTrusting] = useState<string>()
-  const [importing, setImporting] = useState(false)
-  const [form] = Form.useForm<{ kind: string; name: string; path: string }>()
+  const [configuring, setConfiguring] = useState<string>()
+  /** 每次打开换一个 session，向导从第一步开始 */
+  const [wizard, setWizard] = useState({ open: false, session: 0 })
   return (
     <div className="split">
       <div className="stack">
-        <div className="between"><h1 className="h1">项目（{projects.length}）</h1><Button icon={<PlusOutlined />} disabled={!connected} onClick={() => setImporting(true)}>导入项目</Button></div>
-        {projects.map((p) => <ProjectCard key={p.id} p={p} onTrust={() => setTrusting(p.id)} />)}
+        <div className="between"><h1 className="h1">项目（{projects.length}）</h1><Button icon={<PlusOutlined />} disabled={!connected} onClick={() => setWizard((w) => ({ open: true, session: w.session + 1 }))}>导入项目</Button></div>
+        {projects.map((p) => <ProjectCard key={p.id} p={p} onTrust={() => setTrusting(p.id)} onConfigure={() => setConfiguring(p.id)} />)}
         <Card size="small" title="模型额度（所有项目共用）">
           {quota.pools.length ? <ul className="rows">{quota.pools.map((q) => {
             const pol = policyByPool.get(q.name)
@@ -110,18 +113,8 @@ export function Overview() {
         <Activity />
       </aside>
       <TrustModal id={trusting} onClose={() => setTrusting(undefined)} />
-      <Modal title="导入项目" open={importing} okText="导入" cancelText="取消" onCancel={() => setImporting(false)} onOk={() => form.submit()} destroyOnHidden>
-        <Form form={form} layout="vertical" preserve={false} initialValues={{ kind: 'local' }} onFinish={(v) => act(async () => { await store.importProject(v.name, v.path); setImporting(false) }, '已导入，请确认信任')}>
-          <Form.Item name="kind" label="来源"><Radio.Group options={[{ value: 'local', label: '本地目录' }, { value: 'git', label: 'Git 地址' }]} /></Form.Item>
-          <Form.Item name="name" label="名称" rules={[{ required: true, whitespace: true, message: '请填写名称' }]}><Input maxLength={40} /></Form.Item>
-          <Form.Item noStyle shouldUpdate={(a, b) => a.kind !== b.kind}>{({ getFieldValue }) => (
-            <Form.Item name="path" label={getFieldValue('kind') === 'git' ? 'Git 地址' : '目录'} rules={[{ required: true, whitespace: true, message: '请填写位置' }]} extra="导入时只读取，不运行项目里的任何脚本。">
-              <Input placeholder={getFieldValue('kind') === 'git' ? 'https://github.com/owner/repo.git' : '/Users/you/project/name'}
-                suffix={desktop && getFieldValue('kind') === 'local' ? <Button type="link" size="small" onClick={() => act(async () => { const path = await pickFolder(); if (path) form.setFieldsValue({ path, name: form.getFieldValue('name') || path.split('/').pop() }) })}>选择文件夹</Button> : undefined} />
-            </Form.Item>)}
-          </Form.Item>
-        </Form>
-      </Modal>
+      <ProjectImport key={wizard.session} open={wizard.open} onClose={() => setWizard((w) => ({ ...w, open: false }))} onConfigure={setConfiguring} onTrust={setTrusting} />
+      <ProjectScaffold id={configuring} onClose={() => setConfiguring(undefined)} onTrust={(id) => { setConfiguring(undefined); setTrusting(id) }} />
     </div>
   )
 }

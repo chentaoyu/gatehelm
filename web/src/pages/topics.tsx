@@ -4,7 +4,7 @@ import { Card, Collapse, Empty, Progress, Segmented } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
 import { HEALTH, RELEASE, clock, day, isClosed, milestoneState, type Milestone, type Tone } from '../model'
 import { Mark, StatusTag } from '../parts'
-import { buildTopicPipelineGraph } from '../pipeline-graph'
+import { buildTopicPipelineGraph, isMergeDelivery, mergeDelivered } from '../pipeline-graph'
 import { PipelineInspectorBody, PipelineInspectorDrawer } from '../pipeline-inspector'
 import { useScoped, useStore } from '../store'
 import { TopicPipelineCanvas } from './topic-canvas'
@@ -44,9 +44,10 @@ export function TopicsPage() {
     setPinnedId(active?.id)
     setSelectedNodeId(undefined)
   }
+  const deliveryMode = projects.find((p) => p.id === active?.project)?.deliveryMode
   const graph = useMemo(
-    () => (active ? buildTopicPipelineGraph(active, tasks, releases, environments) : undefined),
-    [active, tasks, releases, environments],
+    () => (active ? buildTopicPipelineGraph(active, tasks, releases, environments, deliveryMode) : undefined),
+    [active, tasks, releases, environments, deliveryMode],
   )
   const selectedNode = selectedNodeId ? graph?.nodes.find((n) => n.id === selectedNodeId) : undefined
 
@@ -67,8 +68,11 @@ export function TopicsPage() {
   const closed = s.tasks.filter(isClosed)
   const plan = active.plan ?? []
   const planDone = plan.filter((x) => x.done).length
-  const dep = active.deploy
   const proj = projects.find((p) => p.id === active.project)
+  // 纯代码合并交付没有部署这一步：不显示「未部署」，合入完成后显示「已合入交付」
+  const byMerge = graph.stageCount === 3
+  const delivered = byMerge && mergeDelivered(active, tasks)
+  const dep = byMerge ? undefined : active.deploy
 
   return (
     <div className={`wb-topics${selectedNode && wide ? ' has-insp' : ''}`}>
@@ -79,7 +83,9 @@ export function TopicsPage() {
           {ordered.map((m) => {
             const ms = milestoneState(m, tasks)
             const on = m.id === active.id
-            const pName = projects.find((p) => p.id === m.project)?.name
+            const own = projects.find((p) => p.id === m.project)
+            const pName = own?.name
+            const merging = isMergeDelivery(m, tasks, releases, own?.deliveryMode)
             return (
               <li key={m.id}>
                 <button type="button" className={on ? 'on' : ''} aria-current={on || undefined} onClick={() => void navigate({ to: '/topics', search: { id: m.id } })}>
@@ -89,7 +95,8 @@ export function TopicsPage() {
                       <Mark tone={HEALTH[ms.health]}>{ms.closed}/{ms.tasks.length}</Mark>
                       {m.integration?.status === '待合入'
                         ? <Mark tone="warn">待合入</Mark>
-                        : m.deploy && <Mark tone={deployTone[m.deploy.state] ?? 'neutral'}>{m.deploy.state}</Mark>}
+                        : merging ? mergeDelivered(m, tasks) && <Mark tone="ok">已合入交付</Mark>
+                          : m.deploy && <Mark tone={deployTone[m.deploy.state] ?? 'neutral'}>{m.deploy.state}</Mark>}
                     </span>
                   </div>
                   <div className="wb-tlist-name">{m.name}</div>
@@ -116,6 +123,7 @@ export function TopicsPage() {
             <span className="marks">
               <Mark tone={HEALTH[s.health]}>{s.health}</Mark>
               {active.integration?.status === '待合入' && <Mark tone="warn">待合入主线</Mark>}
+              {delivered && <Mark tone="ok">已合入交付</Mark>}
               {dep && <Mark tone={deployTone[dep.state] ?? 'neutral'}>{dep.state}{dep.state === '部分上线' ? ` ${dep.liveTasks}/${dep.totalTasks}` : ''}</Mark>}
             </span>
           )}
@@ -152,12 +160,13 @@ export function TopicsPage() {
         </Card>
 
         {viewMode === 'canvas' ? (
-          <Card size="small" title="五阶段交付流水线（点击任意节点在右侧检视与操作）">
+          <Card size="small" title={`${byMerge ? '三' : '五'}阶段交付流水线（点击任意节点在右侧检视与操作）`}>
             <TopicPipelineCanvas
               topic={active}
               tasks={tasks}
               releases={releases}
               environments={environments}
+              deliveryMode={deliveryMode}
               selectedNodeId={selectedNodeId}
               onSelect={(spec) => setSelectedNodeId((cur) => (cur === spec.id ? undefined : spec.id))}
             />

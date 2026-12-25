@@ -5,13 +5,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-import yaml
 from pydantic import validate_call
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import git as g
-from .config import DATA, PROJECTS, URL, Refused, config_path, digest, parse_config
+from .config import DATA, PROJECTS, URL, Refused, config_path, digest, kept_config, parse_config, state_fields
 from .db import Artifact, Decision, Dispatch, Event, Project, Release, Run, Step, Task, Topic, log, now, read, tx
 
 Risk = Literal["low", "medium", "high"]
@@ -168,45 +167,43 @@ def refuse(s_project: str, task: str, action: str, missing: list[str], next: str
 # ---------- 项目 ----------
 
 @command
-def project_add(actor: Actor, path: str, id: str | None = None, name: str | None = None, prefix: str | None = None) -> dict:
+def project_add(actor: Actor, path: str, id: str | None = None, name: str | None = None, prefix: str | None = None,
+                delivery_mode: str | None = None, env_url: str | None = None, service_cmd: str | None = None, release_cmd: str | None = None) -> dict:
+    from . import onboarding
+    onboarding.check_options(delivery_mode, env_url)
     src = Path(path).expanduser().resolve()
-    pid = id or re.sub(r"[^a-z0-9]+", "-", src.name.lower()).strip("-")
+    pid = id or onboarding.project_id(src)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pid):
         raise Refused("项目编号只能用小写字母、数字和连字符")
+    code = (prefix or onboarding.default_prefix(pid)).upper()
     with read() as s:
         old = s.scalar(select(Project).where(Project.path == str(src)))
         if old:
             return {"project": old.id, "existing": True, "config": str(config_path(old.id))}
         if s.get(Project, pid):
             raise Refused(f"项目编号 {pid} 已被使用", next="用 --id 指定另一个编号")
+        if s.scalar(select(Project).where(Project.prefix == code)):  # 在克隆和写草案之前拒绝，重试时参数才能生效
+            raise Refused(f"任务前缀 {code} 已被使用", next="用 --prefix 指定另一个前缀")
     if not (src / ".git").exists():
         raise Refused(f"{src} 不是 Git 仓库的根目录")
     branch = g.git(src, "symbolic-ref", "--short", "HEAD")
-    dirty = len(g.git(src, "--no-optional-locks", "status", "--porcelain").splitlines())
+    g.git(src, "rev-parse", "--verify", "HEAD")
+    dirty = onboarding.dirty_files(src)
     if not g.repo(pid).exists():
         g.clone(src, pid)
-    # 只看文件名，不执行仓库里的任何内容
-    files = set(g.git(g.repo(pid), "ls-tree", "-r", "--name-only", "HEAD").splitlines())
-    own = [f for f in files if re.search(r"(^|/)(tests?/|test_[^/]+\.py$|[^/]+\.(test|spec)\.[jt]sx?$)", f)]
-    draft = {
-        "id": pid, "name": name or src.name, "instructions": [f for f in ("AGENTS.md", "CLAUDE.md") if f in files],
-        "risk_high": [d for d in ("migrations/**", ".github/workflows/**", "deploy/**") if any(f.startswith(d[:-3] + "/") for f in files)],
-        "tests": "project" if own else "platform",
-        **({"test_files": ["**/tests/**"], "verify": [{"name": "测试", "cmd": ["待填写"]}]} if own else
-           {"verify": [{"name": "单元测试", "use": "pytest", "path": "unit"}]}),
-    }
+    draft, info = onboarding.build_project_draft(g.repo(pid), pid, name or src.name, delivery_mode, env_url, service_cmd, release_cmd)
     cp = config_path(pid)
     cp.parent.mkdir(parents=True, exist_ok=True)
-    if not cp.exists():
-        cp.write_text(yaml.safe_dump(draft, allow_unicode=True, sort_keys=False))
+    kept = cp.exists()
+    if not kept:
+        cp.write_text(draft)
+    mode, warnings = kept_config(cp) if kept else (info["deliveryMode"], info["warnings"])
     with tx() as s:
-        code = (prefix or "".join(w[0] for w in pid.split("-"))).upper()
-        if s.scalar(select(Project).where(Project.prefix == code)):
-            raise Refused(f"任务前缀 {code} 已被使用", next="用 --prefix 指定另一个前缀")
-        s.add(Project(id=pid, name=draft["name"], prefix=code, path=str(src), branch=branch, config=None))
+        s.add(Project(id=pid, name=name or src.name, prefix=code, path=str(src), branch=branch, config=None))
         s.flush()
         log(s, pid, f"导入项目 {src}，分支 {branch}，平台副本已建立，等待确认信任", source=actor.source, actor=actor.label)
-    return {"project": pid, "config": str(cp), "test_files_found": len(own), "uncommitted_ignored": dirty,
+    return {"project": pid, "config": str(cp), "test_files_found": info["testFilesFound"], "uncommitted_ignored": dirty,
+            "deliveryMode": mode, "stacks": info["stacks"], "recommendedMode": info["recommendedMode"], "warnings": warnings,
             "next": f"检查配置后，请用户确认信任：{URL}"}
 
 
@@ -726,7 +723,7 @@ def state(health: dict | None = None) -> dict:
                                   "controller": f"{cur_lease['actor']}（{cur_lease['sessionId'][:12]}）" if cur_lease else None,
                                   "doing": cur_cp["doing"] if cur_cp else None,
                                   "testCommand": "；".join(f"{x['name']}（{x.get('use') or ' '.join(x['cmd'])}{'，安装 ' + x['requirements'] if x.get('requirements') else ''}）" for x in cfg["verify"]) if cfg else None,
-                                  "configHash": digest(text.encode()),
+                                  "configHash": digest(text.encode()), **state_fields(text, cfg),
                                   "configDiff": config_diff(p.config, text) if p.config and p.config != text else None}))
         tasks = []
         for t in ts:

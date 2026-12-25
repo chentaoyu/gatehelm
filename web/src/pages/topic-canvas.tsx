@@ -2,7 +2,7 @@ import { Background, BackgroundVariant, Controls, Handle, MarkerType, Position, 
 import '@xyflow/react/dist/style.css'
 import { useEffect, useMemo, useState } from 'react'
 import { buildTopicPipelineGraph, type PipelineNodeSpec } from '../pipeline-graph'
-import type { Environment, Milestone, Release, Task } from '../model'
+import type { DeliveryMode, Environment, Milestone, Release, Task } from '../model'
 
 const STAGE_HEADERS = [
   { num: 1, title: '1. 需求与设计', en: 'Spec' },
@@ -41,15 +41,18 @@ function StageNode({ data }: NodeProps<StageFlowNode>) {
 const nodeTypes = { stage: StageNode }
 /** 只在挂载（含切换主题）和用户点复位时适配视口，之后保留手动平移与缩放 */
 const FIT = { padding: 0.12 }
+/** 三阶段内容少，限制放大倍数 */
+const FIT_SHORT = { padding: 0.12, maxZoom: 1.1 }
 
-/** Topic 五阶段交付画布：宽屏渲染 @xyflow/react 交互式 DAG，窄屏（< 768px）自动降级为纵向阶段卡确保 390px 零溢出 */
+/** Topic 交付画布（五阶段，纯代码合并交付为三阶段）：宽屏渲染 @xyflow/react 交互式 DAG，窄屏（< 768px）自动降级为纵向阶段卡确保 390px 零溢出 */
 export function TopicPipelineCanvas({
-  topic, tasks, releases, environments, selectedNodeId, onSelect,
+  topic, tasks, releases, environments, deliveryMode, selectedNodeId, onSelect,
 }: {
   topic: Milestone
   tasks: Task[]
   releases: Release[]
   environments: Environment[]
+  deliveryMode?: DeliveryMode
   selectedNodeId?: string
   onSelect: (spec: PipelineNodeSpec) => void
 }) {
@@ -62,9 +65,12 @@ export function TopicPipelineCanvas({
   }, [])
 
   const graph = useMemo(
-    () => buildTopicPipelineGraph(topic, tasks, releases, environments),
-    [topic, tasks, releases, environments],
+    () => buildTopicPipelineGraph(topic, tasks, releases, environments, deliveryMode),
+    [topic, tasks, releases, environments, deliveryMode],
   )
+  const short = graph.stageCount === 3
+  const headers = short ? [STAGE_HEADERS[0], STAGE_HEADERS[1], { num: 3, title: '3. 集成合入交付', en: 'Merge' }] : STAGE_HEADERS
+  const fit = short ? FIT_SHORT : FIT
 
   const rfNodes = useMemo<StageFlowNode[]>(() => graph.nodes.map((spec) => ({
     id: spec.id,
@@ -89,8 +95,8 @@ export function TopicPipelineCanvas({
 
   if (!desktop) {
     return (
-      <div className="wb-stage-mobile" aria-label={`${topic.id} 五阶段交付流`}>
-        {STAGE_HEADERS.map((st) => {
+      <div className="wb-stage-mobile" aria-label={`${topic.id} ${short ? '三' : '五'}阶段交付流`}>
+        {headers.map((st) => {
           const items = graph.nodes.filter((n) => n.stage === st.num)
           if (!items.length) return null
           return (
@@ -117,19 +123,19 @@ export function TopicPipelineCanvas({
 
   return (
     <div className="rf-wrap" aria-label={`${topic.id} 交付流水线画布`}>
-      <div className="rf-stage-bar">
-        {STAGE_HEADERS.map((st) => (
+      <div className={`rf-stage-bar${short ? ' three' : ''}`}>
+        {headers.map((st) => (
           <span key={st.num} className="rf-stage-hdr"><strong>{st.title}</strong><span className="muted">{st.en}</span></span>
         ))}
       </div>
       <div className="rf-canvas" style={{ height: graph.height }}>
         <ReactFlow
-          key={topic.id}
+          key={`${topic.id}-${graph.stageCount}`}
           nodes={rfNodes}
           edges={rfEdges}
           nodeTypes={nodeTypes}
           fitView
-          fitViewOptions={FIT}
+          fitViewOptions={fit}
           minZoom={0.32}
           maxZoom={1.35}
           nodesDraggable={false}
@@ -139,7 +145,7 @@ export function TopicPipelineCanvas({
           proOptions={{ hideAttribution: true }}
         >
           <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="var(--line)" />
-          <Controls showInteractive={false} fitViewOptions={FIT} />
+          <Controls showInteractive={false} fitViewOptions={fit} />
         </ReactFlow>
       </div>
       <div className="rf-legend">

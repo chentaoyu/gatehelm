@@ -188,9 +188,16 @@ export function Releases() {
   )
   const envOf = (r?: Release) => environments.find((e) => e.id === r?.env)
   const shown = projects.filter((p) => environments.some((e) => e.project === p.id))
+  const mergeOnly = projects.filter((p) => p.deliveryMode === 'merge_only')
   return (
     <div className="stack" style={{ gap: 28 }}>
-      {!shown.length && <Empty description="还没有配置部署环境。可以让主会话在项目配置里写明部署到本机 Docker、K8s，或使用自己的命令。" />}
+      {!shown.length && (mergeOnly.length ? (
+        <Card size="small" title="当前不需要部署">
+          <p style={{ marginTop: 0 }}>下面的项目采用「纯代码合并交付」，测试通过合入主线即完成：</p>
+          <ul className="plain">{mergeOnly.map((p) => <li key={p.id}><strong>{p.name}</strong></li>)}</ul>
+          <div className="muted">如需增加部署环境，可前往<Link to="/">项目总览</Link>点击「配置与编排」。</div>
+        </Card>
+      ) : <Empty description="还没有配置部署环境。可以让主会话在项目配置里写明部署到本机 Docker、K8s，或使用自己的命令。" />)}
       {shown.map((p) => {
         const mine = releases.filter((r) => r.project === p.id)
         const pEnvs = environments.filter((e) => e.project === p.id)

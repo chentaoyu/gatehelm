@@ -3,7 +3,7 @@ import * as seed from './data'
 import { createLive } from './live'
 import { RELEASE_STEPS, VERIFY_STEPS, missingForVerify, type Run, type StepState } from './pipeline'
 import { log as logFile, report, runs as seedRuns } from './runs'
-import { missingForClose, missingForDispatch, missingForRelease, type Checkpoint, type Decision, type DoctorCheck, type Environment, type Lease, type LogEvent, type Milestone, type ModelCatalogState, type PoolPolicy, type Project, type Quota, type Release, type Scorecard, type Task } from './model'
+import { DELIVERY, DELIVERY_MODES, missingForClose, missingForDispatch, missingForRelease, type Checkpoint, type Decision, type DoctorCheck, type Environment, type Lease, type LogEvent, type Milestone, type ModelCatalogState, type PoolPolicy, type Project, type Quota, type Release, type Scorecard, type Task, type DeliveryMode, type ImportOptions, type ImportResult, type ProbeResult, type SaveConfigResult, type ScaffoldInfo, type ScaffoldRunResult, type ValidateResult, type VerifyStep } from './model'
 
 export interface State {
   projects: Project[]; tasks: Task[]; events: LogEvent[]; decisions: Decision[]; milestones: Milestone[]
@@ -12,9 +12,51 @@ export interface State {
 }
 export interface View extends State { connected: boolean; syncedAt: number; project: string }
 
+// ---------- 原型模式的项目扫描与配置示例。真实数据由后台扫描得出 ----------
+
+const SEED_MODE: Record<string, DeliveryMode> = { 'demo-report': 'docker_compose', 'demo-ui': 'package_release', 'demo-new': 'merge_only' }
+const SAMPLE_RECOMMENDED: DeliveryMode = 'docker_compose'
+const SAMPLE_REASON = '发现 compose.yaml，推荐用 Docker Compose 交付。'
+
+function sampleVerify(mode: DeliveryMode): VerifyStep[] {
+  const base: VerifyStep[] = [{ name: '卫生检查', use: 'hygiene' }, { name: '单元测试', cmd: ['pnpm', 'test'] }]
+  if (mode === 'docker_compose') return [...base, { name: '镜像构建', cmd: ['docker', 'compose', 'build'] }]
+  if (mode === 'kubernetes') return [...base, { name: '清单校验', cmd: ['kubectl', 'apply', '--dry-run=client', '-f', 'deploy/'] }]
+  if (mode === 'package_release') return [...base, { name: '打包检查', cmd: ['pnpm', 'pack', '--dry-run'] }]
+  return base
+}
+
+function sampleYaml(id: string, name: string, mode: DeliveryMode, o: ImportOptions = {}): string {
+  const q = JSON.stringify
+  const steps = sampleVerify(mode).map((v) => `  - { name: ${v.name}, ${v.use ? `use: ${v.use}` : `cmd: [${v.cmd!.map((x) => q(x)).join(', ')}]`} }`)
+  const env = mode === 'merge_only' ? [] : ['environments:', '  prod:', '    name: 本机', `    use: ${mode === 'docker_compose' ? 'docker' : mode === 'kubernetes' ? 'kubernetes' : 'command'}`,
+    ...(o.env_url ? [`    url: ${q(o.env_url)}`] : []),
+    ...(o.service_cmd ? [`    deploy: [bash, -c, ${q(o.service_cmd)}]`] : []),
+    ...(o.release_cmd ? [`    deploy: [bash, -c, ${q(o.release_cmd)}]`] : [])]
+  return ['# 示例草案（原型模式生成，非真实扫描结果）', `id: ${id}`, `name: ${q(name)}`, `delivery_mode: ${mode}`, 'tests: project', 'test_files: ["tests/**"]', 'verify:', ...steps, ...env, ''].join('\n')
+}
+
+/** 取某个顶层键下面缩进的内容 */
+const block = (yaml: string, key: string) => yaml.split(new RegExp(`^${key}:[ \\t]*$`, 'm'))[1]?.split(/^\S/m)[0] ?? ''
+const yamlMode = (yaml: string): DeliveryMode | undefined => DELIVERY_MODES.find((m) => m === /^delivery_mode:\s*(\w+)/m.exec(yaml)?.[1])
+
+function sampleProbe(path: string, deliveryMode?: DeliveryMode): ProbeResult {
+  const name = path.replace(/\/+$/, '').split('/').pop() || '新项目'
+  const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'sample'
+  const mode = deliveryMode ?? SAMPLE_RECOMMENDED
+  return {
+    ok: true, path, name, id, prefix: id.slice(0, 3).toUpperCase(), branch: 'main', dirtyFiles: 0, testFilesFound: 12,
+    stacks: ['Node · pnpm', 'Python · uv', 'Docker Compose'], recommendedMode: SAMPLE_RECOMMENDED, modeReason: SAMPLE_REASON,
+    modes: DELIVERY_MODES.map((m) => ({ id: m, label: DELIVERY[m].label, summary: DELIVERY[m].summary, recommended: m === SAMPLE_RECOMMENDED })),
+    verify: sampleVerify(mode), services: mode === 'merge_only' ? [] : ['api', 'web'], draftYaml: sampleYaml(id, name, mode),
+    warnings: ['原型模式：扫描结果是内置示例，没有读取本机目录。'],
+  }
+}
+
 /** 模拟后台：server 是真实状态，view 是界面看到的状态。断线时 view 停住，重连后补齐。 */
 export function createStore() {
   let server: State = structuredClone({ projects: seed.projects, tasks: seed.tasks, events: seed.events, decisions: seed.decisions, milestones: seed.milestones, environments: seed.environments, releases: seed.releases, runs: seedRuns, quota: seed.quota })
+  server.projects = server.projects.map((p) => (SEED_MODE[p.id] ? { ...p, deliveryMode: SEED_MODE[p.id], configYaml: sampleYaml(p.id, p.name, SEED_MODE[p.id]) } : p))
   let view: View = { ...server, connected: true, syncedAt: Date.now(), project: 'all' }
   const listeners = new Set<() => void>()
   const publish = () => {
@@ -86,6 +128,20 @@ export function createStore() {
     }
   }
   const online = () => { if (!view.connected) throw new Error('连接已断开，恢复后才能操作') }
+  const project = (id: string): Project => {
+    const p = server.projects.find((x) => x.id === id)
+    if (!p) throw new Error('没有这个项目')
+    return p
+  }
+  const writeConfig = (id: string, yaml: string, how: string): DeliveryMode => {
+    const p = project(id)
+    const deliveryMode = yamlMode(yaml) ?? p.deliveryMode ?? 'merge_only'
+    const configError = block(yaml, 'verify').trim() ? undefined : '项目配置没有验证步骤'
+    server = { ...server, projects: server.projects.map((x) => (x.id === id ? { ...x, configYaml: yaml, deliveryMode, configError, trusted: false } : x)) }
+    log({ project: id, category: '管理', source: 'user', actor: '你', text: `${how}，等待确认信任` })
+    publish()
+    return deliveryMode
+  }
 
   return {
     get: () => view,
@@ -180,14 +236,63 @@ export function createStore() {
       log({ project: r.project, category: '管理', source: 'user', actor: '你', text: `${env.name}环境从 ${r.version} 退回 ${r.rollbackTo.version}：${reason.trim()}` })
       publish()
     },
-    importProject(name: string, path: string) {
+    importProject(name: string, path: string, options: ImportOptions = {}): ImportResult | Promise<ImportResult> {
       online()
       if (!name.trim() || !path.trim()) throw new Error('请填写名称和位置')
       if (server.projects.some((p) => p.path === path.trim())) throw new Error('这个位置已经导入过')
       const id = `import-${server.projects.length + 1}`
-      server = { ...server, projects: [...server.projects, { id, name: name.trim(), path: path.trim(), branch: 'main', trusted: false, mode: '手动', paused: false }] }
+      const deliveryMode = options.delivery_mode ?? SAMPLE_RECOMMENDED
+      server = { ...server, projects: [...server.projects, { id, name: name.trim(), path: path.trim(), branch: 'main', trusted: false, mode: '手动', paused: false, deliveryMode, configYaml: sampleYaml(id, name.trim(), deliveryMode, options) }] }
       log({ project: id, category: '管理', source: 'user', actor: '你', text: `导入项目 ${name.trim()}，等待确认信任` })
       publish()
+      return { project: id }
+    },
+    probeProject(path: string, deliveryMode?: DeliveryMode): ProbeResult | Promise<ProbeResult> {
+      online()
+      if (!path.trim()) throw new Error('请填写目录')
+      return sampleProbe(path.trim(), deliveryMode)
+    },
+    projectScaffold(id: string): ScaffoldInfo | Promise<ScaffoldInfo> {
+      const p = project(id)
+      const configPath = `projects/${p.id}/project.yaml`
+      return {
+        project: p.id, name: p.name, path: p.path, configPath, deliveryMode: p.deliveryMode ?? 'merge_only',
+        recommendedMode: SAMPLE_RECOMMENDED, modeReason: SAMPLE_REASON, stacks: ['Node · pnpm', 'Python · uv', 'Docker Compose'],
+        prompt: `请阅读仓库 ${p.path} 的 README、依赖清单和部署文件，起草 ${configPath}：\n1. 写明验证步骤（verify），命令必须是仓库里真实存在的；\n2. 按交付形态补充 services 与 environments，不写任何密钥；\n3. 写完运行校验命令，只改这一个文件，确认信任由用户完成。`,
+        cliCommand: `ap project scaffold ${p.id}`, validateCommand: `ap project validate ${p.id}`,
+        availableAgents: [
+          { id: 'claude', name: 'Claude Code', installed: true, bin: '/usr/local/bin/claude' },
+          { id: 'codex', name: 'Codex', installed: true, bin: '/usr/local/bin/codex' },
+          { id: 'opencode', name: 'OpenCode', installed: false, bin: null },
+          { id: 'gemini', name: 'Gemini CLI', installed: false, bin: null },
+        ],
+      }
+    },
+    validateProject(id: string): ValidateResult | Promise<ValidateResult> {
+      online()
+      const p = project(id)
+      const yaml = p.configYaml ?? ''
+      const verifySteps = [...block(yaml, 'verify').matchAll(/name:\s*([^,}\n]+)/g)].map((m) => m[1].trim())
+      if (!verifySteps.length) throw new Error('项目配置没有验证步骤')
+      return {
+        ok: true, project: id, deliveryMode: p.deliveryMode ?? 'merge_only', verifySteps, configHash: 'sample',
+        environments: [...block(yaml, 'environments').matchAll(/^ {2}([\w-]+):/gm)].map((m) => m[1]),
+        warnings: yaml.includes('待填写') ? ['验证命令还没有填写'] : [],
+      }
+    },
+    saveProjectConfig(id: string, yaml: string): SaveConfigResult | Promise<SaveConfigResult> {
+      online()
+      if (!yaml.trim()) throw new Error('配置内容不能为空')
+      const deliveryMode = writeConfig(id, yaml, '保存配置草案')
+      return { ok: true, project: id, deliveryMode, configHash: 'sample', trusted: false }
+    },
+    runScaffold(id: string, agent: string, deliveryMode?: DeliveryMode, notes?: string): ScaffoldRunResult | Promise<ScaffoldRunResult> {
+      online()
+      const p = project(id)
+      const mode = deliveryMode ?? p.deliveryMode ?? SAMPLE_RECOMMENDED
+      const yaml = sampleYaml(p.id, p.name, mode) + (notes?.trim() ? `# 补充要求：${notes.trim().replace(/\n+/g, ' ')}\n` : '')
+      writeConfig(id, yaml, `${agent} 起草配置`)
+      return { ok: true, project: id, agent, deliveryMode: mode, yaml, configHash: 'sample', trusted: false, warnings: ['原型模式：示例草案，没有真的调用 Agent。'] }
     },
     trust(id: string, testCommand: string) {
       online()

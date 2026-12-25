@@ -2,7 +2,7 @@ import { CheckCircleFilled, ClockCircleOutlined, CloseOutlined } from '@ant-desi
 import { Link } from '@tanstack/react-router'
 import { Alert, App, Button, Descriptions, Drawer, Input, Modal, Switch } from 'antd'
 import { useState } from 'react'
-import { RELEASE, canApprove, clock, day, isClosed, milestoneState, needsUserApproval, type Environment, type Milestone, type Task, type TopicIntegration } from './model'
+import { RELEASE, canApprove, clock, day, isClosed, milestoneState, needsUserApproval, type DeliveryMode, type Environment, type Milestone, type Release, type Task, type TopicIntegration } from './model'
 import { Mark, useAct } from './parts'
 import { buildTopicPipelineGraph, targetEnvOf, type PipelineNodeSpec } from './pipeline-graph'
 import type { Run } from './pipeline'
@@ -43,9 +43,23 @@ export function mergePlan(topic: Milestone, scoped: Task[], environments: Enviro
     : { deploys: true, label: '合入主线并发起发布', note: `本页拿不到「${env.name}」的审批配置：要求用户批准时发布停在「待批准」，否则纯代码改动会直接上线。${also}` }
 }
 
+/**
+ * 需求节点上自动部署开关的说明。纯代码合并交付的主题没有部署这一步，开关只决定是否自动集成，
+ * 与画布用同一个判断，不能写成自动部署。
+ */
+export function specPolicy(topic: Milestone, tasks: Task[], releases: Release[], environments: Environment[], deliveryMode?: DeliveryMode): { label: string; text: string; merging: boolean } {
+  const auto = topic.autoDeploy !== false
+  const graph = buildTopicPipelineGraph(topic, tasks, releases, environments, deliveryMode)
+  const noTarget = deliveryMode === 'merge_only' && !topic.targetEnv && !targetEnvOf(topic, environments)
+  if (!noTarget && graph.stageCount === 5) return { label: '自动部署', text: auto ? graph.riskPolicy : '仅手动操作', merging: false }
+  const text = noTarget ? '纯代码合并交付（无需部署环境）' : graph.riskPolicy
+  return { label: '自动集成', text: auto ? text : `${text} · 手动触发集成`, merging: true }
+}
+
 /** 点击画布非任务节点（需求设计 / 集成合入 / 构建与闸门 / 生产与回滚）时的右侧联动检视器 */
 export function PipelineInspectorBody({ topic, node, onClose }: { topic: Milestone; node: PipelineNodeSpec; onClose?: () => void }) {
-  const { tasks, releases, environments, runs, connected } = useStore()
+  const { projects, tasks, releases, environments, runs, connected } = useStore()
+  const deliveryMode = projects.find((p) => p.id === topic.project)?.deliveryMode
   const act = useAct()
   const { message } = App.useApp()
   const [rolling, setRolling] = useState(false)
@@ -80,6 +94,7 @@ export function PipelineInspectorBody({ topic, node, onClose }: { topic: Milesto
 
   if (node.kind === 'spec') {
     const plan = topic.plan ?? []
+    const policy = specPolicy(topic, tasks, releases, environments, deliveryMode)
     return (
       <div className="wb-insp-inner">
         {header}
@@ -88,12 +103,14 @@ export function PipelineInspectorBody({ topic, node, onClose }: { topic: Milesto
           { key: 'n', label: '不做', children: topic.nonGoals || '—' },
           { key: 'p', label: '进度', children: `${s.closed}/${s.tasks.length} 任务已关闭` },
           {
-            key: 'a', label: '自动部署',
+            key: 'a', label: policy.label,
             children: (
               <span className="between" style={{ justifyContent: 'flex-start' }}>
                 <Switch size="small" checked={topic.autoDeploy !== false} disabled={!connected}
-                  onChange={(v) => act(() => store.toggleTopicAutoDeploy(topic.id, v), v ? '已开启验收后自动集成与分级部署' : '已切换为手动触发部署')} />
-                <span className="muted" style={{ fontSize: 12 }}>{topic.autoDeploy !== false ? buildTopicPipelineGraph(topic, tasks, releases, environments).riskPolicy : '仅手动操作'}</span>
+                  onChange={(v) => act(() => store.toggleTopicAutoDeploy(topic.id, v), policy.merging
+                    ? (v ? '已开启验收后自动集成' : '已切换为手动触发集成')
+                    : (v ? '已开启验收后自动集成与分级部署' : '已切换为手动触发部署'))} />
+                <span className="muted" style={{ fontSize: 12 }}>{policy.text}</span>
               </span>
             ),
           },

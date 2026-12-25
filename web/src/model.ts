@@ -117,7 +117,44 @@ export interface Project {
   paused: boolean; controller?: string
   /** 主会话当前在做什么（自述） */
   doing?: string; testCommand?: string; configHash?: string; configDiff?: string
+  /** 交付形态与 project.yaml 原文；旧后台不返回。configError 为配置解析失败的原因 */
+  deliveryMode?: DeliveryMode; configYaml?: string; configError?: string
 }
+
+export type DeliveryMode = 'merge_only' | 'local_service' | 'docker_compose' | 'kubernetes' | 'package_release' | 'custom_command'
+/** short 用于徽章；summary 在后台没有给出说明时使用。顺序即向导里的卡片顺序 */
+export const DELIVERY: Record<DeliveryMode, { label: string; short: string; summary: string }> = {
+  merge_only: { label: '纯代码合并主线', short: '仅合并', summary: '测试通过后合入主线即完成，不部署任何服务。' },
+  local_service: { label: '本地服务', short: '本地服务', summary: '合入后在本机启动服务，并做健康检查。' },
+  docker_compose: { label: 'Docker Compose', short: 'Docker 编排', summary: '构建镜像，用 Compose 更新本机容器。' },
+  kubernetes: { label: 'Kubernetes 集群', short: 'K8s 集群', summary: '构建镜像并滚动更新集群里的工作负载。' },
+  package_release: { label: '客户端 / 发包发布', short: '发包发布', summary: '打包客户端或库，执行发布命令。' },
+  custom_command: { label: '自定义命令', short: '自定义命令', summary: '按你给出的命令部署。' },
+}
+export const DELIVERY_MODES = Object.keys(DELIVERY) as DeliveryMode[]
+
+export interface VerifyStep { name: string; cmd?: string[]; use?: string }
+/** POST /api/projects/probe 的只读扫描结果 */
+export interface ProbeResult {
+  ok: boolean; path: string; name: string; id: string; prefix: string; branch: string
+  dirtyFiles: number; testFilesFound: number; stacks: string[]
+  recommendedMode: DeliveryMode; modeReason: string
+  modes: { id: DeliveryMode; label: string; summary: string; recommended: boolean }[]
+  verify: VerifyStep[]; services: string[]; draftYaml: string; warnings: string[]
+}
+/** project_add 的可选参数，字段名即后台契约 */
+export interface ImportOptions { delivery_mode?: DeliveryMode; env_url?: string; service_cmd?: string; release_cmd?: string }
+export interface ImportResult { project: string; existing?: boolean }
+export interface AgentClient { id: string; name: string; installed: boolean; bin: string | null }
+/** GET /api/projects/{project}/scaffold */
+export interface ScaffoldInfo {
+  project: string; name: string; path: string; configPath: string
+  deliveryMode: DeliveryMode; recommendedMode: DeliveryMode; modeReason: string; stacks: string[]
+  prompt: string; cliCommand: string; validateCommand: string; availableAgents: AgentClient[]
+}
+export interface ValidateResult { ok: true; project: string; deliveryMode: DeliveryMode; verifySteps: string[]; environments: string[]; warnings: string[]; configHash: string }
+export interface SaveConfigResult { ok: true; project: string; deliveryMode: DeliveryMode; configHash: string; trusted: false }
+export interface ScaffoldRunResult { ok: true; project: string; agent: string; deliveryMode: DeliveryMode; yaml: string; configHash: string; trusted: false; warnings: string[] }
 
 /** 颜色含义：neutral 不强调，accent 进行中，ok 完成，warn 等待处理，bad 有问题 */
 export type Tone = 'neutral' | 'accent' | 'ok' | 'warn' | 'bad'

@@ -13,7 +13,20 @@ from pydantic import ValidationError
 from sqlalchemy import select, text
 from sse_starlette.sse import EventSourceResponse
 
-from . import clients, integration, lease, models, monitor, pipeline, pod_logs, routing, scorecard, services, topics  # noqa: F401
+from . import (  # noqa: F401
+    clients,
+    integration,
+    lease,
+    models,
+    monitor,
+    onboarding,
+    pipeline,
+    pod_logs,
+    routing,
+    scorecard,
+    services,
+    topics,
+)
 from .config import APP_NAME, APP_VERSION, DATA, PORT, REPO_URL, URL, WEB, WEBSITE_URL, Refused
 from .core import COMMANDS, Actor, blob, get, inbox, number, state
 from .db import Artifact, Run, Step, last_seq, open_db, read, version
@@ -78,9 +91,50 @@ def do(name: str, request: Request, args: dict = Body(default={})):
             lease.enforce_write_lease(actor, name, args)
         return f(actor, **{k: v for k, v in args.items() if k != "actor"})
     except Refused as e:
-        return JSONResponse({k: v for k, v in {"error": e.message, "missing": e.missing, "next": e.next}.items() if v}, 409)
+        return refused(e)
     except ValidationError as e:
         return JSONResponse({"error": "参数不正确", "missing": [f"{'.'.join(map(str, x['loc']))}：{x['msg']}" for x in e.errors()[:5]]}, 422)
+
+
+def refused(e: Refused) -> JSONResponse:
+    return JSONResponse({k: v for k, v in {"error": e.message, "missing": e.missing, "next": e.next}.items() if v}, 409)
+
+
+def reader(request: Request) -> Actor | None:
+    """只读接口的身份。浏览器同源 GET 不带 Origin，改认脚本无法伪造的 Sec-Fetch-Site。"""
+    if actor := who(request):
+        return actor
+    if request.headers.get("x-ap-web") == "1" and request.headers.get("sec-fetch-site") == "same-origin":
+        return Actor("user")
+    return None
+
+
+def project_read(actor: Actor | None, fn):
+    """接入类只读接口：须有身份，Worker 不可用。"""
+    if not actor:
+        return JSONResponse({"error": "身份无效"}, 401)
+    if actor.kind == "worker":
+        return JSONResponse({"error": "Worker 不能执行这个操作"}, 403)
+    try:
+        return fn()
+    except Refused as e:
+        return refused(e)
+
+
+@app.post("/api/projects/probe")
+def probe_project(request: Request, args: dict = Body(default={})):
+    """导入前预览项目的技术栈、交付形态和配置草案。只读，不写库也不克隆。"""
+    path, mode = args.get("path"), args.get("deliveryMode") or args.get("delivery_mode")
+    actor = who(request)
+    if actor and not (isinstance(path, str) and path and (mode is None or isinstance(mode, str))):
+        return JSONResponse({"error": "参数不正确：path 须为字符串"}, 422)
+    return project_read(actor, lambda: onboarding.probe(path, mode))
+
+
+@app.get("/api/projects/{project}/scaffold")
+def project_scaffold(project: str, request: Request, mode: str = "", notes: str = ""):
+    """起草配置用的提示词、命令和本机可调用的 Agent。只读。"""
+    return project_read(reader(request), lambda: onboarding.scaffold(project, mode or None, notes))
 
 
 @app.get("/api/health")

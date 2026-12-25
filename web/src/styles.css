@@ -326,3 +326,31 @@ a.card-title:hover { color: var(--accent); }
 .gh-cmd { display: flex; align-items: center; gap: 8px; }
 .gh-cmd code { flex: 1; min-width: 0; padding: 4px 8px; border-radius: 6px; background: var(--column); }
 .gh-steps { margin: 0; padding-left: 18px; line-height: 2; }
+
+/* 项目导入向导与配置编排。弹窗内容在 390px 下纵向排列，不横向溢出 */
+.ob-card .ant-card-head-wrapper { flex-wrap: wrap; gap: 4px 8px; }
+.ob-card .ant-card-head-title { min-width: 120px; }
+.ob-card .ant-card-head { padding-block: 4px; }
+.ob-wrap { flex-wrap: wrap; }
+.ob-steps { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding: 0; list-style: none; font-size: 12px; color: var(--muted); }
+.ob-steps li { display: inline-flex; align-items: center; gap: 6px; }
+.ob-steps li span { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border: 1px solid var(--line); border-radius: 50%; }
+.ob-steps li.on { color: var(--text); font-weight: 600; }
+.ob-steps li.on span { border-color: var(--accent); color: var(--accent); }
+.ob-steps li.past span { border-color: var(--ok); color: var(--ok); }
+.ob-error { margin-top: 2px; font-size: 12px; color: var(--bad); }
+.ob-panel { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow-wrap: anywhere; }
+.ob-panel summary { cursor: pointer; }
+.ob-panel .log { max-height: 240px; margin-top: 6px; }
+.ob-modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.ob-modes legend { padding: 0; }
+.ob-mode { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); cursor: pointer; }
+.ob-mode:hover { border-color: var(--accent); }
+.ob-mode.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel)); }
+.ob-mode input { margin: 0 4px 0 0; accent-color: var(--accent); }
+.ob-mode .muted { font-size: 12px; }
+.ob-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.ob-row > .ant-select { flex: 1 1 200px; min-width: 0; }
+.ob-cmd code { overflow-wrap: anywhere; }
+textarea.ob-yaml { font-size: 12px; line-height: 1.6; }
+.rf-stage-bar.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }

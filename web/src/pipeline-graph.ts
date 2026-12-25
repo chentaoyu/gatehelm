@@ -1,4 +1,4 @@
-import { STATUS, isClosed, milestoneState, needsUserApproval, type Environment, type Milestone, type Release, type Task } from './model'
+import { STATUS, isClosed, milestoneState, needsUserApproval, type DeliveryMode, type Environment, type Milestone, type Release, type Task } from './model'
 
 export type StageNodeKind = 'spec' | 'task' | 'merge' | 'build' | 'gate' | 'prod' | 'undo'
 export type StageNodeState = 'ok' | 'run' | 'warn' | 'bad' | 'wait' | 'undo'
@@ -34,6 +34,8 @@ export interface TopicPipelineGraph {
   hasHighRisk: boolean
   riskPolicy: string
   height: number
+  /** 纯代码合并交付只有前三个阶段 */
+  stageCount: 3 | 5
 }
 
 const COL_X: Record<1 | 2 | 3 | 4 | 5, number> = { 1: 12, 2: 224, 3: 454, 4: 668, 5: 882 }
@@ -54,12 +56,36 @@ export function targetEnvOf(topic: Milestone, environments: Environment[]): Envi
   return mine.find((e) => e.production) ?? mine[0]
 }
 
-/** 数据驱动构建 Topic 五阶段端到端交付 DAG（纯函数，可直接单测，禁止双真相源） */
+/**
+ * 主题是否以「合入主线」作为交付终点：项目是纯代码合并形态，主题没有目标环境，也从来没有发布过。
+ * 只要有过发布记录就保留五阶段，避免历史版本从画布上消失。
+ */
+export function isMergeDelivery(topic: Milestone, allTasks: Task[], releases: Release[], deliveryMode?: DeliveryMode): boolean {
+  if (deliveryMode !== 'merge_only' || topic.targetEnv) return false
+  if (topic.integration?.release || topic.deploy?.latestRelease || topic.deploy?.releases?.length) return false
+  const ids = new Set(milestoneState(topic, allTasks).tasks.map((t) => t.id))
+  return !releases.some((r) => r.project === topic.project && (r.topics?.includes(topic.id) || r.tasks.some((id) => ids.has(id))))
+}
+
+/** 代码是否已在主线：有集成记录时以它为准，否则看任务是否全部关闭并合入 */
+function inMainline(topic: Milestone, scoped: Task[]): boolean {
+  if (topic.integration) return topic.integration.status === '已合入'
+  return scoped.length > 0 && scoped.every((t) => isClosed(t) && t.delivery?.merged)
+}
+
+/** 合并交付是否完成：代码在主线，并且主题下没有未关闭的任务 */
+export function mergeDelivered(topic: Milestone, allTasks: Task[]): boolean {
+  const scoped = milestoneState(topic, allTasks).tasks
+  return inMainline(topic, scoped) && scoped.every(isClosed)
+}
+
+/** 数据驱动构建 Topic 端到端交付 DAG（纯函数，可直接单测，禁止双真相源）。通常五阶段，纯代码合并交付为三阶段 */
 export function buildTopicPipelineGraph(
   topic: Milestone,
   allTasks: Task[],
   releases: Release[],
   environments: Environment[],
+  deliveryMode?: DeliveryMode,
 ): TopicPipelineGraph {
   const s = milestoneState(topic, allTasks)
   const scoped = [...s.tasks].sort((a, b) => a.id.localeCompare(b.id))
@@ -147,6 +173,8 @@ export function buildTopicPipelineGraph(
   } else if (allMergedInferred) {
     mergeState = 'ok'; mergeTitle = '代码已在主线'; mergeSub = `${scoped.length}/${scoped.length} 分支已合入`
   }
+  const mergeOnly = isMergeDelivery(topic, allTasks, releases, deliveryMode)
+  if (mergeOnly && mergeState === 'ok') mergeTitle = openCount === 0 ? '已合入主线 · 交付完成' : '已合入主线'
 
   nodes.push({
     id: 'merge', kind: 'merge', stage: 3, state: mergeState, x: COL_X[3], y: midY,
@@ -163,6 +191,10 @@ export function buildTopicPipelineGraph(
     }
   } else {
     edges.push({ id: 'task-empty->merge', source: 'task-empty', target: 'merge', active: false })
+  }
+
+  if (mergeOnly) {
+    return { nodes, edges, latestRelease, hasHighRisk, riskPolicy: '纯代码合并交付（测试通过合入主线即完成）', height, stageCount: 3 }
   }
 
   // Stage 4: 构建准备 + 风险分级安全闸门
@@ -248,5 +280,5 @@ export function buildTopicPipelineGraph(
   })
   edges.push({ id: 'prod->undo', source: 'prod', target: 'undo', active: Boolean(rolled), dashed: true, danger: true })
 
-  return { nodes, edges, latestRelease, hasHighRisk, riskPolicy, height: Math.max(height, gateY + 96) }
+  return { nodes, edges, latestRelease, hasHighRisk, riskPolicy, height: Math.max(height, gateY + 96), stageCount: 5 }
 }
