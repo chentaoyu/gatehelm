@@ -6,7 +6,7 @@ import { send } from '../live'
 import { Mark } from '../parts'
 import { live, useStore } from '../store'
 
-export const VERSION = '1.0.0'
+export const VERSION = '1.1.0'
 export const WEBSITE_URL = 'https://chentaoyu.github.io/gatehelm/'
 export const REPO_URL = 'https://github.com/chentaoyu/gatehelm'
 export const INSTALL_CMD = `curl -fsSL ${WEBSITE_URL}install.sh | bash`

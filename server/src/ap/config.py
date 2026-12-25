@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-APP_NAME, APP_VERSION = "Gatehelm", "1.0.0"
+APP_NAME, APP_VERSION = "Gatehelm", "1.1.0"
 REPO_SLUG = "chentaoyu/gatehelm"
 REPO_URL = "https://github.com/chentaoyu/gatehelm"
 WEBSITE_URL = "https://chentaoyu.github.io/gatehelm/"
