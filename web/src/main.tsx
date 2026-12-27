@@ -16,7 +16,7 @@ import {
   SearchOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons'
-import { Link, Outlet, RouterProvider, createHashHistory, createRootRoute, createRoute, createRouter, useLocation } from '@tanstack/react-router'
+import { Link, Outlet, RouterProvider, createHashHistory, createRootRoute, createRoute, createRouter, useLocation, useNavigate, useSearch } from '@tanstack/react-router'
 import { Alert, App as AntApp, Badge, Button, ConfigProvider, Drawer, Modal, Select } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -28,7 +28,7 @@ import { Overview } from './pages/overview'
 import { Releases } from './pages/releases'
 import { RunPage, Runs } from './pages/runs'
 import { ReleasePage, ServicePage } from './pages/services'
-import { CopyLine, INSTALL_CMD, Setup, checkUpdate, closeUpdate, loadMeta, openUpdate, useAbout, vtag } from './pages/setup'
+import { Setup, checkUpdate, closeUpdate, getJson, loadMeta, openUpdate, useAbout, vtag } from './pages/setup'
 import { TaskPage } from './pages/task'
 import { TopicsPage } from './pages/topics'
 import { InboxList, Mark, Offline, useInboxCount } from './parts'
@@ -159,26 +159,68 @@ function RefreshButton({ connected }: { connected: boolean }) {
   )
 }
 
+interface UpdateProgress {
+  status: 'running' | 'success' | 'failed' | 'manual'
+  message: string
+  database?: string
+  target: string
+  updatedAt: number
+}
+
+function UpdateProgressView({ open }: { open: boolean }) {
+  const [progress, setProgress] = useState<UpdateProgress>()
+  const [restarting, setRestarting] = useState(false)
+  const last = useRef(0)
+  useEffect(() => {
+    if (!open || !live) return
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout>
+    const refresh = async () => {
+      try {
+        const result = await getJson<UpdateProgress>('/api/update-status', (s) => typeof s.message === 'string')
+        if (stopped) return
+        setProgress(result)
+        setRestarting(false)
+        if (result.status !== 'running' && last.current !== result.updatedAt) {
+          void loadMeta()
+          void checkUpdate()
+          last.current = result.updatedAt
+        }
+      } catch {
+        if (!stopped) setRestarting(true)
+      }
+      if (!stopped) timer = setTimeout(refresh, 2000)
+    }
+    void refresh()
+    return () => { stopped = true; clearTimeout(timer) }
+  }, [open])
+  if (!progress) return null
+  const { status, target, message, database } = progress
+  const running = status === 'running'
+  return <Alert showIcon type={running ? 'info' : status === 'success' ? 'success' : 'warning'}
+    title={running ? `正在更新到 ${vtag(target)}` : '上次更新结果'}
+    description={<>{restarting && running ? '服务暂时断开，正在等待重启…' : message}{database && <div>{database}</div>}</>} />
+}
+
 function UpdateModal() {
-  const { update, open, checking, failure, version, website, release } = useAbout()
+  const { update, open, checking, failure, version, website, release, isSource } = useAbout()
   const problem = failure ?? (update?.error && `检查更新失败：${update.error}`)
   return (
     <Modal title="版本与更新" open={open} onCancel={closeUpdate} footer={
       <div className="between">
         <Button href={website} target="_blank" rel="noreferrer">访问官网</Button>
-        <Button type="primary" href={release} target="_blank" rel="noreferrer">前往下载页</Button>
+        {isSource
+          ? <Button type="primary" onClick={closeUpdate}>知道了</Button>
+          : <Button type="primary" href={release} target="_blank" rel="noreferrer">前往下载页</Button>}
       </div>
     }>
       <div className="stack">
+        {!isSource && <UpdateProgressView open={open} />}
         {checking ? <div className="muted">正在检查更新…</div>
           : problem ? <Alert type="warning" showIcon title={problem} />
-          : update?.hasUpdate ? <Alert type="info" showIcon title={`发现新版 ${update.latest ? vtag(update.latest) : ''}`} description={`当前版本 ${vtag(version)}`} />
+          : update?.hasUpdate ? <Alert type="info" showIcon title={`发现新版 ${update.latest ? vtag(update.latest) : ''}`} description={`当前版本 ${vtag(version)}${isSource ? '' : '。在会话里说更新，由主会话执行。'}`} />
           : <Alert type="success" showIcon title={`当前已是最新版本 ${vtag(version)}`} />}
         {!checking && update?.notes && <pre className="log" tabIndex={0} aria-label="更新日志">{update.notes}</pre>}
-        <div>
-          <div className="wb-subhead">升级命令（在终端执行）</div>
-          <CopyLine label="升级命令" text={update?.installCmd || INSTALL_CMD} />
-        </div>
       </div>
     </Modal>
   )
@@ -187,6 +229,22 @@ function UpdateModal() {
 function Shell({ dark, toggle }: { dark: boolean; toggle: () => void }) {
   const { project, projects, connected, tasks, poolPolicies } = useStore()
   const path = useLocation().pathname
+  const search = useSearch({ strict: false }) as { project?: string }
+  const navigate = useNavigate()
+  const listing = path === '/topics' || path === '/flow'
+  const pickProject = (id: string) => {
+    if (listing) void navigate({ to: path, replace: true, search: { ...search, project: id, topic: undefined, id: undefined } })
+    else store.selectProject(id)
+  }
+  useLayoutEffect(() => {
+    if (!listing) return
+    // 从总览进入时沿用全局项目；带筛选地址的刷新、前进后退则以 URL 为准。
+    if (search.project != null) {
+      if (project !== String(search.project)) store.selectProject(String(search.project))
+    } else if (project !== 'all') {
+      void navigate({ to: path, replace: true, search: { ...search, project } })
+    }
+  }, [listing, search, project, path, navigate])
   const href = useLocation({ select: (l) => l.href })
   const count = useInboxCount()
   const { update } = useAbout()
@@ -221,7 +279,7 @@ function Shell({ dark, toggle }: { dark: boolean; toggle: () => void }) {
           <Button className="wb-desktop-only" size="small" type="text" icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />} aria-label={collapsed ? '展开侧栏' : '折叠侧栏'} onClick={() => setCollapsed((v) => !v)} />
           <Link to="/" className="brand">Gatehelm</Link>
           {!live && <Mark tone="neutral">原型 · 示例数据</Mark>}
-          <Select aria-label="选择项目" size="small" value={project} onChange={(v) => store.selectProject(v)} style={{ width: 168 }}
+          <Select aria-label="选择项目" size="small" value={project} onChange={pickProject} style={{ width: 168 }}
             options={[{ value: 'all', label: '全部项目' }, ...projects.map((p) => ({ value: p.id, label: p.name }))]} />
           <span className="wb-crumb muted">{pageTitle}</span>
         </div>
@@ -239,14 +297,13 @@ function Shell({ dark, toggle }: { dark: boolean; toggle: () => void }) {
               </Link>
             )}
           </span>
-          <Button size="small" type={count ? 'primary' : 'default'} onClick={() => setInboxOpen(true)}>等你处理 {count}</Button>
+          <Button size="small" type={count ? 'primary' : 'default'} onClick={() => setInboxOpen(true)}>最近进展与需要关注 {count}</Button>
           {newVersion && (
             <Button size="small" className="gh-update" icon={<ArrowUpOutlined />} aria-label={newVersion} title={newVersion} onClick={openUpdate}>
               <span className="wb-update-txt">{newVersion}</span>
             </Button>
           )}
           <RefreshButton connected={connected} />
-          {!live && <Button size="small" onClick={() => store.setConnected(!connected)}>{connected ? '模拟断线' : '恢复连接'}</Button>}
           <Button size="small" onClick={toggle}>{dark ? '浅色' : '深色'}</Button>
         </div>
       </header>
@@ -264,7 +321,7 @@ function Shell({ dark, toggle }: { dark: boolean; toggle: () => void }) {
       <Drawer title="工作台导航" placement="left" open={navOpen} onClose={() => setNavOpen(false)} size={260}>
         <RailContent collapsed={false} path={path} onNav={() => setNavOpen(false)} />
       </Drawer>
-      <Drawer title={`等你处理（${count}）`} open={inboxOpen} onClose={() => setInboxOpen(false)} size={400}><InboxList onNavigate={() => setInboxOpen(false)} /></Drawer>
+      <Drawer title={`最近进展与需要关注（${count}）`} open={inboxOpen} onClose={() => setInboxOpen(false)} size={400}><InboxList onNavigate={() => setInboxOpen(false)} /></Drawer>
       <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} onToggleDark={toggle} onOpenInbox={() => setInboxOpen(true)} />
       <UpdateModal />
     </div>
@@ -273,12 +330,6 @@ function Shell({ dark, toggle }: { dark: boolean; toggle: () => void }) {
 
 function Root() {
   const [dark, setDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches)
-  useEffect(() => {
-    if (live) return
-    let n = 0
-    const timer = setInterval(() => store.tick(n++), 4000)
-    return () => clearInterval(timer)
-  }, [])
   // 版本检查只在真实后台下进行，失败静默；长时间不关的窗口每 6 小时再查一次
   useEffect(() => {
     if (!live) return

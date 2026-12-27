@@ -7,8 +7,8 @@ import traceback
 
 from sqlalchemy import or_, select
 
+from . import coordinator_usage, models, routing, usage
 from . import git as g
-from . import models, routing, usage
 from .config import Refused
 from .core import Actor, command, get, number, trusted_config
 from .db import Dispatch, Project, Release, Task, bump, log, now, read, tx
@@ -167,8 +167,18 @@ def _loop():
         _stop.wait(EVERY)
 
 
+def _coordinator_loop():
+    while not _stop.is_set():
+        try:
+            coordinator_usage.refresh()
+        except Exception:
+            traceback.print_exc()
+        _stop.wait(EVERY)
+
+
 def start():
     threading.Thread(target=_loop, name="monitor", daemon=True).start()
+    threading.Thread(target=_coordinator_loop, name="coordinator-usage", daemon=True).start()
 
 
 def stop():

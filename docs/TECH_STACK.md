@@ -12,8 +12,6 @@
 | 语言与构建 | TypeScript、Vite | 7.1.2、8.4.6 | Apache-2.0、MIT | Vite 8.5 万星 |
 | 组件库 | **Ant Design** | 6.7.4 | MIT | 10.1 万星。自带表格、时间线、步骤条、中文语言包和深浅主题，适合管理后台 |
 | 路由 | TanStack Router | 1.172.1 | MIT | 1.5 万星，类型安全 |
-| 看板拖动 | **@hello-pangea/dnd** | 18.0.1 | Apache-2.0 | 4,058 星，每周下载 832 万。专为看板列设计，自带键盘操作；仓库近日仍有提交，但最近一次发版在 2025-02 |
-| 服务端数据 | TanStack Query | 5.108.9 | MIT | 5.1 万星。接入真实接口时加入，原型不装 |
 | 测试 | Vitest、Playwright | 5.1.2、1.65.1 | MIT、Apache-2.0 | 单元与浏览器测试。Playwright 与本机已缓存的浏览器版本对应 |
 
 ## 后端
@@ -51,7 +49,6 @@
 | Woodpecker、act、Dagger | 面向代码托管平台或容器，本机项目需要直接调用本机的浏览器和工具 |
 | PostgreSQL、Redis | 单机单用户没有必要增加常驻服务 |
 | Electron | 自带整个浏览器，安装包和内存占用更大。桌面外壳选 Tauri |
-| dnd-kit | 更通用（1.8 万星），但看板需自行组合；新版 `@dnd-kit/react` 仍是 0.x。作为当前拖动库的备选 |
 | SVAR Kanban、react-trello | 前者仅 21 星；后者自 2022 年起没有新版本 |
 | Frappe Gantt 等甘特图 | 成熟（6,178 星），但任务常在几分钟内完成，且没有可靠估时，甘特图会显示虚假的精确度。里程碑改用 Ant Design 时间线 |
 

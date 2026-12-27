@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# 本地打包与发布 Gatehelm。
-#   bash scripts/release.sh v1.2.3 [--publish] [--skip-dmg]
+# 本地打包与发布 Gatehelm，或只同步版本号。
+#   bash scripts/release.sh v1.2.3 [--sync-version] [--publish] [--skip-dmg]
+# --sync-version 只同步版本号，不构建、不提交、不推送。
 # 产物在 dist-release/v1.2.3/。--publish 会提交版本号、打 Tag、推送并创建 GitHub Release。
 # 本机私有词（域名、项目名等）用环境变量 GATEHELM_PRIVATE_PATTERN（扩展正则）追加到检查里，不要写进仓库。
 set -euo pipefail
@@ -16,15 +17,54 @@ PLACEHOLDER='/Users/(you|someone|me|name|username|user|example|Shared)/'
 
 die() { echo "错误：$*" >&2; exit 1; }
 step() { echo "==> $*"; }
-usage() { echo "用法：bash scripts/release.sh <vX.Y.Z> [--publish] [--skip-dmg]" >&2; exit 2; }
+usage() { echo "用法：bash scripts/release.sh <vX.Y.Z> [--sync-version] [--publish] [--skip-dmg]" >&2; exit 2; }
 # 从标准输入或参数里找私有内容，每行一处；没有找到时输出为空
 private_in() { grep -aoE "${PRIVATE}" "$@" | grep -vE "(^|:)${PLACEHOLDER}\$" || true; }
 
+sync_versions() {
+  step "同步版本号 $1"
+  python3 -I - "$1" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+num = sys.argv[1]
+# 文件、匹配版本号前缀的表达式、是否必须存在
+targets = [
+    ("server/pyproject.toml", r'(?m)^(version = ")[^"]*', True),
+    ("server/uv.lock", r'(?m)^(name = "gatehelm"\nversion = ")[^"]*', True),
+    ("server/src/ap/config.py", r'(?m)^(APP_NAME,\s*APP_VERSION\s*=\s*"Gatehelm",\s*")[^"]*', True),
+    ("web/src/pages/setup.tsx", r"(?m)^(export const VERSION = ')[^']*", True),
+    ("app/src-tauri/tauri.conf.json", r'(?m)^(\s*"version": ")[^"]*', True),
+    ("app/src-tauri/Cargo.toml", r'(?m)^(version = ")[^"]*', True),
+    ("app/src-tauri/Cargo.lock", r'(?m)^(name = "agent-platform-app"\nversion = ")[^"]*', True),
+    ("README.md", r'(?m)^(官网：[^\n]*版本：`v)[^`]*', True),
+]
+changed = []
+for name, pattern, required in targets:
+    path = Path(name)
+    if not path.is_file():
+        if required:
+            sys.exit(f"错误：缺少目标文件 {name}")
+        continue
+    text, count = re.subn(pattern, lambda m: m[1] + num, path.read_text(encoding="utf-8"), count=1)
+    if count:
+        changed.append((path, text))
+    elif required:
+        sys.exit(f"错误：{name} 里没有找到版本号")
+# 全部匹配上才写，避免只改了一半
+for path, text in changed:
+    path.write_text(text, encoding="utf-8")
+PY
+}
+
 VER=""
+SYNC_ONLY=0
 PUBLISH=0
 DMG=1
 for arg in "$@"; do
   case "${arg}" in
+    --sync-version) SYNC_ONLY=1 ;;
     --publish) PUBLISH=1 ;;
     --skip-dmg) DMG=0 ;;
     -h|--help) usage ;;
@@ -34,14 +74,24 @@ for arg in "$@"; do
 done
 [ -n "${VER}" ] || usage
 printf '%s' "${VER}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "版本号应为 vX.Y.Z，收到 ${VER}"
+[ "${SYNC_ONLY}" = 0 ] || [ "${PUBLISH}" = 0 ] || die "--sync-version 只同步版本号，不能和 --publish 一起用"
+[ "${SYNC_ONLY}" = 0 ] || [ "${DMG}" = 1 ] || die "--sync-version 只同步版本号，不能和 --skip-dmg 一起用"
 [ "${PUBLISH}" = 0 ] || [ "${DMG}" = 1 ] || die "发布必须包含 dmg，--publish 不能和 --skip-dmg 一起用"
 NUM="${VER#v}"
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${ROOT}"
+command -v python3 >/dev/null 2>&1 || die "缺少命令：python3"
+if [ "${SYNC_ONLY}" = 1 ]; then
+  sync_versions "${NUM}"
+  step "已完成版本号同步：${NUM}（未构建、未提交、未推送）"
+  exit 0
+fi
+
 # 表达式写错时 grep 返回 2，必须当场停下，否则检查会静默放行
 code=0; echo | grep -qE "${PRIVATE}" || code=$?
 [ "${code}" -le 1 ] || die "GATEHELM_PRIVATE_PATTERN 不是有效的扩展正则"
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "${ROOT}"
 export PATH="${PATH}:/opt/homebrew/opt/rustup/bin"
 [ "$(uname -s)" = Darwin ] || die "只能在 macOS 上打包"
 for tool in git node pnpm cargo python3 shasum tar codesign; do
@@ -65,39 +115,7 @@ if [ "${PUBLISH}" = 1 ]; then
   fi
 fi
 
-step "同步版本号 ${NUM}"
-python3 -I - "${NUM}" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-num = sys.argv[1]
-# 文件、匹配版本号前缀的表达式、是否必须存在
-targets = [
-    ("server/pyproject.toml", r'(?m)^(version = ")[^"]*', True),
-    ("server/uv.lock", r'(?m)^(name = "gatehelm"\nversion = ")[^"]*', True),
-    ("server/src/ap/config.py", r'(?m)^(APP_NAME,\s*APP_VERSION\s*=\s*"Gatehelm",\s*")[^"]*', True),
-    ("web/src/pages/setup.tsx", r"(?m)^(export const VERSION = ')[^']*", True),
-    ("app/src-tauri/tauri.conf.json", r'(?m)^(\s*"version": ")[^"]*', True),
-    ("app/src-tauri/Cargo.toml", r'(?m)^(version = ")[^"]*', True),
-    ("app/src-tauri/Cargo.lock", r'(?m)^(name = "agent-platform-app"\nversion = ")[^"]*', True),
-]
-# 引导页在看板合入后才有；文件在就必须能同步
-optional = {"web/src/pages/setup.tsx"}
-changed = []
-for name, pattern, required in targets:
-    path = Path(name)
-    if name in optional and not path.exists():
-        continue
-    text, count = re.subn(pattern, lambda m: m[1] + num, path.read_text(), count=1)
-    if count:
-        changed.append((path, text))
-    elif required:
-        sys.exit(f"错误：{name} 里没有找到版本号")
-# 全部匹配上才写，避免只改了一半
-for path, text in changed:
-    path.write_text(text)
-PY
+sync_versions "${NUM}"
 
 step "构建看板 web/dist"
 pnpm --dir web install --frozen-lockfile
@@ -112,7 +130,7 @@ mkdir -p "${RUNTIME}/web"
 # 目录自己忽略自己，构建产物不会让工作树变脏
 echo '*' > "${BUNDLE}/.gitignore"
 # 只装已纳入版本管理的文件，避免带上 .venv、缓存和本机私有文件
-git ls-files -z -- server/pyproject.toml server/uv.lock server/src toolkits AGENTS.md |
+git ls-files -z -- server/pyproject.toml server/uv.lock server/src toolkits AGENTS.md scripts/install.sh |
   while IFS= read -r -d '' f; do
     mkdir -p "${RUNTIME}/$(dirname "${f}")"
     cp "${f}" "${RUNTIME}/${f}"
@@ -149,6 +167,7 @@ APP="${OUT_TARGET}/bundle/macos/Gatehelm.app"
 [ -d "${APP}" ] || die "没有生成 ${APP}"
 [ -f "${APP}/Contents/Resources/runtime/server/src/ap/cli.py" ] || die "App 里缺少运行时"
 [ -f "${APP}/Contents/Resources/runtime/VERSION" ] || die "App 里缺少 VERSION"
+[ -f "${APP}/Contents/Resources/runtime/scripts/install.sh" ] || die "App 里缺少更新脚本"
 codesign --verify --deep --strict "${APP}" || die "App 签名校验失败"
 if [ -n "$(private_in "${APP}/Contents/MacOS/gatehelm")" ] || grep -qaF "${HOME}/" "${APP}/Contents/MacOS/gatehelm"; then
   die "可执行文件里含私有内容或本机路径"
@@ -212,7 +231,7 @@ if [ "${PUBLISH}" = 0 ]; then
 fi
 
 step "提交版本号、打 Tag、推送"
-for f in server/pyproject.toml server/uv.lock server/src/ap/config.py web/src/pages/setup.tsx app/src-tauri/tauri.conf.json app/src-tauri/Cargo.toml app/src-tauri/Cargo.lock; do
+for f in server/pyproject.toml server/uv.lock server/src/ap/config.py web/src/pages/setup.tsx app/src-tauri/tauri.conf.json app/src-tauri/Cargo.toml app/src-tauri/Cargo.lock README.md; do
   if [ -f "${f}" ]; then git add -- "${f}"; fi
 done
 git diff --cached --quiet || git commit -m "chore(release): ${VER}"
@@ -225,3 +244,4 @@ step "创建 GitHub Release"
 gh release create "${VER}" --repo "${REPO}" --verify-tag --latest --title "Gatehelm ${VER}" --notes-file "${OUT}/notes.md" \
   "${OUT}/${DMG_NAME}" "${OUT}/${TARBALL}" "${OUT}/SHA256SUMS.txt" "${OUT}/latest.json"
 step "已发布 ${VER}，官网由 GitHub Actions 同步"
+echo "提示：如从独立发布仓库发布，请回到开发仓库同步版本号：bash scripts/release.sh ${VER} --sync-version"

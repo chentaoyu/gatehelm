@@ -52,7 +52,7 @@ environments:
   prod:
     name: 本机 K8s
     production: true
-    approve: user       # 改成 agent 后主会话可以批准；包含数据库迁移时仍须用户批准
+    # 生产部署前核对集成、全量测试、健康检查、可退回版本和避让时段
     use: kubernetes
     context: docker-desktop
     namespace: example-prod

@@ -36,7 +36,7 @@ from .config import (
     referenced_files,
     write_config,
 )
-from .core import Actor, command, get
+from .core import Actor, command, get, require_manager
 from .db import Project, log, read, tx
 from .pipeline import safe_env
 from .redact import redact
@@ -456,7 +456,7 @@ def kube_plan(tree: Tree, f: Facts, pid: str, env_url: str | None, warnings: lis
 
 
 def release_commands(f: Facts, custom: str | None, warnings: list[str]) -> tuple[list[dict], dict]:
-    """返回 (发布步骤, 健康检查)。只选构建类命令作默认值，发布脚本须由用户确认后才能运行。"""
+    """返回 (发布步骤, 健康检查)。只选构建类命令作默认值，发布脚本须确认信任后才能运行。"""
     check = {"cmd": ["echo", "占位检查：请替换为对发布产物的真实校验"], "wait_s": 30}
     if custom:
         return [{"name": "发布", "cmd": ["bash", "-euc", custom], "timeout_s": 1800}], check
@@ -498,7 +498,7 @@ def command_plan(mode: str, f: Facts, head: str, env_url: str | None, service_cm
             warnings.append("health 只是占位命令，没有校验发布产物，请改成真实检查")
         warnings.append("部署步骤在一次性检出目录里运行，结束后清理，发布命令须自行完成上传或归档")
         key = "release"
-        env |= {"name": "发布", "production": True, "approve": "user", "deploy": deploy, "health": health,
+        env |= {"name": "发布", "production": True, "deploy": deploy, "health": health,
                 "rollback": fail_rollback("发布无法自动撤回，请人工处理：撤下该版本或发补丁版本")}
     else:
         custom = (service_cmd or release_cmd) if mode == "local_service" else (release_cmd or service_cmd)
@@ -638,16 +638,15 @@ def project_validate(actor: Actor, project: str) -> dict:
 
 @command
 def project_config_save(actor: Actor, project: str, yaml_text: str) -> dict:
-    """看板用户保存配置。保存后与已确认的版本不同，须重新确认信任。"""
-    if actor.kind != "user":
-        raise Refused("只有用户能在看板里保存项目配置", next=f"Agent 请直接编辑 {config_path(project)}，再请用户确认信任")
+    """配置变更后须重新确认信任。"""
+    require_manager(actor)
     project_of(project)
-    if len(yaml_text) > MAX_CONFIG or len(read_config(project)) > MAX_CONFIG:
-        raise Refused("项目配置超过看板可编辑的大小", next=f"直接编辑 {config_path(project)}")
     cfg = checked_config(yaml_text)
-    write_config(project, yaml_text)
+    from .lease import check_writer
     with tx() as s:
-        log(s, project, "在看板修改项目配置，等待重新确认信任", source=actor.source, actor=actor.label)
+        check_writer(s, actor, project)
+        write_config(project, yaml_text)
+        log(s, project, "保存项目配置，变更后须重新确认信任", source=actor.source, actor=actor.label)
     return {"ok": True, "project": project, "deliveryMode": infer_delivery_mode(cfg), "configHash": digest(yaml_text.encode()), "trusted": False}
 
 

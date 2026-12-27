@@ -9,9 +9,12 @@ from pydantic import validate_call
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from . import config, limits
 from . import git as g
+from . import test_admission as admission
 from .config import DATA, PROJECTS, URL, Refused, config_path, digest, kept_config, parse_config, state_fields
-from .db import Artifact, Decision, Dispatch, Event, Project, Release, Run, Step, Task, Topic, log, now, read, tx
+from .db import Artifact, Decision, Dispatch, Event, Project, Release, Run, Step, Task, log, now, read, tx
+from .redact import redact
 
 Risk = Literal["low", "medium", "high"]
 RANK = {"low": 0, "medium": 1, "high": 2}
@@ -20,7 +23,7 @@ LABEL = {"clarify": "待澄清", "ready": "就绪", "running": "执行中", "rev
          "done": "已完成", "archived": "已归档", "blocked": "阻塞", "cancelled": "已取消"}
 
 PENDING = "等待平台采集"
-NEED_USER = ("待批准", "部署失败", "退回失败")
+DEPLOY_ATTENTION = ("部署失败", "退回失败")
 
 
 @dataclass
@@ -32,11 +35,11 @@ class Actor:
 
     @property
     def label(self) -> str:
-        return "你" if self.kind == "user" else self.name
+        return "主会话" if self.name.strip() in ("你", "用户") else self.name  # 名称由会话自报，不能冒充用户
 
     @property
     def source(self) -> str:
-        return "user" if self.kind == "user" else "claimed"
+        return "claimed"
 
 
 COMMANDS: dict[str, Callable] = {}
@@ -61,12 +64,22 @@ def number(value: str, prefix: str) -> int:
     return int(m[1])
 
 
+def require_manager(actor: Actor) -> None:
+    if actor.kind != "agent":
+        raise Refused("只有主会话能执行这个操作")
+
+
+def require_active(p: Project) -> None:
+    if p.paused:
+        raise Refused(f"项目 {p.id} 已暂停派工、合入和部署，运行 ap pause {p.id} 恢复")
+
+
 def trusted_config(p: Project) -> dict:
+    hint = f"ap trust {p.id} --reason …"
     if not p.config:
-        raise Refused("项目还没有确认信任", next=f"请用户在 {URL} 确认，或用 ap trust {p.id} --quote 转述用户原话")
-    path = config_path(p.id)
-    if not path.exists() or path.read_text() != p.config:
-        raise Refused("项目配置在确认后改过，需要重新确认", next=f"ap trust {p.id} --quote \"用户原话\"")
+        raise Refused("项目还没有确认信任", next=hint)
+    if config.read_config(p.id) != p.config:
+        raise Refused("项目配置在确认后改过，需要重新确认", next=hint)
     return parse_config(p.config)
 
 
@@ -77,7 +90,8 @@ def dispatches(s: Session, task: str) -> list[Dispatch]:
 # ---------- 门禁 ----------
 
 def missing_for_ready(t: Task) -> list[str]:
-    fields = (("目标", t.goal), ("不做什么", t.non_goals), ("验收标准", t.criteria), ("允许修改的范围", t.scope))
+    fields = (("目标", t.goal.strip()), ("验收标准", t.criteria and all(c["text"].strip() for c in t.criteria)),
+              ("允许修改的范围", t.scope and all(x.strip() for x in t.scope)), ("所属主题或独立小修", t.topic or t.standalone))
     return [f"没有写明{name}" for name, v in fields if not v]
 
 
@@ -85,17 +99,18 @@ def missing_for_dispatch(s: Session, t: Task) -> list[str]:
     p = s.get(Project, t.project)
     out = missing_for_ready(t)
     try:
+        require_active(p)
         trusted_config(p)
     except Refused as e:
         out.append(e.message)
-    if p.paused:
-        out.append("项目已暂停派工")
     for d in t.depends_on:
         dep = s.get(Task, d)
-        if not dep or dep.status not in CLOSED:
+        if dep and dep.status == "cancelled":
+            out.append(f"依赖已取消：{d}，请恢复依赖或修改任务要求")
+        elif not dep or dep.status not in CLOSED:
             out.append(f"依赖未完成：{d}")
     others = s.scalars(select(Task).where(Task.project == t.project, Task.status.in_(("running", "review", "accept")), Task.id != t.id))
-    out += [f"修改范围与 {o.id} 重叠" for o in others if set(o.scope) & set(t.scope)]
+    out += [f"修改范围与 {o.id} 重叠" for o in others if config.scopes_overlap(o.scope, t.scope)]
     return out
 
 
@@ -119,7 +134,7 @@ def missing_for_verify(t: Task, current: str | None) -> list[str]:
     return out
 
 
-def missing_for_close(s: Session, t: Task, actor: Actor) -> list[str]:
+def missing_for_close(s: Session, t: Task, risk_left: str = "") -> list[str]:
     out = [f"验收未通过：{c['text']}" for c in t.criteria if c["state"] != "pass" or not c.get("evidence")]
     ds = dispatches(s, t.id)
     if not ds:
@@ -129,24 +144,29 @@ def missing_for_close(s: Session, t: Task, actor: Actor) -> list[str]:
             out.append(f"派工 D-{d.n} 没有登记结果")
         if d.tokens is None and not d.tokens_missing:
             out.append(f"派工 D-{d.n} 没有用量，也没写原因")
+    current = current_tests(s, t) if t.delivery else None
     if not t.verified:
         out.append("没有通过的验证流水线")
-    elif t.verified["commit"] != (t.delivery or {}).get("commit") or t.verified["hash"] != current_tests(s, t):
+    elif t.verified["commit"] != (t.delivery or {}).get("commit") or t.verified["hash"] != current:
         out.append("验证流水线跑的不是当前提交和测试代码")
-    out += review_gap(ds, t)
+    review_floor, _ = task_admin.evidence_floor(s, t.id)
+    out += review_gap([d for d in ds if d.kind != "审查" or d.n > review_floor], t)
+    out += missing_for_verify(t, current)
+    if t.verified:
+        r = s.get(Run, number(t.verified["run"], "RUN")) if t.verified.get("run") else None
+        if not task_admin.current_run(s, t, r, current):
+            out.append("缺少当前要求下通过的正式测试")
     out += [f"阻断问题未处理：{f['text']}" for f in t.findings if f["blocking"] and not f.get("resolution")]
-    if not t.risk_left:
+    if not risk_left.strip():
         out.append("没有写明剩余风险")
-    if t.risk != "low" and actor.kind != "user":
-        out.append("中、高风险任务由用户在看板上关闭")
     return out
 
 
 def review_gap(ds: list[Dispatch], t: Task) -> list[str]:
     builders = {d.family for d in ds if d.kind != "审查"}
     reviews = [d for d in ds if d.kind == "审查" and d.outcome == "已核收"]
-    if t.risk == "high":
-        return [] if any(d.family not in builders for d in reviews) else ["高风险任务缺少不同模型家族的审查"]
+    if t.risk == "high" or (t.delivery or {}).get("testCases"):
+        return [] if any(d.family not in builders for d in reviews) else [("高风险任务" if t.risk == "high" else "附清单的交付") + "缺少不同模型家族的审查"]
     if reviews or (t.risk == "low" and t.exempt):
         return []
     return ["没有审查，也没写豁免理由" if t.risk == "low" else "缺少独立审查"]
@@ -204,28 +224,33 @@ def project_add(actor: Actor, path: str, id: str | None = None, name: str | None
         log(s, pid, f"导入项目 {src}，分支 {branch}，平台副本已建立，等待确认信任", source=actor.source, actor=actor.label)
     return {"project": pid, "config": str(cp), "test_files_found": info["testFilesFound"], "uncommitted_ignored": dirty,
             "deliveryMode": mode, "stacks": info["stacks"], "recommendedMode": info["recommendedMode"], "warnings": warnings,
-            "next": f"检查配置后，请用户确认信任：{URL}"}
+            "next": f"检查配置后运行 ap trust {pid} --reason …"}
 
 
 @command
-def trust(actor: Actor, project: str, quote: str | None = None, seen: str | None = None) -> dict:
-    """确认信任。Agent 只能转述用户原话，日志会标明是转述。"""
-    if actor.kind != "user" and not (quote and quote.strip()):
-        raise Refused("信任由用户确认", next=f"请用户在 {URL} 确认，或用 --quote 转述用户原话")
-    text = config_path(project).read_text() if config_path(project).exists() else ""
-    if actor.kind == "user" and seen != digest(text.encode()):
+def trust(actor: Actor, project: str, seen: str | None = None, reason: str = "") -> dict:
+    require_manager(actor)
+    why = redact(reason.strip())
+    if not why:
+        raise Refused("请写明确认信任的原因", next=f"ap trust {project} --reason …")
+    from .lease import check_writer
+    text = config.read_config(project)
+    if seen is not None and seen != digest(text.encode()):
         raise Refused("配置刚被改过，请重新查看后再确认")
-    cfg = parse_config(text)
-    if any("待填写" in " ".join(x.get("cmd", [])) for x in cfg["verify"]):
-        raise Refused("测试命令还没有填写", next=f"编辑 {config_path(project)}")
+    cfg = config.checked_config(text)
     with tx() as s:
         p = get(s, Project, project, "项目")
+        check_writer(s, actor, project)
+        if config.read_config(project) != text:
+            raise Refused("配置刚被改过，请重新查看后再确认")
+        changes = config.trust_changes(p.config, cfg)
         p.config = text
         p.name = cfg.get("name") or p.name
-        steps = "、".join(x["name"] for x in cfg["verify"])
-        how = "确认信任" if actor.kind == "user" else f"转述用户确认（“{quote.strip()[:200]}”）"
-        log(s, project, f"{how}，允许运行：{steps}", source=actor.source, actor=actor.label)
-    return {"project": project, "trusted": True, "steps": [x["name"] for x in cfg["verify"]]}
+        log(s, project, f"确认信任 {digest(text.encode())[:12]}，{why[:500]}", source=actor.source, actor=actor.label)
+        for key, items in changes.items():
+            for i in range(0, len(details := "、".join(items)), 1900):
+                log(s, project, f"{config.TRUST_FIELDS[key]}：{details[i:i + 1900]}", source=actor.source, actor=actor.label)
+    return {"project": project, "trusted": True, "steps": [x["name"] for x in cfg["verify"]], "changes": changes}
 
 
 @command
@@ -233,7 +258,7 @@ def pause(actor: Actor, project: str) -> dict:
     with tx() as s:
         p = get(s, Project, project, "项目")
         p.paused = not p.paused
-        log(s, project, "暂停新派工，执行中的 Worker 不受影响" if p.paused else "恢复派工", source=actor.source, actor=actor.label)
+        log(s, project, "暂停新派工、合入和部署，已开始的工作不受影响" if p.paused else "恢复派工、合入和部署", source=actor.source, actor=actor.label)
         return {"project": project, "paused": p.paused}
 
 
@@ -243,25 +268,22 @@ def pause(actor: Actor, project: str) -> dict:
 def task_add(actor: Actor, project: str, title: str, goal: str = "", non_goals: str = "", scope: list[str] = [],
              accept: list[str] = [], risk: Risk = "medium", depends_on: list[str] = [],
              topic: str | None = None, standalone: bool = False) -> dict:
-    with tx() as s:
+    with tx(bounded=True) as s:
         p = get(s, Project, project, "项目")
-        same = s.scalar(select(Task).where(Task.project == project, Task.title == title.strip(), Task.status.not_in((*CLOSED, "cancelled"))))
-        if same:
-            return {"task": same.id, "status": LABEL[same.status], "existing": True}
+        task_admin.check_write(s, actor, p)
         if not title.strip():
             raise Refused("请填写任务标题")
         if not topic and not standalone:
             raise Refused("常规任务必须归属一个需求主题（Topic）",
                           ["请先用 ap topic list 查看已有主题，或 ap topic add 立项"],
                           f"紧急单点小修可加 --standalone；或先立项：ap topic add {project} '主题名' --goal …")
-        if topic:
-            tp = get(s, Topic, topic, "需求主题")
-            if tp.project != project:
-                raise Refused(f"需求主题 {topic} 不属于项目 {project}")
-        for d in depends_on:
-            get(s, Task, d, "任务")
-        n = 1 + max((int(x.rsplit("-", 1)[1]) for x in s.scalars(select(Task.id).where(Task.project == project))), default=0)
-        t = Task(id=f"{p.prefix}-{n}", project=project, title=title.strip(), goal=goal, non_goals=non_goals, scope=scope, risk=risk,
+        topic = task_admin.check_topic(s, project, topic)
+        tid = task_admin.next_id(s, p, Task)
+        depends_on = task_admin.dependencies(s, project, tid, depends_on)
+        same = s.scalar(select(Task).where(Task.project == project, Task.title == title.strip(), Task.status.not_in((*CLOSED, "cancelled"))))
+        if same:
+            return {"task": same.id, "digest": task_admin.edit_digest(same), "status": LABEL[same.status], "existing": True}
+        t = Task(id=tid, project=project, title=title.strip(), goal=goal, non_goals=non_goals, scope=scope, risk=risk,
                  topic=topic, standalone=bool(standalone and not topic),
                  criteria=[{"text": a, "state": "pending"} for a in accept], depends_on=depends_on, findings=[], status="clarify", updated_at=now())
         missing = missing_for_ready(t)
@@ -269,44 +291,18 @@ def task_add(actor: Actor, project: str, title: str, goal: str = "", non_goals: 
         s.add(t)
         s.flush()
         log(s, project, f"创建任务：{t.title}{f'（主题 {topic}）' if topic else '（独立小修）'}", task=t.id, source=actor.source, actor=actor.label)
-        return {"task": t.id, "status": LABEL[t.status], **({"topic": topic} if topic else {}),
+        return {"task": t.id, "digest": task_admin.edit_digest(t), "status": LABEL[t.status], **({"topic": topic} if topic else {}),
                 **({"missing": missing, "next": f"ap edit {t.id}"} if missing else {"next": f"ap dispatch {t.id}"})}
 
 
 @command
 def task_edit(actor: Actor, task: str, goal: str | None = None, non_goals: str | None = None, scope: list[str] | None = None,
-              accept: list[str] | None = None, risk: Risk | None = None, topic: str | None = None) -> dict:
-    with tx() as s:
+              accept: list[str] | None = None, risk: Risk | None = None, topic: str | None = None,
+              title: str | None = None, depends_on: list[str] | None = None, seen: str | None = None, preview: bool = False, reason: str = "") -> dict:
+    with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
-        if topic is not None and not any((goal, non_goals, scope, accept, risk)):
-            # 仅归类/调整所属 Topic 允许在任意未归档状态执行，方便整理历史任务
-            if topic:
-                tp = get(s, Topic, topic, "需求主题")
-                if tp.project != t.project:
-                    raise Refused(f"需求主题 {topic} 不属于项目 {t.project}")
-                t.topic, t.standalone = tp.id, False
-                log(s, t.project, f"归属需求主题 → {tp.id}（{tp.name}）", task=t.id, category="管理", source=actor.source, actor=actor.label)
-            else:
-                t.topic, t.standalone = None, True
-                log(s, t.project, "取消需求主题归属（标记独立小修）", task=t.id, category="管理", source=actor.source, actor=actor.label)
-            t.updated_at = now()
-            return {"task": task, "status": LABEL[t.status], "topic": t.topic}
-        if t.status not in ("clarify", "ready"):
-            raise Refused(f"{LABEL[t.status]}的任务不能再改要求", next=f"先退回：ap return {task} --reason …")
-        if risk and RANK[risk] < RANK[t.risk] and actor.kind != "user":
-            raise Refused("调低风险等级需要用户批准", next=f"ap ask {task} …")
-        if topic:
-            tp = get(s, Topic, topic, "需求主题")
-            if tp.project != t.project:
-                raise Refused(f"需求主题 {topic} 不属于项目 {t.project}")
-            t.topic, t.standalone = tp.id, False
-        t.goal, t.non_goals = goal if goal is not None else t.goal, non_goals if non_goals is not None else t.non_goals
-        t.scope, t.risk = scope or t.scope, risk or t.risk
-        if accept:
-            t.criteria = [{"text": a, "state": "pending"} for a in accept]
-        missing = missing_for_ready(t)
-        move(s, t, "clarify" if missing else "ready", actor, "修改任务要求")
-        return {"task": task, "status": LABEL[t.status], "missing": missing}
+        task_admin.check_write(s, actor, t, seen)
+        return task_admin.edit(s, actor, t, title, goal, non_goals, scope, accept, risk, topic, depends_on, preview, reason)
 
 
 @command
@@ -314,6 +310,7 @@ def dispatch(actor: Actor, task: str, tool: str, model: str = "未提供", famil
              pool: str = "", effort: str = "", role: str = "", route_reason: str = "") -> dict:
     """检查条件并建立独立工作目录。已在执行时返回原来的派工，不会重复建立。"""
     from .routing import pool_of, validate_model_guard
+    from .workers import model_family
 
     with read() as s:
         t = get(s, Task, task, "任务")
@@ -324,13 +321,13 @@ def dispatch(actor: Actor, task: str, tool: str, model: str = "未提供", famil
             raise Refused(f"任务是“{LABEL[t.status]}”，只有就绪任务可以派工")
         validate_model_guard(None if model in ("", "默认", "未提供") else model, t.risk, s)
         missing = missing_for_dispatch(s, t)
-        if t.risk == "high" and actor.kind != "user":
-            missing.append("高风险任务由用户在看板上批准派工")
-        pid, branch = t.project, s.get(Project, t.project).branch
+        pid, branch, config_text = t.project, s.get(Project, t.project).branch, s.get(Project, t.project).config
         rework = bool(dispatches(s, task))
+        seen = task_admin.edit_digest(t)
     if missing:
         refuse(pid, task, "派工", missing)
     wt, repo = g.worktree(task), g.repo(pid)
+    baseline = admission.snapshot(pid, parse_config(config_text)) if not rework else None
     if not wt.exists():
         g.git(repo, "fetch", "--quiet", "origin", branch)
         wt.parent.mkdir(parents=True, exist_ok=True)
@@ -339,13 +336,16 @@ def dispatch(actor: Actor, task: str, tool: str, model: str = "未提供", famil
         g.git(repo, "worktree", "add", "--quiet", str(wt), *([f"ap/{task}"] if exists else ["-b", f"ap/{task}", f"origin/{branch}"]))
     base = g.git(wt, "merge-base", "HEAD", f"origin/{branch}")
     eff_pool = pool or pool_of(tool.lower(), "" if model in ("默认", "未提供") else model)
-    with tx() as s:
+    with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
+        task_admin.check_write(s, actor, t, seen)
         if t.status != "ready":
             raise Refused("任务刚被其他会话派出", next=f"ap show {task}")
-        d = Dispatch(task=task, kind="返修" if rework else "实现", tool=tool, model=model, family=family or tool.lower(),
+        if gaps := missing_for_dispatch(s, t):
+            raise Refused("不能派工", gaps)
+        d = Dispatch(task=task, kind="返修" if rework else "实现", tool=tool, model=model, family=family or model_family(tool.lower(), model),
                      pool=eff_pool, effort=effort or None, role=role or None, route_reason=route_reason[:300] if route_reason else None,
-                     state="running", action="工作目录已建立", started_at=now(), last_beat=now())
+                     tests_hash=baseline, state="running", action="工作目录已建立", started_at=now(), last_beat=now())
         s.add(d)
         s.flush()
         t.base = base
@@ -376,8 +376,9 @@ def claim(d: Dispatch, tokens: int | None, missing: str | None) -> None:
 
 
 @command
-def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_tokens: str | None = None) -> dict:
+def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_tokens: str | None = None, cases: str | list | None = None) -> dict:
     """交付。提交号、改动文件和范围由平台检查，不采用自述。"""
+    limits.check(("--summary", summary, limits.SUMMARY))
     with read() as s:
         t = get(s, Task, task, "任务")
         if t.status != "running":
@@ -397,27 +398,28 @@ def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_
         missing.append("没有测试代码")
     if not files and cfg["tests"] == "project":
         missing.append("没有任何改动")
-    if tokens is None and not no_tokens:
-        if actor.kind == "worker":
-            no_tokens = PENDING
-        else:
-            missing.append("没有用量，也没写原因")
+    if tokens is None and not no_tokens and actor.kind != "worker":
+        missing.append("没有用量，也没写原因")
+    scan = admission.inspect_delivery(t, cfg, commit, tests)
     if missing:
-        refuse(pid, task, "交付", missing)
+        refuse(pid, task, "交付", [*missing, *scan.additions], admission.hint(actor, task) if scan.additions else None)
     high = g.changed(wt, base, *cfg["risk_high"]) if cfg.get("risk_high") else set()
-    with tx() as s:
+    with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
-        t.delivery = {"branch": f"ap/{task}", "commit": commit, "files": len(files), "merged": False, "summary": summary[:500]}
+        if t.status != "running":
+            raise Refused(f"任务是“{LABEL[t.status]}”，不能交付")
+        admitted = admission.admit(s, t, actor, scan, cases)
+        t.delivery = {"branch": f"ap/{task}", "commit": commit, "files": len(files), "merged": False, "summary": summary, **admitted}
         for d in dispatches(s, task):
             if d.state == "running" and d.kind != "审查":
                 done_at = now()
                 d.state, d.action, d.last_beat, d.finished_at, d.problem = "finished", "等待审查", done_at, done_at, None
-                claim(d, tokens, no_tokens)
+                claim(d, tokens, no_tokens or PENDING)
         if high and t.risk != "high":
             t.risk = "high"
             log(s, pid, f"改动了高风险文件，风险等级自动调为高：{sorted(high)[0]}", task=task)
         move(s, t, "review", actor, f"交付提交 {commit[:7]}，改动 {len(files)} 个文件")
-        return {"task": task, "commit": commit[:7], "files": len(files), "risk": t.risk, "tests": tests[:8],
+        return {"task": task, "commit": commit[:7], "files": len(files), "risk": t.risk, "tests": tests[:8], **admitted,
                 "next": f"派独立审查：ap dispatch {task} --review --agent …"}
 
 
@@ -426,22 +428,26 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
            note: str = "", finding: list[str] = [], resolved: list[int] = [], exempt: str | None = None,
            tokens: int | None = None, no_tokens: str | None = None) -> dict:
     """登记审查。通过时同时锁定当前测试代码，之后测试再改动，查验失效。"""
-    with tx() as s:
+    limits.check(("--note", note, limits.REVIEW_NOTE), *((f"第 {i} 条 --finding", f, limits.FINDING) for i, f in enumerate(finding, 1)))
+    with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
         if t.status not in ("review", "accept"):
             raise Refused(f"任务是“{LABEL[t.status]}”，现在不能审查")
-        ds = dispatches(s, task)
-        findings = [{**f} for f in t.findings]
+        ds, findings = dispatches(s, task), [{**f} for f in t.findings]
         for i in resolved:
             if not 1 <= i <= len(findings):
                 raise Refused(f"没有第 {i} 条问题")
             findings[i - 1]["resolution"] = note or "已处理"
-        findings += [{"text": f[:300], "blocking": True} for f in finding]
-        t.findings = findings
+        t.findings = findings = [*findings, *({"text": f, "blocking": True} for f in finding)]
         mine = s.get(Dispatch, actor.dispatch) if actor.kind == "worker" else None
+        floor, _ = task_admin.evidence_floor(s, task)
+        if floor and (not mine or mine.n <= floor):
+            raise Refused("要求已修订，须由修订后派出的审查 Worker 重新审查", next=f"核实旧审查已结束后，运行 ap dispatch {task} --review --auto")
         if mine and (mine.tests_hash != current_tests(s, t) or g.git(g.worktree(task), "status", "--porcelain")):
             raise Refused("审查期间文件被改动", ["审查者不能修改代码或测试"], "还原改动，或请主会话重新派审查")
-        if not mine and not exempt and t.risk != "low" and actor.kind != "user":
+        if verdict == "pass" and (t.delivery or {}).get("testCases") and (not mine or mine.kind != "审查" or mine.task != task or exempt):
+            raise Refused("附清单的交付必须由独立异构审查 Worker 核对，不能豁免")
+        if not mine and not exempt and t.risk != "low":
             raise Refused("中、高风险任务的审查须由平台派出的 Worker 登记", next=f"ap dispatch {task} --review --agent …")
         if exempt:
             if mine:
@@ -457,8 +463,8 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
             if tokens is None and not no_tokens:
                 raise Refused("没有用量，也没写原因", next="加 --tokens 数字，或 --no-tokens 原因")
             fam = family or tool.lower()
-            if verdict == "pass" and t.risk == "high" and fam in {d.family for d in ds if d.kind != "审查"}:
-                raise Refused("高风险任务须由不同模型家族审查")
+            if verdict == "pass":
+                admission.check_family(t, ds, fam)
             d = mine or Dispatch(task=task, kind="审查", tool=tool, model=model, family=fam, started_at=now())
             done_at = now()
             d.state, d.action, d.last_beat, d.finished_at, d.outcome, d.problem = "finished", note[:200] or "审查完成", done_at, done_at, "已核收", None
@@ -466,6 +472,8 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
             s.add(d)
             s.flush()
             by = f"{tool} · D-{d.n}"
+        if note.strip():
+            log(s, t.project, f"审查说明：{note}", task=task, category="任务", source=actor.source, actor=actor.label)
         opened = [f["text"] for f in findings if f["blocking"] and not f.get("resolution")]
         last = next((d for d in reversed(ds) if d.kind != "审查"), None)
         if verdict == "changes":
@@ -488,8 +496,8 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
 
 @command
 def accept(actor: Actor, task: str, item: int, run: str | None = None, note: str | None = None) -> dict:
-    """用流水线结果证明一条验收标准。无法自动验证的，由用户在看板上确认。"""
-    with tx() as s:
+    """用流水线结果证明一条验收标准。无法自动验证的，由主会话写明确认依据。"""
+    with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
         if t.status != "accept":
             raise Refused(f"任务是“{LABEL[t.status]}”，不在验收阶段")
@@ -497,13 +505,14 @@ def accept(actor: Actor, task: str, item: int, run: str | None = None, note: str
             raise Refused(f"没有第 {item} 条验收标准，共 {len(t.criteria)} 条")
         if run:
             r = get(s, Run, number(run, "RUN"), "运行")
-            if r.task != task or r.trial or r.status != "通过" or r.commit != t.delivery["commit"] or r.tests_hash != current_tests(s, t):
-                raise Refused("这次运行不能作为证据", ["须是本任务当前提交的正式运行，并且已通过"])
+            if not task_admin.current_run(s, t, r, current_tests(s, t)):
+                raise Refused("这次运行不能作为证据", ["须是本任务最近一次实质修订后、当前提交和测试代码通过的正式运行"])
             evidence = f"RUN-{r.n}"
-        elif note and actor.kind == "user":
-            evidence = f"人工确认：{note[:200]}"
+        elif note and note.strip():
+            limits.check(("--note", note, limits.REASON))
+            evidence = f"主会话确认：{note.strip()}"
         else:
-            raise Refused("请用 --run 指明运行编号", next="无法自动验证的标准，请用户在看板上确认")
+            raise Refused("请用 --run 指明运行编号", next="无法自动验证的标准，用 --note 写明主会话确认依据")
         t.criteria = [{**c, "state": "pass", "evidence": evidence} if i == item - 1 else c for i, c in enumerate(t.criteria)]
         move(s, t, "accept", actor, f"验收标准 {item} 通过，证据 {evidence}")
         return {"task": task, "accepted": item, "left": sum(c["state"] != "pass" for c in t.criteria)}
@@ -511,21 +520,22 @@ def accept(actor: Actor, task: str, item: int, run: str | None = None, note: str
 
 @command
 def close(actor: Actor, task: str, risk_left: str | None = None) -> dict:
-    with tx() as s:
+    with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
         if t.status == "done":
             return {"task": task, "status": LABEL["done"], "existing": True}
         if t.status != "accept":
             raise Refused(f"任务是“{LABEL[t.status]}”，不能关闭")
-        t.risk_left = risk_left or t.risk_left
-        missing, pid, tid = missing_for_close(s, t, actor), t.project, t.topic
+        missing, pid, tid = missing_for_close(s, t, risk_left or ""), t.project, t.topic
         if not missing:
+            t.risk_left = (risk_left or "").strip()
             move(s, t, "done", actor, "验收通过，任务已关闭", "管理")
+            done = {"task": task, "status": LABEL["done"]}
     if missing:
-        refuse(pid, task, "关闭", missing, f"{URL}/#/task/{task}")
+        refuse(pid, task, "关闭", missing, f"用 ap show {task} 核对缺项，补齐后重新关闭")
     from .integration import maybe_auto_integrate
     trig = maybe_auto_integrate(actor, tid) if tid else None
-    return {"task": task, "status": LABEL["done"], **({"integration": trig} if trig else {})}
+    return {**done, **({"integration": trig} if trig else {})}
 
 
 @command
@@ -573,25 +583,31 @@ def ask(actor: Actor, task: str, question: str, option: list[str], why: str = ""
         d = Decision(project=t.project, task=task, question=question, why=why, options=option, recommended=recommend or option[0], created_at=now())
         s.add(d)
         s.flush()
-        log(s, t.project, f"请你决定：{question}", task=task, source=actor.source, actor=actor.label)
+        log(s, t.project, f"请主会话决定：{question}", task=task, source=actor.source, actor=actor.label)
         return {"question": f"Q-{d.n}", "url": f"{URL}/#/task/{task}"}
 
 
 @command
-def answer(actor: Actor, question: str, answer: str, quote: str | None = None) -> dict:
-    if actor.kind != "user" and not (quote and quote.strip()):
-        raise Refused("问题由用户回答", next=f"请用户在 {URL} 回答，或用 --quote 转述用户原话")
+def answer(actor: Actor, question: str, answer: str, reason: str) -> dict:
+    require_manager(actor)
+    limits.check(("--reason", reason, limits.REASON))
+    if not reason.strip() or not answer.strip():
+        raise Refused("请写明答复并用 --reason 说明理由")
     with tx() as s:
         d = get(s, Decision, number(question, "Q"), "问题")
         if d.answer:
             raise Refused("这个问题已经处理", [f"答复：{d.answer}"])
         d.answer = answer
-        how = "" if actor.kind == "user" else f"（转述用户原话：“{quote.strip()[:200]}”）"
-        log(s, d.project, f"{d.question} → {answer}{how}", task=d.task, source=actor.source, actor=actor.label)
+        log(s, d.project, f"{d.question} → {answer}", task=d.task, source=actor.source, actor=actor.label, keep=f"（主会话依据：{reason.strip()}）")
         return {"question": question, "answer": answer}
 
 
 # ---------- 查询 ----------
+
+def pending_decisions():
+    live = select(Task.id).where(Task.status != "cancelled")
+    return select(Decision).where(Decision.answer.is_(None), Decision.task.is_(None) | Decision.task.in_(live))
+
 
 @command
 def next_steps(actor: Actor, project: str | None = None) -> dict:
@@ -600,19 +616,19 @@ def next_steps(actor: Actor, project: str | None = None) -> dict:
     with read() as s:
         ps = [p for p in s.scalars(select(Project)) if not project or p.id == project]
         ts = [t for t in s.scalars(select(Task).order_by(Task.updated_at)) if not project or t.project == project]
-        for d in s.scalars(select(Decision).where(Decision.answer.is_(None))):
+        for d in s.scalars(pending_decisions()):
             if not project or d.project == project:
-                out.append({"wait_user": f"Q-{d.n} {d.question[:60]}"})
+                out.append({"do": f"ap answer Q-{d.n} … --reason …", "why": d.question[:60]})
         for p in ps:
             try:
                 trusted_config(p)
             except Refused as e:
-                out.append({"wait_user": f"{p.id}：{e.message}", "url": URL})
-        for r in s.scalars(select(Release).where(Release.status.in_((*NEED_USER, "准备失败"))).order_by(Release.n.desc())):
+                out.append({"do": f"ap trust {p.id} --reason …", "why": e.message})
+        for r in s.scalars(select(Release).where(Release.status.in_((*DEPLOY_ATTENTION, "准备失败", "待批准"))).order_by(Release.n.desc())):
             newest = s.scalar(select(func.max(Release.n)).where(Release.project == r.project, Release.env == r.env))
-            if r.n == newest and (not project or r.project == project):
-                out.append({"do": f"ap deploy REL-{r.n} --wait", "why": f"{r.project} {r.env} 已准备好，由你批准"} if r.status == "待批准" and r.approver == "agent"
-                           else {"wait_user": f"REL-{r.n} 等待批准部署", "url": f"{URL}/#/releases"} if r.status == "待批准"
+            if (r.status == "待批准" or r.n == newest) and (not project or r.project == project):
+                flag = " --migration-rollback …" if r.migrations else ""
+                out.append({"do": f"ap deploy REL-{r.n}{flag} --wait", "why": f"{r.project} {r.env} 已准备好，由主会话核对部署条件"} if r.status == "待批准"
                            else {"do": f"ap rel REL-{r.n}", "why": f"{r.project} {r.env} {r.status}"})
         mine = {t.id for t in ts}
         lost = {d.task: d for d in s.scalars(select(Dispatch).where(Dispatch.state == "running", Dispatch.problem.is_not(None))) if d.task in mine}
@@ -633,41 +649,23 @@ def next_steps(actor: Actor, project: str | None = None) -> dict:
                 elif any(c["state"] != "pass" for c in t.criteria):
                     out.append({"do": f"ap accept {t.id} <序号> --run {t.verified['run']}", "why": "测试已通过，还没逐条验收"})
                 else:
-                    out.append({"wait_user" if t.risk != "low" else "do": f"关闭 {t.id}：ap close {t.id} --risk-left …"})
+                    out.append({"do": f"关闭 {t.id}：ap close {t.id} --risk-left …"})
         for t in (t for t in ts if t.status == "review" and t.id not in lost):
             on = next((d for d in dispatches(s, t.id) if d.kind == "审查" and d.state == "running"), None)
             out.append({"wait": f"{t.id} 审查中 D-{on.n}"} if on else {"do": f"ap dispatch {t.id} --review --agent …", "why": f"{t.id} 等待审查"})
         out += [{"wait": f"{t.id} 执行中"} for t in ts if t.status == "running" and t.id not in lost]
+        out += [{"wait": f"{t.id} 依赖已取消：{d}", "do": f"ap restore {d}"} for t in ts if t.status == "ready"
+                for d in t.depends_on if (dep := s.get(Task, d)) and dep.status == "cancelled"]
         out += [{"do": f"ap dispatch {t.id}", "why": t.title[:40]} for t in ts if t.status == "ready" and not missing_for_dispatch(s, t)]
-        out += [{"do": f"ap edit {t.id}", "why": missing_for_ready(t)[0]} for t in ts if t.status == "clarify"]
+        out += [{"do": f"ap edit {t.id}", "why": (missing_for_ready(t) or ["请确认任务要求"])[0]} for t in ts if t.status == "clarify"]
     if not out:
         return {"next": "没有待办"}
     return {"next": out[:5], **({"more": len(out) - 5} if len(out) > 5 else {})}
 
 
 def inbox() -> list[dict]:
-    """等用户处理的事，桌面 App 用它显示数量和发通知。规则与看板的 inbox() 一致。"""
-    out = []
-    with read() as s:
-        for d in s.scalars(select(Decision).where(Decision.answer.is_(None))):
-            out.append({"id": f"Q-{d.n}", "title": "需要你回答", "text": d.question[:120], "path": "/"})
-        for r in s.scalars(select(Release).where(Release.status.in_(NEED_USER))):
-            if r.status == "待批准" and r.approver == "agent":
-                continue
-            what = "可以部署" if r.status == "待批准" else r.status
-            out.append({"id": f"REL-{r.n} {r.status}", "title": what, "text": f"{r.project} REL-{r.n} {r.commit[:7]} → {r.env}", "path": "/releases"})
-        for d in s.scalars(select(Dispatch).where(Dispatch.state == "running", Dispatch.problem.is_not(None))):
-            out.append({"id": f"D-{d.n} {d.problem}", "title": "Worker 需要核实", "text": f"{d.task} D-{d.n} {d.problem}", "path": f"/task/{d.task}"})
-        for t in s.scalars(select(Task).where(Task.status == "accept")):
-            if not missing_for_close(s, t, Actor("user")):
-                out.append({"id": f"{t.id} {t.verified['run']}", "title": "可以验收", "text": f"{t.id} {t.title}", "path": f"/task/{t.id}"})
-        for p in s.scalars(select(Project)):
-            try:
-                trusted_config(p)
-            except Refused as e:
-                text = config_path(p.id).read_text() if config_path(p.id).exists() else ""
-                out.append({"id": f"{p.id} {digest(text.encode())[:8]}", "title": "确认项目配置", "text": f"{p.name}：{e.message}", "path": "/"})
-    return out
+    from .task_admin import attention
+    return attention(state())
 
 
 @command
@@ -675,11 +673,13 @@ def show(actor: Actor, task: str) -> dict:
     with read() as s:
         t = get(s, Task, task, "任务")
         r = s.scalar(select(Run).where(Run.task == task).order_by(Run.n.desc()))
-        return {"task": t.id, "title": t.title, "status": LABEL[t.status], "risk": t.risk, "goal": t.goal[:300], "scope": t.scope,
+        return {"task": t.id, "digest": task_admin.edit_digest(t), "topic": t.topic, "depends_on": t.depends_on,
+                "cancelledDependencies": [d for d in t.depends_on if (dep := s.get(Task, d)) and dep.status == "cancelled"],
+                "title": t.title, "status": LABEL[t.status], "risk": t.risk, "goal": t.goal[:300], "scope": t.scope,
                 "criteria": [f"{i}. [{c['state']}] {c['text'][:80]}" for i, c in enumerate(t.criteria, 1)],
                 "commit": t.delivery["commit"][:7] if t.delivery else None, "last_run": f"RUN-{r.n} {r.status}" if r else None,
-                "open_findings": [f["text"][:120] for f in t.findings if f["blocking"] and not f.get("resolution")],
-                "missing_for_close": missing_for_close(s, t, actor)[:8] if t.status == "accept" else None, "url": f"{URL}/#/task/{t.id}"}
+                "open_findings": [f["text"] for f in t.findings if f["blocking"] and not f.get("resolution")],
+                "missing_for_close": missing_for_close(s, t)[:8] if t.status == "accept" else None, "url": f"{URL}/#/task/{t.id}"}
 
 
 @command
@@ -702,7 +702,6 @@ def state(health: dict | None = None) -> dict:
         for a in s.scalars(select(Artifact).where(Artifact.run.in_([r.n for r in rs])).order_by(Artifact.n)):
             arts.setdefault(a.run, []).append(a)
         from .lease import list_checkpoints, list_leases
-
         active_leases = {x["project"]: x for x in list_leases(s)}
         recent_cps = list_checkpoints(s, limit=30)
         latest_cp_by_project: dict[str, dict] = {}
@@ -726,11 +725,14 @@ def state(health: dict | None = None) -> dict:
                                   "configHash": digest(text.encode()), **state_fields(text, cfg),
                                   "configDiff": config_diff(p.config, text) if p.config and p.config != text else None}))
         tasks = []
+        live_tasks = {t.id for t in ts if t.status != "cancelled"}
+        cancelled = {t.id for t in ts if t.status == "cancelled"}
         for t in ts:
             own = [d for d in ds if d.task == t.id]
             cur = current_tests(s, t) if t.delivery and t.status in ("review", "accept") else (t.test_review or {}).get("hash")
             tasks.append(drop({
                 "id": t.id, "project": t.project, "title": t.title, "goal": t.goal, "nonGoals": t.non_goals, "status": t.status, "risk": t.risk,
+                "digest": task_admin.edit_digest(t), "cancelledDependencies": [d for d in t.depends_on if d in cancelled],
                 "milestone": t.topic, "standalone": True if t.standalone else None,
                 "scope": t.scope, "criteria": t.criteria, "findings": t.findings, "reviewExempt": t.exempt, "remainingRisk": t.risk_left,
                 "dependsOn": t.depends_on, "blockedReason": t.blocked, "updatedAt": t.updated_at,
@@ -747,17 +749,18 @@ def state(health: dict | None = None) -> dict:
                                      "minutes": round(((d.finished_at or d.last_beat) - d.started_at) / 60000),
                                      "outcome": d.outcome, "tokens": d.tokens, "tokensMissing": d.tokens_missing, "usage": d.usage}) for d in own]}))
         from .deploy import views
+        from .queue_limits import positions
         from .topics import topic_views
-
+        queued = positions(s)
         environments, releases = views(s, parsed, health or {})
         return {
-            "projects": projects, "tasks": tasks, "milestones": topic_views(s, parsed), "environments": environments, "releases": releases,
+            "projects": projects, "tasks": tasks, "milestones": topic_views(s, parsed, ps, ts), "environments": environments, "releases": releases,
             "decisions": [drop({"id": f"Q-{d.n}", "project": d.project, "task": d.task, "question": d.question, "why": d.why, "options": d.options,
-                                "recommended": d.recommended, "answer": d.answer, "createdAt": d.created_at}) for d in s.scalars(select(Decision))],
+                                "recommended": d.recommended, "answer": d.answer, "createdAt": d.created_at}) for d in s.scalars(select(Decision)) if d.answer is not None or not d.task or d.task in live_tasks],
             "events": [drop({"seq": e.seq, "time": e.time, "project": e.project, "task": e.task, "category": e.category, "source": e.source, "actor": e.actor,
                              "text": e.text}) for e in reversed(list(s.scalars(select(Event).order_by(Event.seq.desc()).limit(500))))],
             "checkpoints": recent_cps,
-            "runs": [run_view(r, steps.get(r.n, []), arts.get(r.n, [])) for r in rs],
+            "runs": [run_view(r, steps.get(r.n, []), arts.get(r.n, []), queued.get(r.n)) for r in rs],
         }
 
 
@@ -767,12 +770,12 @@ def config_diff(old: str, new: str) -> str:
     return "\n".join(x for x in unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0) if not x.startswith(("---", "+++", "@@")))[:4000]
 
 
-def run_view(r: Run, steps: list[Step], arts: list[Artifact]) -> dict:
+def run_view(r: Run, steps: list[Step], arts: list[Artifact], queue: dict | None = None) -> dict:
     day = 86_400_000
     return {
         "id": f"RUN-{r.n}", "project": r.project, "kind": f"发布 · {r.phase}" if r.release else ("集成 · 验证" if r.phase == "集成" else "验证"), "task": r.task,
         "release": f"REL-{r.release}" if r.release else None, "commit": r.commit[:7], "trigger": r.trigger, "trial": r.trial,
-        "status": r.status, "startedAt": r.started_at,
+        "status": r.status, "startedAt": r.started_at, **({"queue": queue} if queue else {}),
         "steps": [{"name": x.name, "state": x.state, **({"seconds": round(x.seconds, 1)} if x.seconds is not None else {}), **({"startedAt": x.started_at} if x.started_at else {})} for x in steps],
         **({"tests": r.tests} if r.tests else {}), "failures": r.failures[:20], "moreFailures": max(0, len(r.failures) - 20),
         "artifacts": [{"id": f"A-{a.n}", "name": a.name, "type": a.type, "step": a.step, "bytes": a.bytes, "url": f"/api/artifacts/A-{a.n}",
@@ -792,4 +795,4 @@ def blob(sha: str) -> Path:
 def config_hash(p: Project) -> str:
     return digest((p.config or "").encode())
 
-
+from . import task_admin  # noqa: E402  放在末尾借此登记命令。只取模块不取名称，先导入哪一个都可以

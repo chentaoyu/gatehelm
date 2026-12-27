@@ -6,20 +6,33 @@ import re
 import shutil
 import sys
 import tempfile
+from collections import deque
+from functools import lru_cache
 from pathlib import Path
 
-import yaml
-
-APP_NAME, APP_VERSION = "Gatehelm", "1.1.0"
+APP_NAME, APP_VERSION = "Gatehelm", "1.2.0"
 REPO_SLUG = "chentaoyu/gatehelm"
 REPO_URL = "https://github.com/chentaoyu/gatehelm"
 WEBSITE_URL = "https://chentaoyu.github.io/gatehelm/"
 LATEST_JSON_URL = "https://github.com/chentaoyu/gatehelm/releases/latest/download/latest.json"
 
 
+def is_source_checkout(root: Path | None = None) -> bool:
+    """是否从源码仓库运行（另设 AP_HOME 仍按源码计；安装包 runtime 带 VERSION 且无源码特征）。"""
+    base = pkg_root if root is None else root
+    if not (base / "server" / "pyproject.toml").is_file() or (base / "VERSION").is_file():
+        return False
+    return (base / ".git").exists() or (base / "web" / "src").is_dir()
+
+
+def install_mode(root: Path | None = None) -> str:
+    """运行方式：源码仓库运行为 source，安装包运行为 installed。"""
+    return "source" if is_source_checkout(root) else "installed"
+
+
 def default_home(pkg_root: Path) -> Path:
     """没有设置 AP_HOME 时数据放在哪里：源码仓库里运行就用仓库目录，安装后用系统的应用数据目录。"""
-    if (pkg_root / "server" / "pyproject.toml").is_file():
+    if is_source_checkout(pkg_root):
         return pkg_root
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / APP_NAME
@@ -40,7 +53,7 @@ MODE_TEXT = {
     "local_service": ("本地服务", "用本地命令启动或重启服务，并做健康检查"),
     "docker_compose": ("Docker Compose", "构建镜像并用本机 Compose 启动"),
     "kubernetes": ("Kubernetes 集群", "构建镜像并滚动更新已有 Deployment"),
-    "package_release": ("客户端 / 发包发布", "构建并发布安装包或软件包，发布前须用户批准"),
+    "package_release": ("客户端 / 发包发布", "构建并发布安装包或软件包，发布前核对生产条件"),
     "custom_command": ("自定义命令", "用项目自己的部署与退回命令"),
 }
 MAX_CONFIG = 32 * 1024      # 看板可读写的 project.yaml 上限（字符）
@@ -49,6 +62,9 @@ SCHEMA_GUIDE = """project.yaml 的字段：
 - id、name、delivery_mode（merge_only、local_service、docker_compose、kubernetes、package_release、custom_command）
 - tests：project（测试在仓库里，须写 test_files）或 platform（测试由平台保存）
 - verify：非空列表，每步有 name，并且只能填 cmd（参数数组）或 use（pytest、playwright、hygiene）之一。验证在全新检出的目录里运行，需要先装依赖
+  可选 group（非空字符串，如 web）：任务和集成验证中，同组按列表顺序执行，失败后跳过本组后续步骤；不同组同时执行，互不取消。
+  未写 group 的步骤共用一个串行组，失败仍继续；全部省略时保持原行为。安装依赖和使用它的步骤须同组且安装在前，各档位都要选齐依赖。
+  各组共享检出目录，请勿并发写同一文件（包括 report 路径）。检出、准备测试框架在各组之前，收集结果在全部组结束后。
 - risk_high、instructions：路径列表
 - services：{名称: {image（不带标签）, context, file, target, paths}}
 - environments：merge_only 不写。每个环境有 use（docker、kubernetes、command）
@@ -74,6 +90,7 @@ def digest(data: bytes) -> str:
 
 
 def parse_config(text: str) -> dict:
+    import yaml
     try:
         cfg = yaml.safe_load(text)
     except yaml.YAMLError as e:
@@ -88,6 +105,8 @@ def parse_config(text: str) -> dict:
         ok = isinstance(s, dict) and s.get("name") and (s.get("use") in USES) != bool(s.get("cmd"))
         if not ok or (s.get("cmd") and not (isinstance(s["cmd"], list) and all(isinstance(x, str) for x in s["cmd"]))):
             raise Refused("每个验证步骤须有 name，并且只能填 use（pytest、playwright 或 hygiene）或 cmd（参数数组）之一")
+        if "group" in s and (not isinstance(s["group"], str) or not s["group"].strip() or s["group"] != s["group"].strip()):
+            raise Refused(f"步骤 {s['name']} 的 group 须为首尾无空白的非空字符串")
         for key in ("path", "serve", "requirements"):
             if s.get(key) and (Path(s[key]).is_absolute() or ".." in Path(s[key]).parts):
                 raise Refused(f"步骤 {s['name']} 的 {key} 须为项目内的相对路径")
@@ -134,8 +153,58 @@ def write_config(project: str, text: str) -> None:
         Path(tmp).unlink(missing_ok=True)
 
 
+TRUST_FIELDS = {"changed": "配置改动", "removedSteps": "删除步骤", "changedCommands": "改动命令",
+                "shorterTimeouts": "缩短超时", "reducedHealth": "减少健康检查"}
+
+
+def trust_changes(previous: str | None, cfg: dict) -> dict:
+    """只记录配置项路径和检查变化，命令参数和环境变量可能含密钥。"""
+    old = parse_config(previous) if previous else {}
+    changes = {key: [] for key in TRUST_FIELDS}
+
+    def compare(a, b, path):
+        if a == b:
+            return
+        if path.startswith("verify_profiles.") and path.endswith(".steps") and isinstance(a, list):
+            changes["removedSteps"].extend(f"{path}.{key}" for key in a if key not in (b or []))
+        if isinstance(a, list) and all(isinstance(x, dict) and x.get("name") for x in a):
+            current = {x["name"]: x for x in b or [] if isinstance(x, dict)}
+            for step in a:
+                key = f"{path}.{step['name']}"
+                if step["name"] not in current:
+                    changes["removedSteps"].append(key)
+                else:
+                    compare(step, current[step["name"]], key)
+        if not isinstance(a, dict):
+            changes["changed"].append(path)
+            return
+        b = b if isinstance(b, dict) else {}
+        probe = re.fullmatch(r"environments\.[^.]+\.health", path)
+        if probe and any(a.get(k) != b.get(k) for k in ("url", "cmd", "contains")):
+            changes["changedCommands"].append(path)
+        elif (a.get("cmd") or str(a.get("use")) in USES) and (a.get("cmd"), a.get("use")) != (b.get("cmd"), b.get("use")):
+            changes["changedCommands"].append(path)
+        health = a.get("health")
+        if isinstance(health, dict) and health and (not b.get("health") or health.get("contains") and not b["health"].get("contains")):
+            changes["reducedHealth"].append(path + ".health")
+        timeout = {"services": 1800, "environments": 300}.get(path.partition(".")[0], 600) if path.count(".") == 1 else 600
+        for field, default in (("timeout_s", timeout), ("wait_s", 60)):
+            if field in a or field in b:
+                try:
+                    was, now = int(a.get(field, default)), int(b.get(field, default))
+                except (TypeError, ValueError):
+                    continue
+                if now < was:
+                    changes["shorterTimeouts"].append(f"{path}.{field} {was} → {now}")
+        for k in sorted(a.keys() | b.keys(), key=str):
+            compare(a.get(k), b.get(k), f"{path}.{k}" if path else str(k))
+    compare(old, cfg, "")
+    return changes
+
+
 def declared_mode(text: str) -> str:
     """配置解析不了时，尽量读出写明的交付形态。"""
+    import yaml
     try:
         cfg = yaml.safe_load(text)
         mode = cfg.get("delivery_mode") if isinstance(cfg, dict) else None
@@ -244,7 +313,11 @@ def check_verify_profiles(cfg: dict) -> None:
         if not isinstance(name, str) or not name or name == "default":
             raise Refused("verify_profiles 的档位名不能为 default 或空")
         what = f"verify_profiles.{name}"
-        check_keys(p, {"match", "steps"}, what)
+        check_keys(p, {"match", "steps", "trial_only"}, what)
+        if "trial_only" in p and not isinstance(p["trial_only"], bool):
+            raise Refused(f"{what} 的 trial_only 须为 true 或 false")
+        if name == "full" and p.get("trial_only"):
+            raise Refused("verify_profiles.full 作为全量默认档位不能标记为 trial_only")
         check_paths(p.get("match"), f"{what} 的 match")
         check_paths(p.get("steps"), f"{what} 的 steps")
         if not p.get("match") or not p.get("steps"):
@@ -314,8 +387,6 @@ def check_delivery(cfg: dict) -> None:
             raise Refused(f"{what} 的 on_failure 须为 rollback 或 stop")
         check_avoid(e, what)
         check_paths(e.get("block_paths"), f"{what} 的 block_paths")
-        if e.get("approve") and (e["approve"] not in ("user", "agent") or not e.get("production")):
-            raise Refused(f"{what} 的 approve 须为 user 或 agent，只用于生产环境")
         if "services" in e and (e["use"] == "kubernetes" or not isinstance(e["services"], list) or set(e["services"]) - set(services)):
             raise Refused(f"{what} 的 services 须为 services 里定义过的名称。K8s 用 workloads 写明")
         check_migrate(e, services, what)
@@ -327,7 +398,7 @@ def check_delivery(cfg: dict) -> None:
             if bool(health.get("cmd")) == str(health.get("url") or "").startswith(("http://", "https://")):
                 raise Refused(f"{what} 的 health 须在 url 和 cmd 中选一个")
         elif e.get("production"):
-            raise Refused(f"{what} 是生产环境，须写 health，用来确认部署后是否正常")
+            raise Refused(f"{what} 缺少健康检查", [f"缺少健康检查，在 project.yaml 的 environments.{name}.health 设置 url 或 cmd"])
         if e["use"] == "kubernetes":
             if not e.get("context") or not NAME.fullmatch(str(e.get("namespace"))):
                 raise Refused(f"{what} 须写明 context 和 namespace，不使用当前默认集群")
@@ -346,7 +417,7 @@ def check_delivery(cfg: dict) -> None:
         else:
             for k in ("deploy", "rollback"):
                 if not e.get(k):
-                    raise Refused(f"{what} 用命令部署，须写明 deploy 和 rollback")
+                    raise Refused(f"{what} 用命令部署，须写明 deploy 和 rollback", [f"在 project.yaml 的 environments.{name} 补齐 {k} 步骤"])
                 check_steps(e[k], what)
 
 
@@ -425,3 +496,304 @@ def scope_matches(scope_item: str, pattern: str) -> bool:
         sp = s[:-3].rstrip("/")
         return file_matches(pat.rstrip("*").rstrip("/"), s) or pat.startswith(sp + "/")
     return False
+
+
+# ---------- 派工范围重叠检查（对齐 git :(glob)） ----------
+
+_GLOB_SPECIAL = frozenset("*?[\\")
+_SLASH_BYTE = ord("/")
+_SLASH_BIT = 1 << _SLASH_BYTE
+_ANY_BYTE_MASK = (1 << 256) - 2  # 除 NUL(0x00) 外的全部单字节 0x01..0xFF
+_NON_SLASH_MASK = _ANY_BYTE_MASK ^ _SLASH_BIT
+_MAX_OVERLAP_STATES = 20_000
+
+
+class _ByteNFA:
+    """字节级 NFA（用 256 位掩码表示单字节转移），用于判定两个 git :(glob) 模式能否命中同一路径。"""
+
+    def __init__(self) -> None:
+        self.trans: list[list[tuple[int, int]]] = [[]]
+        self.eps: list[list[int]] = [[]]
+        self.accept: set[int] = set()
+
+    def state(self) -> int:
+        idx = len(self.trans)
+        self.trans.append([])
+        self.eps.append([])
+        return idx
+
+    def edge(self, src: int, mask: int, dst: int) -> None:
+        self.trans[src].append((mask, dst))
+
+    def eps_edge(self, src: int, dst: int) -> None:
+        self.eps[src].append(dst)
+
+    def compile(self) -> tuple[tuple[tuple[tuple[int, int], ...], ...], frozenset[int]]:
+        """消除 ε 边，返回 (各状态的 (mask, dst) 转移表, 接受态集合)。"""
+        eff_trans: list[tuple[tuple[int, int], ...]] = []
+        eff_accept: set[int] = set()
+        for s in range(len(self.trans)):
+            closure = {s}
+            stack = [s]
+            while stack:
+                u = stack.pop()
+                for v in self.eps[u]:
+                    if v not in closure:
+                        closure.add(v)
+                        stack.append(v)
+            if closure & self.accept:
+                eff_accept.add(s)
+            merged: dict[int, int] = {}
+            for u in closure:
+                for mask, dst in self.trans[u]:
+                    merged[dst] = merged.get(dst, 0) | mask
+            eff_trans.append(tuple((m, d) for d, m in merged.items() if m))
+        return tuple(eff_trans), frozenset(eff_accept)
+
+
+def _add_literal_bytes(nfa: _ByteNFA, start: int, data: bytes) -> int:
+    cur = start
+    for b in data:
+        nxt = nfa.state()
+        nfa.edge(cur, 1 << b, nxt)
+        cur = nxt
+    return cur
+
+
+def _parse_byte_class(data: bytes, start: int) -> tuple[int, int] | None:
+    """按字节解析 git wildmatch 的 [...] 字符类；遇到 POSIX 类、反斜杠、非 ASCII 区间或未闭合返回 None。"""
+    n = len(data)
+    j = start + 1
+    if j >= n:
+        return None
+    neg = data[j] in (ord("!"), ord("^"))
+    if neg:
+        j += 1
+    if j >= n:
+        return None
+    mask = 0
+    first = True
+    while j < n:
+        b = data[j]
+        if b == ord("]") and not first:
+            if not neg and not mask:
+                return None
+            final = (_NON_SLASH_MASK & ~mask) if neg else (mask & _NON_SLASH_MASK)
+            return (final, j + 1) if final else None
+        first = False
+        if b in (_SLASH_BYTE, ord("\\")):
+            return None
+        if b == ord("[") and j + 1 < n and data[j + 1] in (ord(":"), ord("."), ord("=")):
+            return None
+        if j + 2 < n and data[j + 1] == ord("-") and data[j + 2] != ord("]"):
+            hi = data[j + 2]
+            if hi in (_SLASH_BYTE, ord("\\")) or b > hi or b >= 0x80 or hi >= 0x80:
+                return None
+            for code in range(b, hi + 1):
+                if code != _SLASH_BYTE:
+                    mask |= 1 << code
+            j += 3
+        else:
+            mask |= 1 << b
+            j += 1
+    return None
+
+
+@lru_cache(maxsize=512)
+def _compile_glob_nfa(pattern: str) -> tuple[tuple[tuple[tuple[int, int], ...], ...], frozenset[int]] | None:
+    """将 git :(glob) 模式编译为字节级 NFA（覆盖 wildmatch、字面文件/目录前缀与前缀字面+后缀通配）；无法确定返回 None。"""
+    if not isinstance(pattern, str) or "\x00" in pattern or pattern.startswith(("/", ":")):
+        return None
+    i, n = 0, len(pattern)
+    in_bracket = False
+    bracket_first = False
+    while i < n:
+        ch = pattern[i]
+        if in_bracket:
+            if ch == "/":
+                return None
+            if ch == "]" and not bracket_first:
+                in_bracket = False
+            else:
+                bracket_first = False
+            i += 1
+        elif ch == "\\":
+            if i + 1 >= n or pattern[i + 1] == "/":
+                return None
+            i += 2
+        elif ch == "[":
+            in_bracket = True
+            bracket_first = True
+            i += 2 if (i + 1 < n and pattern[i + 1] in ("!", "^")) else 1
+        else:
+            i += 1
+    if in_bracket:
+        return None
+
+    raw_parts = pattern.split("/")
+    dir_only = raw_parts[-1] in ("", ".")
+    parts = [p for p in raw_parts if p not in ("", ".")]
+    if ".." in parts:
+        return None
+    if not parts:
+        nfa = _ByteNFA()
+        nfa.edge(0, _ANY_BYTE_MASK, 0)
+        nfa.accept.add(0)
+        return nfa.compile()
+
+    norm = "/".join(parts)
+    has_glob = any(c in _GLOB_SPECIAL for c in norm)
+    if dir_only and has_glob:
+        return None
+
+    nfa = _ByteNFA()
+    norm_bytes = norm.encode("utf-8")
+    if not has_glob:
+        end = _add_literal_bytes(nfa, 0, norm_bytes)
+        if not dir_only:
+            nfa.accept.add(end)
+        dir_state = nfa.state()
+        nfa.edge(end, _SLASH_BIT, dir_state)
+        nfa.edge(dir_state, _ANY_BYTE_MASK, dir_state)
+        nfa.accept.add(dir_state)
+        return nfa.compile()
+
+    # 轨道 1：按 git wildmatch(WM_PATHNAME) 的字节级通配匹配
+    w_start = nfa.state()
+    w_cur = w_start
+    seg_wild_starts: list[int] = [w_start]
+    i, total = 0, len(norm_bytes)
+    while i < total:
+        b = norm_bytes[i]
+        if b == ord("*"):
+            j = i + 1
+            while j < total and norm_bytes[j] == ord("*"):
+                j += 1
+            stars = j - i
+            if stars >= 2 and j == total:
+                # 末尾 ** 匹配任意字节序列（含 /），含 src/auth** 这类前缀加 ** 写法
+                loop = nfa.state()
+                nfa.eps_edge(w_cur, loop)
+                nfa.edge(loop, _ANY_BYTE_MASK, loop)
+                w_cur = loop
+                i = j
+            elif stars >= 2 and norm_bytes[j] == _SLASH_BYTE:
+                # **/ 匹配空串，或匹配任意字节序列后跟 /（覆盖 a**/*.py、a**/b、**/a.py）
+                loop = nfa.state()
+                after = nfa.state()
+                nfa.eps_edge(w_cur, after)
+                nfa.eps_edge(w_cur, loop)
+                nfa.edge(loop, _ANY_BYTE_MASK, loop)
+                nfa.edge(loop, _SLASH_BIT, after)
+                w_cur = after
+                seg_wild_starts.append(w_cur)
+                i = j + 1
+            else:
+                # 单个 * 或不以 / / 末尾结束的 **（如 src/**.py、src/a**b）仅匹配单段内字节
+                loop = nfa.state()
+                nfa.eps_edge(w_cur, loop)
+                nfa.edge(loop, _NON_SLASH_MASK, loop)
+                w_cur = loop
+                i = j
+        elif b == ord("?"):
+            nxt = nfa.state()
+            nfa.edge(w_cur, _NON_SLASH_MASK, nxt)
+            w_cur = nxt
+            i += 1
+        elif b == ord("\\"):
+            if i + 1 >= total or norm_bytes[i + 1] == _SLASH_BYTE:
+                return None
+            nxt = nfa.state()
+            nfa.edge(w_cur, 1 << norm_bytes[i + 1], nxt)
+            w_cur = nxt
+            i += 2
+        elif b == ord("["):
+            parsed = _parse_byte_class(norm_bytes, i)
+            if parsed is None:
+                return None
+            mask, i = parsed
+            nxt = nfa.state()
+            nfa.edge(w_cur, mask, nxt)
+            w_cur = nxt
+        elif b == _SLASH_BYTE:
+            nxt = nfa.state()
+            nfa.edge(w_cur, _SLASH_BIT, nxt)
+            w_cur = nxt
+            seg_wild_starts.append(w_cur)
+            i += 1
+        else:
+            nxt = nfa.state()
+            nfa.edge(w_cur, 1 << b, nxt)
+            w_cur = nxt
+            i += 1
+    nfa.accept.add(w_cur)
+
+    # 轨道 2：git diff 的字面文件/目录前缀匹配，以及目录边界处前缀字面 + 后缀通配（如 app/[id]、app/[id]/**）
+    l_start = nfa.state()
+    l_cur = l_start
+    for idx, part in enumerate(parts):
+        l_cur = _add_literal_bytes(nfa, l_cur, part.encode("utf-8"))
+        if idx + 1 < len(parts):
+            nxt = nfa.state()
+            nfa.edge(l_cur, _SLASH_BIT, nxt)
+            l_cur = nxt
+            nfa.eps_edge(l_cur, seg_wild_starts[idx + 1])
+    nfa.accept.add(l_cur)
+    l_dir = nfa.state()
+    nfa.edge(l_cur, _SLASH_BIT, l_dir)
+    nfa.edge(l_dir, _ANY_BYTE_MASK, l_dir)
+    nfa.accept.add(l_dir)
+
+    nfa.eps_edge(0, w_start)
+    nfa.eps_edge(0, l_start)
+    return nfa.compile()
+
+
+def _nfa_overlap(
+    nfa_a: tuple[tuple[tuple[tuple[int, int], ...], ...], frozenset[int]],
+    nfa_b: tuple[tuple[tuple[tuple[int, int], ...], ...], frozenset[int]],
+) -> bool:
+    """判断两个字节级 NFA 能否接受同一合法非空 Git 路径（无首尾 /、无 //）；状态超限时保守返回 True。"""
+    trans_a, acc_a = nfa_a
+    trans_b, acc_b = nfa_b
+    start = (0, 0, False)
+    seen = {start}
+    queue = deque([start])
+    while queue:
+        sa, sb, seg_ne = queue.popleft()
+        if seg_ne and sa in acc_a and sb in acc_b:
+            return True
+        if len(seen) > _MAX_OVERLAP_STATES:
+            return True
+        eb = trans_b[sb]
+        if not eb:
+            continue
+        for ma, na in trans_a[sa]:
+            for mb, nb in eb:
+                both = ma & mb
+                if not both:
+                    continue
+                if both & _NON_SLASH_MASK:
+                    st = (na, nb, True)
+                    if st not in seen:
+                        seen.add(st)
+                        queue.append(st)
+                if seg_ne and (both & _SLASH_BIT):
+                    st = (na, nb, False)
+                    if st not in seen:
+                        seen.add(st)
+                        queue.append(st)
+    return False
+
+
+def scope_patterns_overlap(a: str, b: str) -> bool:
+    """判断两个 git :(glob) 范围模式是否可能命中同一文件；无法确定时按重叠处理。"""
+    na, nb = _compile_glob_nfa(a), _compile_glob_nfa(b)
+    if na is None or nb is None:
+        return True
+    return _nfa_overlap(na, nb)
+
+
+def scopes_overlap(scope_a: list[str], scope_b: list[str]) -> bool:
+    """判断两组任务范围是否存在可能命中同一文件的模式对。"""
+    return any(scope_patterns_overlap(a, b) for a in scope_a for b in scope_b)

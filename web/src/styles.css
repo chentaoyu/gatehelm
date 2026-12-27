@@ -69,16 +69,10 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 /* 看板：1440px 宽屏下带 212px 侧栏依然七列全部可见 */
 .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(150px, 1fr); gap: 10px; overflow-x: auto; padding-bottom: 8px; }
 .col { display: flex; flex-direction: column; min-height: 420px; padding: 8px 6px; border-radius: 8px; border: 1px dashed transparent; background: var(--column); }
-.col.can-drop { border-color: var(--accent); }
-.col.no-drop .col-head, .col.no-drop .col-body > div:not(.dragging) { opacity: 0.45; }
 .board:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .col-head { display: flex; justify-content: space-between; padding: 0 4px 8px; font-weight: 600; }
 .col-body { flex: 1; min-height: 80px; }
 .col-body > div { margin-bottom: 8px; }
-.dragging .card { border-color: var(--accent); box-shadow: 0 8px 24px rgb(0 0 0 / 18%); }
-.handle { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; margin: -4px -6px -4px 0; border-radius: 6px; color: var(--muted); cursor: grab; touch-action: none; }
-.handle:hover { color: var(--accent); }
-.handle:focus-visible { outline: 2px solid var(--accent); }
 .reason { margin-top: 8px; font-size: 12px; line-height: 1.5; color: var(--bad); }
 .h1 { margin: 0; font-size: 18px; }
 .h2 { margin: 0 0 14px; font-size: 16px; }
@@ -105,10 +99,10 @@ a.card-title:hover { color: var(--accent); }
 .claimed .feed-text { color: var(--muted); }
 .rows { margin: 0; padding: 0; list-style: none; }
 .rows > li { padding: 12px 0; border-top: 1px solid var(--line); }
+.progress-list, .progress-list .mark { white-space: normal; overflow-wrap: anywhere; }
 .rows > li:first-child { border-top: 0; padding-top: 0; }
 .rows > li:last-child { padding-bottom: 0; }
 .between { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
-.between.nowrap { flex-wrap: nowrap; align-items: flex-start; }
 .missing { margin: 4px 0 0; padding-left: 18px; }
 
 /* 需求主题（Topics）三栏工作区与右侧检视分屏 */
@@ -159,6 +153,7 @@ a.card-title:hover { color: var(--accent); }
 /* Topic 五阶段 React Flow 交付画布（浅/深双态 WCAG >= 4.5） */
 .rf-wrap { display: flex; flex-direction: column; gap: 10px; }
 .rf-stage-bar { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+.rf-stage-bar.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .rf-stage-hdr {
   display: flex; justify-content: space-between; align-items: baseline; gap: 4px;
   font-size: 11px; padding: 0 2px 4px; border-bottom: 1px dashed var(--line);
@@ -276,7 +271,6 @@ a.card-title:hover { color: var(--accent); }
 @media (max-width: 600px) {
   .wb-top { padding: 8px 10px; gap: 6px; }
   .page { padding: 12px; }
-  .hint { display: none; }
   .board { grid-auto-columns: 78%; scroll-snap-type: x proximity; }
   .col { scroll-snap-align: start; }
 }
@@ -295,7 +289,6 @@ a.card-title:hover { color: var(--accent); }
 .log { max-height: 360px; margin: 0; padding: 12px; overflow: auto; border-radius: 6px; background: var(--column); font: 12px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* 部署：服务清单与日志 */
-.actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .narrow { display: none; }
 @media (max-width: 767px) { .narrow { display: block; } .services .ant-table-cell { vertical-align: top; } }
 .commits { margin: 6px 0 0; padding-left: 18px; max-height: 220px; overflow: auto; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
@@ -320,37 +313,9 @@ a.card-title:hover { color: var(--accent); }
 .gh-version a, .gh-version button { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; }
 .gh-clients { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 10px; }
 .gh-client { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
-.gh-client.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel)); }
-.gh-client-foot { margin-top: auto; padding-top: 2px; }
 .gh-hint { font-weight: 400; }
-.gh-cmd { display: flex; align-items: center; gap: 8px; }
-.gh-cmd code { flex: 1; min-width: 0; padding: 4px 8px; border-radius: 6px; background: var(--column); }
-.gh-steps { margin: 0; padding-left: 18px; line-height: 2; }
 
-/* 项目导入向导与配置编排。弹窗内容在 390px 下纵向排列，不横向溢出 */
 .ob-card .ant-card-head-wrapper { flex-wrap: wrap; gap: 4px 8px; }
 .ob-card .ant-card-head-title { min-width: 120px; }
 .ob-card .ant-card-head { padding-block: 4px; }
 .ob-wrap { flex-wrap: wrap; }
-.ob-steps { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding: 0; list-style: none; font-size: 12px; color: var(--muted); }
-.ob-steps li { display: inline-flex; align-items: center; gap: 6px; }
-.ob-steps li span { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border: 1px solid var(--line); border-radius: 50%; }
-.ob-steps li.on { color: var(--text); font-weight: 600; }
-.ob-steps li.on span { border-color: var(--accent); color: var(--accent); }
-.ob-steps li.past span { border-color: var(--ok); color: var(--ok); }
-.ob-error { margin-top: 2px; font-size: 12px; color: var(--bad); }
-.ob-panel { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow-wrap: anywhere; }
-.ob-panel summary { cursor: pointer; }
-.ob-panel .log { max-height: 240px; margin-top: 6px; }
-.ob-modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
-.ob-modes legend { padding: 0; }
-.ob-mode { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); cursor: pointer; }
-.ob-mode:hover { border-color: var(--accent); }
-.ob-mode.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel)); }
-.ob-mode input { margin: 0 4px 0 0; accent-color: var(--accent); }
-.ob-mode .muted { font-size: 12px; }
-.ob-row { display: flex; flex-wrap: wrap; gap: 8px; }
-.ob-row > .ant-select { flex: 1 1 200px; min-width: 0; }
-.ob-cmd code { overflow-wrap: anywhere; }
-textarea.ob-yaml { font-size: 12px; line-height: 1.6; }
-.rf-stage-bar.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }

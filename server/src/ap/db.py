@@ -1,4 +1,5 @@
 """数据库。只有管理服务会打开它，所有写入在同一把锁内串行执行。"""
+import json
 import sqlite3
 import threading
 import time
@@ -12,7 +13,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import JSON, Engine, ForeignKey, create_engine, event, func, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from .config import DATA
+from .config import DATA, Refused, digest
 
 now = lambda: int(time.time() * 1000)  # noqa: E731
 
@@ -28,7 +29,7 @@ class Project(Base):
     prefix: Mapped[str] = mapped_column(unique=True)
     path: Mapped[str] = mapped_column(unique=True)
     branch: Mapped[str]
-    config: Mapped[str | None]  # 用户确认时的配置原文
+    config: Mapped[str | None]  # 主会话确认信任时的配置原文
     paused: Mapped[bool] = mapped_column(default=False)
 
 
@@ -54,7 +55,14 @@ class Task(Base):
     blocked: Mapped[str | None]
     topic: Mapped[str | None] = mapped_column(index=True, default=None)
     standalone: Mapped[bool] = mapped_column(default=False)
+    approval: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), default=None)  # 旧版派工记录，仅保留历史
     updated_at: Mapped[int]
+
+
+def content_digest(t) -> str:
+    """任务内容摘要。验收标准只取文本，不计状态。"""
+    parts = [t.goal, t.non_goals, t.scope, [c["text"] for c in t.criteria], t.risk, t.depends_on]
+    return digest(json.dumps(parts, ensure_ascii=False).encode())
 
 
 class Topic(Base):
@@ -94,7 +102,7 @@ class Integration(Base):
     conflicts: Mapped[list] = mapped_column(JSON, default=list)
     error: Mapped[str | None] = mapped_column(default=None)
     release: Mapped[int | None] = mapped_column(ForeignKey("release.n"), default=None)
-    merged_by: Mapped[str | None] = mapped_column(default=None)
+    merged_by: Mapped[str | None] = mapped_column(default=None)  # 待合入时已有值、还没有 merged_at，表示正在合入，见 integration.py
     merged_at: Mapped[int | None] = mapped_column(default=None)
     created_at: Mapped[int] = mapped_column(default=0)
     updated_at: Mapped[int] = mapped_column(default=0)
@@ -204,8 +212,8 @@ class Release(Base):
     note: Mapped[str]
     by: Mapped[str]
     migrations: Mapped[list] = mapped_column(JSON, default=list)  # 包含的数据库迁移文件
-    approver: Mapped[str] = mapped_column(default="user")  # 生产环境由谁批准：user 或 agent
-    auto: Mapped[bool] = mapped_column(default=False)  # 启动时已经批准，准备好后直接部署
+    approver: Mapped[str] = mapped_column(default="user")  # 兼容旧记录，不参与部署判断
+    auto: Mapped[bool] = mapped_column(default=False)  # 准备好后自动核对部署条件
     deployed_at: Mapped[int | None]
     updated_at: Mapped[int]
 
@@ -270,6 +278,28 @@ class Decision(Base):
     created_at: Mapped[int]
 
 
+class Grant(Base):
+    """仅保留历史记录，供时间线和用量归属查询。"""
+    __tablename__ = "grants"
+    n: Mapped[int] = mapped_column(primary_key=True)
+    project: Mapped[str] = mapped_column(ForeignKey("project.id"), index=True)
+    action: Mapped[str]  # dispatch | close | merge | amend
+    target: Mapped[str] = mapped_column(index=True)  # 任务或主题编号
+    digest: Mapped[str]  # 登记时的对象内容摘要
+    conditions: Mapped[list] = mapped_column(JSON, default=list)
+    times: Mapped[int]
+    uses: Mapped[list] = mapped_column(JSON, default=list)  # 每次使用的时间、执行者、会话和用在哪里；pending 表示操作还没有结算
+    expires_at: Mapped[int]
+    source: Mapped[str]  # 历史来源
+    quote: Mapped[str]
+    by: Mapped[str]
+    session: Mapped[str]
+    created_at: Mapped[int]
+    void_at: Mapped[int | None]  # 对象内容改过，或回退期间无法确认没改过，之后不恢复
+    revoked_at: Mapped[int | None]
+    revoked_by: Mapped[str | None]
+
+
 class Event(Base):
     __tablename__ = "event"
     seq: Mapped[int] = mapped_column(primary_key=True)
@@ -282,6 +312,7 @@ class Event(Base):
     text: Mapped[str]
 
 
+LOCK_WAIT_S = 60  # 等锁的上限，超过就拒绝并说明
 _lock = threading.RLock()
 _engine: Engine | None = None
 
@@ -320,11 +351,26 @@ def open_db() -> Engine:
     return _engine
 
 
+class WriteTimeout(Refused):
+    """写锁超时。调用方应直接返回，避免再等同一把锁写失败日志。"""
+
+
 @contextmanager
-def tx():
+def tx(*, bounded: bool = False):
     """写事务。状态变化和对应的事件一起提交或一起回滚。"""
-    with _lock, Session(_engine) as s, s.begin():
+    with (hold_writes() if bounded else _lock), Session(_engine) as s, s.begin():
         yield s
+
+
+@contextmanager
+def hold_writes():
+    """连续几个写事务之间不让别的写入插进来，读取不受影响。等锁有上限，等不到就拒绝。"""
+    if not _lock.acquire(timeout=LOCK_WAIT_S):
+        raise WriteTimeout(f"平台一直在写入其他数据，等了 {LOCK_WAIT_S} 秒，这次什么都没做", next="稍后重试")
+    try:
+        yield
+    finally:
+        _lock.release()
 
 
 @contextmanager
@@ -333,8 +379,12 @@ def read():
         yield s
 
 
-def log(s: Session, project: str, text: str, *, task: str | None = None, category="管理", source="observed", actor="平台"):
-    s.add(Event(time=now(), project=project, task=task, category=category, source=source, actor=actor, text=text[:2000]))
+def log(s: Session, project: str, text: str, *, task: str | None = None, category="管理", source="observed", actor="平台", keep=""):
+    """正文最多 2000 字。keep 是接在末尾、不能裁掉的部分，例如主会话的决策依据，超长时只裁前面的说明。"""
+    room = 2000 - len(keep)
+    if len(text) > room:
+        text = f"{text[:room - 1]}…" if keep else text[:room]
+    s.add(Event(time=now(), project=project, task=task, category=category, source=source, actor=actor, text=text + keep))
 
 
 _quiet = 0

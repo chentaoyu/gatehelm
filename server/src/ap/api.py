@@ -1,9 +1,11 @@
-"""本机 HTTP 服务。命令行和看板都通过它读写，是唯一的写入方。"""
+"""本机 HTTP 服务。命令行通过它读写，看板只读，是唯一的写入方。"""
 import asyncio
 import hmac
 import os
 import secrets
 import socket
+import sys
+from contextlib import asynccontextmanager
 from urllib.parse import unquote
 
 from fastapi import Body, FastAPI, Request
@@ -15,6 +17,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from . import (  # noqa: F401
     clients,
+    coordinator_usage,
     integration,
     lease,
     models,
@@ -22,14 +25,17 @@ from . import (  # noqa: F401
     onboarding,
     pipeline,
     pod_logs,
+    report,
     routing,
     scorecard,
     services,
+    timing,
     topics,
+    updater,
 )
-from .config import APP_NAME, APP_VERSION, DATA, PORT, REPO_URL, URL, WEB, WEBSITE_URL, Refused
+from .config import APP_NAME, APP_VERSION, DATA, PORT, REPO_URL, URL, WEB, WEBSITE_URL, Refused, install_mode
 from .core import COMMANDS, Actor, blob, get, inbox, number, state
-from .db import Artifact, Run, Step, last_seq, open_db, read, version
+from .db import Artifact, Run, Step, last_seq, now, open_db, read, version
 from .workers import check_worker, worker_actor
 
 TOKEN_FILE = DATA / "token"
@@ -47,7 +53,16 @@ def token() -> str:
     return TOKEN_FILE.read_text()
 
 
-app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def lifespan(app):
+    await asyncio.to_thread(timing.record_startup)
+    yield
+
+
+app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+_posts = 0
 
 
 @app.middleware("http")
@@ -55,10 +70,45 @@ async def local_only(request: Request, call_next):
     # 核对 Host，防止外部网页借域名解析访问本机服务
     if request.headers.get("host") not in HOSTS:
         return JSONResponse({"error": "只接受本机访问"}, 403)
-    response = await call_next(request)
+    if request.method == "POST" and is_dashboard(request):
+        if request.url.path not in ("/api/do/run_status", "/api/do/release_preview"):
+            return JSONResponse({"error": "看板只读，请由主会话执行操作"}, 403)
+    # tasks、项目草案和主题时间线走 GET。带主会话身份时才记操作，普通看板轮询不登记。
+    track = request.method == "GET" and request.headers.get("x-ap-session") and not request.headers.get("x-ap-worker")
+    actor = who(request) if track else None
+    if actor and actor.kind == "agent":
+        client = unquote(request.headers.get("x-ap-client-session", ""))
+        try:
+            coordinator_usage.validate(client)
+        except Refused as e:
+            return refused(e)
+        at = now()
+    # 事件循环内登记正在处理的命令。下载结束后先关入口，再复查进行中的工作。
+    global _posts
+    if request.method == "POST":
+        if updater.frozen(DATA):
+            return JSONResponse({"error": "更新中，暂不接受新操作"}, 409)
+        _posts += 1
+    try:
+        response = await call_next(request)
+    finally:
+        if request.method == "POST":
+            _posts -= 1
+    if actor and actor.kind == "agent" and response.status_code == 200:
+        params = request.path_params
+        if request.url.path == "/api/state":
+            params = {k: request.query_params.get(k) for k in ("project", "topic")}
+        elif request.url.path.startswith("/api/topics/"):
+            params = {"topic": params.get("id")}
+        if params.get("project") or params.get("topic"):
+            await asyncio.to_thread(coordinator_usage.record, actor.session, client, "", params, at)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     return response
+
+
+def is_dashboard(request: Request) -> bool:
+    return request.headers.get("x-ap-web") == "1" and request.headers.get("origin") in {f"http://{h}" for h in HOSTS}
 
 
 def who(request: Request) -> Actor | None:
@@ -71,7 +121,7 @@ def who(request: Request) -> Actor | None:
             unquote(request.headers.get("x-ap-actor") or "主会话")[:40],
             session=unquote(request.headers.get("x-ap-session") or "")[:80],
         )
-    if request.headers.get("x-ap-web") == "1" and request.headers.get("origin") in {f"http://{h}" for h in HOSTS}:
+    if is_dashboard(request):
         return Actor("user")
     return None
 
@@ -88,8 +138,15 @@ def do(name: str, request: Request, args: dict = Body(default={})):
         if actor.kind == "worker":
             check_worker(actor, name, args)
         elif actor.kind == "agent":
+            client = unquote(request.headers.get("x-ap-client-session", ""))
+            coordinator_usage.validate(client)
+            at = now()
             lease.enforce_write_lease(actor, name, args)
-        return f(actor, **{k: v for k, v in args.items() if k != "actor"})
+        result = f(actor, **{k: v for k, v in args.items() if k != "actor"})
+        if actor.kind == "agent":
+            target = {"project": result["project"]} if name == "project_add" else args
+            coordinator_usage.record(actor.session, client, name, target, at)
+        return result
     except Refused as e:
         return refused(e)
     except ValidationError as e:
@@ -141,14 +198,14 @@ def project_scaffold(project: str, request: Request, mode: str = "", notes: str 
 def health():
     with read() as s:
         s.execute(text("select 1"))
-    return {"ok": True, "home": str(DATA.parent), "pid": os.getpid(), "seq": last_seq()}
+    return {"ok": True, "version": APP_VERSION, "home": str(DATA.parent), "pid": os.getpid(), "seq": last_seq()}
 
 
 @app.get("/api/meta")
 def meta():
     """产品信息和全局命令的安装情况。"""
     cli = clients.shim_status()
-    return {"name": APP_NAME, "version": APP_VERSION, "repoUrl": REPO_URL, "websiteUrl": WEBSITE_URL, "home": str(DATA.parent),
+    return {"name": APP_NAME, "version": APP_VERSION, "installMode": install_mode(), "repoUrl": REPO_URL, "websiteUrl": WEBSITE_URL, "home": str(DATA.parent),
             "cliInstalled": cli["installed"], "cliInPath": cli["inPath"], "cliBinDir": cli["binDir"]}
 
 
@@ -158,15 +215,44 @@ def get_clients():
     return clients.clients_overview()
 
 
+@app.get("/api/update-status")
+def update_status():
+    return updater.status(DATA)
+
+
+@app.get("/api/update-ready")
+def update_ready(request: Request):
+    actor = who(request)
+    if not actor or actor.kind != "agent" or not actor.session:
+        return JSONResponse({"error": "只有主会话能检查更新条件"}, 403)
+    if _posts:
+        return JSONResponse({"error": "其他命令正在执行，请稍后更新"}, 409)
+    try:
+        return updater.ready(actor.session)
+    except Refused as e:
+        return refused(e)
+
+
 @app.get("/api/update-check")
 def update_check(force: bool = False):
     """查询有没有新版本。查询失败写在 error 里，不报错。"""
     return clients.check_latest_version(force=force)
 
 
+@app.get("/api/topics/{id}/timing")
+def get_timing(id: str, summary: bool = False):
+    try:
+        result = timing.topic_timing(id)
+        return result["summary"] if summary else result
+    except Refused as e:
+        return JSONResponse({"error": e.message[:140]}, 404)
+
+
 @app.get("/api/state")
 def get_state():
     data = state(monitor.health)
+    data["events"] = [e for e in data["events"] if not (
+        e["project"] == "_platform" and e["category"] == "系统" and e["text"].startswith(timing.START))]
     for e in data["environments"]:
         got = services.found.get(tuple(e["id"].split("/", 1)))
         e["services"], e["servicesAt"], e["servicesError"], e["head"] = (got["items"], got["at"], got["error"], got["head"]) if got else (None, 0, None, "")
@@ -267,6 +353,9 @@ def serve():
     sock = socket.socket()
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("127.0.0.1", PORT))
+    if sys.platform == "darwin" and install_mode() == "installed":
+        DATA.mkdir(parents=True, exist_ok=True)
+        _service_lock = updater.service_guard(DATA)
     open_db()
     token()
     pipeline.start_engine()

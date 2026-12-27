@@ -1,4 +1,4 @@
-import { needsUserApproval, type Environment, type Release, type Service } from './model'
+import { releaseLabel, type Environment, type Release, type Service } from './model'
 import type { Run } from './pipeline'
 
 export type FactoryNodeKind = 'source' | 'build' | 'gate' | 'rollout' | 'service' | 'infra' | 'smoke' | 'rollback' | 'zone'
@@ -184,12 +184,11 @@ export function buildDeployFactoryGraph(
     : 'ok'
   nodes.push({
     id: 'st:gate', kind: 'gate', state: gateState, x: 2 * STATION_STEP, y: RAIL_Y, w: STATION_W,
-    tag: hasMigrations ? 'DB & HUMAN GATE' : 'SAFETY GATE',
-    title: isWaitingApprove ? '等待人工审批' : hasMigrations ? 'SQL 迁移闸门' : '安全放行闸门',
-    sub: hasMigrations ? `含 ${latestRelease!.migrations!.length} 个 SQL 迁移（先备份）`
-      : needsUserApproval(env) ? '环境要求用户批准'
-      : latestRelease?.auto ? '纯代码自动放行（CD）' : '环境策略与窗口核验',
-    badge: isWaitingApprove ? '待批准' : gateState === 'ok' ? '已放行' : '待机',
+    tag: hasMigrations ? 'DB GATE' : 'SAFETY GATE',
+    title: isWaitingApprove ? '等待主会话处理' : hasMigrations ? 'SQL 迁移闸门' : '安全放行闸门',
+    sub: hasMigrations ? `含 ${latestRelease!.migrations!.length} 个 SQL 迁移`
+      : '环境策略与窗口核验',
+    badge: isWaitingApprove ? '待处理' : gateState === 'ok' ? '已放行' : '待机',
     releaseId: latestRelease?.id,
   })
   edges.push({ id: 'build->gate', source: 'st:build', target: 'st:gate', active: buildState === 'ok', animated: isWaitingApprove })
@@ -231,7 +230,7 @@ export function buildDeployFactoryGraph(
     tag: 'HEALTH & SMOKE',
     title: smokeState === 'ok' ? '探活通过 · 已上线' : isDeploying ? '滚动探活观测中' : isFailed ? '探活/部署失败' : isPrepareFailed ? '现网未改动' : '健康检查与冒烟',
     sub: isPrepareFailed ? `${latestRelease!.version} 未部署` : latestRelease ? latestRelease.version : '40s 零重启与入口核验',
-    badge: isPrepareFailed ? '现网未改动' : latestRelease ? latestRelease.status : env.health,
+    badge: isPrepareFailed ? '现网未改动' : latestRelease ? releaseLabel(latestRelease.status) : env.health,
     releaseId: latestRelease?.id,
   })
   edges.push({ id: 'rollout->smoke', source: 'st:rollout', target: 'st:smoke', active: touched, animated: isDeploying })

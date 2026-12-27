@@ -4,6 +4,7 @@ import math
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import coordinator_usage
 from .core import CLOSED, Actor, command, get, review_gap
 from .db import Dispatch, Project, Task, now, read
 from .routing import pool_of
@@ -151,6 +152,7 @@ def compute(s: Session, project: str | None = None, since_days: int | None = Non
     return {
         "project": project,
         "sinceDays": since_days,
+        "coordinator": coordinator_usage.summary(project, cutoff, sum(r["netTokens"] for r in rows)),
         "northStar": {
             "closedTasks": len(closed),
             "trustedClosedTasks": len(trusted_closed),
@@ -169,12 +171,22 @@ def to_markdown(data: dict) -> str:
     ns = data["northStar"]
     pct = lambda v: "—" if v is None else f"{v * 100:.1f}%"  # noqa: E731
     title_suffix = f"（{data['project']}）" if data.get("project") else ""
+    c = data.get("coordinator") or {}
+    detail = "未知"
+    if c.get("calls"):
+        detail = (f"净用量 {c['netTokens']}（占已知净用量 {pct(c['netShare'])}），缓存读取 {c['cachedTokens']}，"
+                  f"调用 {c['calls']} 次，平均上下文 {c['avgContext']} Token")
+        if c["unknownSessions"]:
+            detail += f"，另有 {c['unknownSessions']} 个会话未知"
+    if c.get("reason"):
+        detail += f"（{c['reason']}）"
     lines = [
         f"# 绩效计分板{title_suffix}",
         "",
         f"- 可信完成率：{pct(ns['trustedCompletionRate'])}（{ns['trustedClosedTasks']}/{ns['closedTasks']}）",
         f"- 派工结果登记率：{pct(ns['dispatchOutcomeRate'])}（{ns['outcomeRecorded']}/{ns['finishedDispatches']}）",
         f"- 用量覆盖率：{pct(ns['usageCoverageRate'])}（{ns['usageCovered']}/{ns['finishedDispatches']}）",
+        f"- 主会话用量：{detail}",
         "",
         "| 模型 | 额度池 | 类型 | 风险 | 次数 | 首交通过 | 返修 | 未交付 | P50(s) | P95(s) | 净Token/交付 | 总Token/交付 |",
         "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",

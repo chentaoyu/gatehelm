@@ -16,6 +16,13 @@ AGY = HOME / "Library/Application Support/orca/agy-sessions"
 HEAD = 400_000  # 任务书一定出现在会话开头，之后出现的编号可能来自命令输出
 
 
+def client_session() -> str | None:
+    """只用客户端传给子进程的当前会话编号，不能用 Orca 的编号找会话文件。"""
+    keys = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "antigravity": "ANTIGRAVITY_CONVERSATION_ID"}
+    found = [f"{tool}-{sid}" for tool, key in keys.items() if (sid := os.getenv(key))]
+    return found[0] if len(found) == 1 else None
+
+
 @dataclass
 class Usage:
     input: int = 0  # 没有命中缓存的输入，含写入缓存的部分
@@ -30,15 +37,19 @@ class Usage:
         return self.input + self.cached + self.output
 
 
+def parse_row(line: str | bytes) -> dict | None:
+    try:
+        row = json.loads(line)
+        return row if isinstance(row, dict) else None
+    except (ValueError, RecursionError):
+        return None
+
+
 def rows(path: Path) -> Iterator[dict]:
     """正在写入的文件，最后一行可能不完整，跳过。"""
     with path.open(encoding="utf-8", errors="replace") as f:
         for line in f:
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(r, dict):
+            if (r := parse_row(line)) is not None:
                 yield r
 
 
@@ -63,6 +74,35 @@ def _int(d: dict, key: str) -> int:
     return v if isinstance(v, int) else 0
 
 
+def tokens(tool: str, x: dict) -> tuple[int, int, int]:
+    """不含缓存命中的输入（含写缓存）、缓存读取、输出。Codex 传入累计值。"""
+    inp, out = _int(x, "input_tokens"), _int(x, "output_tokens")
+    if tool == "claude":
+        return inp + _int(x, "cache_creation_input_tokens"), _int(x, "cache_read_input_tokens"), out
+    if tool == "codex":
+        cached = _int(x, "cached_input_tokens")
+        return inp - cached, cached, out
+    return inp, _int(x, "cache_read_tokens"), out
+
+
+def _add(u: Usage, tool: str, x: dict) -> None:
+    inp, cached, out = tokens(tool, x)
+    u.input += inp
+    u.cached += cached
+    u.output += out
+
+
+def claude_parts(p: Path) -> list[Path]:
+    return [p, *(p.parent / p.stem).glob("subagents/**/*.jsonl")]
+
+
+def claude_reply(r: dict) -> tuple[str, dict] | None:
+    m = r.get("message")
+    if r.get("type") == "assistant" and isinstance(m, dict) and m.get("usage"):
+        return m.get("id") or r.get("uuid"), m
+    return None
+
+
 def _codex(ref: str, cwd: str, since: int) -> tuple[list[Path], Usage]:
     day, last, days = datetime.fromtimestamp(since / 1000).date() - timedelta(days=1), datetime.now().date(), []
     while day <= last:
@@ -84,9 +124,7 @@ def _codex(ref: str, cwd: str, since: int) -> tuple[list[Path], Usage]:
                 seen.add(total.get("total_tokens"))
         if ok:
             used.append(p)
-            u.cached += _int(final, "cached_input_tokens")
-            u.input += _int(final, "input_tokens") - _int(final, "cached_input_tokens")
-            u.output += _int(final, "output_tokens")
+            _add(u, "codex", final)
             u.calls += len(seen)
             u.models += models
     return used, u
@@ -97,17 +135,13 @@ def _claude(ref: str, cwd: str, since: int) -> tuple[list[Path], Usage]:
     for p in recent(CLAUDE.glob(f"*{Path(cwd).name}*/*.jsonl"), since):
         if not head_has(p, ref) or not any(r.get("cwd") == cwd for r in rows(p)):
             continue
-        parts = [p, *(p.parent / p.stem).glob("subagents/**/*.jsonl")]
+        parts = claude_parts(p)
         used += parts
         for r in (r for f in parts for r in rows(f)):
-            m = r.get("message") or {}
-            if r.get("type") == "assistant" and m.get("usage"):
-                seen[m.get("id") or r.get("uuid")] = m  # 同一条回复会分多行重复写入，后写的为准
+            if reply := claude_reply(r):
+                seen[reply[0]] = reply[1]  # 同一条回复会分多行重复写入，后写的为准
     for m in seen.values():
-        x = m["usage"]
-        u.input += _int(x, "input_tokens") + _int(x, "cache_creation_input_tokens")
-        u.cached += _int(x, "cache_read_input_tokens")
-        u.output += _int(x, "output_tokens")
+        _add(u, "claude", m["usage"])
         u.models.append(m.get("model"))
     u.calls = len(seen)
     return used, u
@@ -123,9 +157,7 @@ def _antigravity(ref: str, cwd: str, since: int) -> tuple[list[Path], Usage]:
             if r.get("output_tokens") is not None or r.get("input_tokens") is not None:
                 seen[r.get("response_id") or f"{p}:{i}"] = r
     for r in seen.values():
-        u.input += _int(r, "input_tokens")  # 不含缓存部分
-        u.cached += _int(r, "cache_read_tokens")
-        u.output += _int(r, "output_tokens")
+        _add(u, "antigravity", r)
         u.models.append(r.get("model"))
     u.calls = len(seen)
     return used, u

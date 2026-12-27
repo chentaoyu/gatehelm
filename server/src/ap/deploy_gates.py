@@ -1,18 +1,20 @@
 """发布门禁：按实际发布范围判断风险、核对测试覆盖、排出流水线步骤。
 
 风险只看“现网基线 → 要发布的提交”之间真正包含的内容，与由谁、从哪个入口触发无关：
-topic_merge、ap release --deploy、取消后重发都经过 deploy.release()，在那里统一调用 risk_reasons()。
+topic_merge、ap release --deploy、取消后重发都经过 deploy.release_inspected()，在那里统一调用 risk_reasons()。
 """
 import re
+import subprocess
 from datetime import datetime
+from pathlib import Path
 
 from sqlalchemy import select
 
 from . import git as g
 from . import pipeline as pl
-from .config import URL, Refused, file_matches, in_window
-from .core import Actor
-from .db import Release, Run, Step, Task, read
+from .config import Refused, file_matches, in_window
+from .core import CLOSED, dispatches, trusted_config
+from .db import Integration, Project, Release, Run, Step, Task, read
 
 LIVE = "已上线"
 DOCKER_NODE = {"docker-desktop": "desktop-control-plane"}  # 本机集群的节点容器，镜像要先导入
@@ -22,12 +24,16 @@ ADDED_KEYS = {"do", "test", "tests", "base", "role", "reuse"}  # 排计划时加
 
 # ---------- 提交范围 ----------
 
-def ancestor(project: str, a: str, b: str) -> bool:
+def ancestor(repo: Path, a: str, b: str) -> bool:
+    """只有退出码 1 证明不是祖先。对象缺失或 Git 失败时不能据此结算或跳过发布。"""
     try:
-        g.git(g.repo(project), "merge-base", "--is-ancestor", a, b)
-        return True
-    except Refused:
-        return False
+        result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), "merge-base", "--is-ancestor", a, b],
+                                capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refused(f"核对提交 {a[:7]} 失败：{type(exc).__name__}") from exc
+    if result.returncode not in (0, 1):
+        raise Refused(f"无法核对提交 {a[:7]}：{result.stderr.strip()[-200:]}")
+    return result.returncode == 0
 
 
 def changed_since(project: str, since: str, sha: str, paths: list[str]) -> list[str]:
@@ -141,7 +147,7 @@ def release_tasks(s, project: str, x: dict) -> tuple[list[Task], list[Task]]:
 
 
 def risk_reasons(project: str, x: dict, tasks: list[Task]) -> list[str]:
-    """必须由用户批准的原因，空列表表示没有。只看发布内容，不看操作者和触发方式。"""
+    """需要主会话核对的原因，空列表表示没有。只看发布内容，不看操作者和触发方式。"""
     out = []
     if high := [t.id for t in tasks if t.risk == "high"]:
         out.append(f"包含高风险任务 {_some(high)}")
@@ -163,21 +169,145 @@ def blocked(project: str, paths: list[str], since: str | None, sha: str) -> list
     if not since:
         return ["配置了 block_paths，第一次部署须用 baseline 写明现网的提交"]
     files = changed_since(project, since, sha, paths)
-    return [f"改动了不能自动部署的文件：{_some(files)}。已经处理好时，用 --handled 写明怎么处理的，这次部署改由用户批准"] if files else []
+    return [f"改动了不能自动部署的文件：{_some(files)}。已经处理好时，用 --handled 写明怎么处理的"] if files else []
 
 
 def check_time(r: Release, cfg: dict, e: dict) -> None:
     windows = [*(e.get("avoid") or []), *((e["migrate"].get("avoid") or []) if r.migrations else []), *(w for svc in r.services for w in cfg["services"][svc].get("avoid") or [])]
     if hit := in_window(windows, f"{datetime.now():%H:%M}"):
-        raise Refused(f"现在是不允许部署的时间段（{hit}）", next="时间段过后再批准")
+        raise Refused(f"现在是不允许部署的时间段（{hit}）", [f"命中避让时段 {hit}，请在该时段过后再批准"])
 
 
-def check_actor(actor: Actor, r: Release, e: dict, what: str) -> None:
-    """approver 在准备时按发布内容定下。非生产环境的退回不需要用户。"""
-    if actor.kind == "user" or actor.kind == "agent" and (r.approver == "agent" or what == "退回" and not e.get("production")):
-        return
-    why = "，因为包含数据库迁移" if r.migrations else "，因为触发了人工审批闸门" if e.get("approve") == "agent" or not e.get("production") else ""
-    raise Refused(f"这次{what}只能由用户在看板或 App 里操作{why}", next=f"请用户打开 {URL}/#/releases")
+def staging(s, project, e, sha, services, images=None):
+    """准备时选同一批构建，批准时复核它们仍有成功记录。命令部署没有镜像时按提交核对。"""
+    rows = select(Release).where(Release.project == project, Release.env == e["after"], Release.commit == sha,
+                                 Release.status.in_((LIVE, "已取代"))).order_by(Release.n.desc())
+    for source in s.scalars(rows):
+        if all(source.images.get(k, {}).get("id") and source.images[k].get("ref") for k in services):
+            if images is None or all(source.images[k] == images.get(k) for k in services):
+                return source
+    return None
+
+
+def staging_gap(project, e):
+    return f"同一构建还没有在 {e['after']} 环境部署成功，请先运行 ap release {project} {e['after']} 并验证相同提交和服务"
+
+
+def migration_reviews(s, r):
+    """审查以交付的提交和审查派工为准。文件必须确实由该任务改过，之后内容也不能被替换。"""
+    def diff(a, b, paths):
+        return set(g.git(g.repo(r.project), "diff", "--no-renames", "--name-only", a, b, "--", *paths).splitlines())
+
+    evidence = {}
+    tasks = select(Task).where(Task.project == r.project, Task.id.in_(r.tasks), Task.status.in_(CLOSED))
+    for t in s.scalars(tasks):
+        review, sha = t.test_review or {}, (t.delivery or {}).get("commit")
+        match = re.search(r" · D-(\d+)$", review.get("by", ""))
+        if not (t.base and sha and match and review.get("commit") == sha and not t.exempt):
+            continue
+        ds = dispatches(s, t.id)
+        builders = {d.family.casefold() for d in ds if d.kind != "审查" and d.outcome != "未启动"}
+        qa = next((d for d in ds if d.n == int(match[1]) and d.kind == "审查" and d.state == "finished" and d.outcome == "已核收"), None)
+        if not qa or not qa.tests_hash or qa.tests_hash != review.get("hash"):
+            continue
+        if not qa.family or not builders or "" in builders or qa.family.casefold() in builders:
+            continue
+        paths = [f":(literal){f}" for f in r.migrations if f not in evidence]
+        if not paths:
+            break
+        if (files := diff(t.base, sha, paths)) and ancestor(g.repo(r.project), sha, r.commit):
+            evidence.update(dict.fromkeys(files - diff(sha, r.commit, paths), f"{t.id} D-{qa.n}"))
+    return evidence
+
+
+def backup_info(r, e):
+    if not r.migrations:
+        return {}
+    return {"backup": "平台没有备份，请另行核实项目配置的迁移前命令" if e["migrate"].get("before") else "没有备份"}
+
+
+def rollback_target(r, e):
+    """只接受准备阶段取得的实际快照。首次空 Compose 项目可退回停止状态。"""
+    b = r.before or {}
+    if e["use"] == "kubernetes":
+        keys = [w if ":" in w else f"{w}:{w.split('/')[1]}" for k in r.services for w in e["workloads"][k]]
+        return bool(keys) and all(b.get("workloads", {}).get(key) for key in keys)
+    if e["use"] == "docker":
+        if "containers" not in b or "images" not in b:
+            return False
+        if b.get("release") and r.services and not b["images"]:
+            return False
+        return all(x.get("id") and x.get("ref") for x in [*b["containers"].values(), *b["images"].values()])
+    return bool(b.get("commit") and e.get("rollback"))
+
+
+MIGRATION = {"yes": "可退回", "no": "不可退回，不删除或改写数据", "destructive": "不可退回且删除或改写数据，已询问备份"}
+
+
+def approval(s, r, cfg, e, migration_rollback=None, backup_discussed=False):
+    """自动和手动批准共用。只在核对通过时返回可记入发布记录的证据。"""
+    if trusted_config(s.get(Project, r.project)) != cfg:
+        raise Refused("准备之后项目配置改过，请重新准备", ["配置改过，请取消本次发布并重新准备"])
+    check_time(r, cfg, e)
+    missing, evidence = [], []
+    if e.get("after"):
+        if source := staging(s, r.project, e, r.commit, r.services, r.images):
+            evidence.append(f"预发布 REL-{source.n}")
+        else:
+            missing.append(staging_gap(r.project, e))
+    if e.get("production") or r.migrations:
+        tests = g.tests_hash(r.project, cfg, r.commit)
+        base = (r.before or {}).get("commit")
+        # 其他服务可能在准备期间上线。按本次选档时的基线和运行复核，旧记录沿用目标快照。
+        checkout = s.scalar(select(Step.spec).join(Run).where(Run.release == r.n, Run.phase == "准备", Step.i == 0)) or {}
+        if tests and (run := tested_run(s, r.project, r.commit, tests, pl._default_steps(cfg),
+                                        checkout.get("verify_base", base), run_n=checkout.get("verify_run"))):
+            evidence.append(f"全量测试 {run}")
+        else:
+            missing.append("正式测试未覆盖全量默认档位的全部步骤，请取消后重新准备发布并跑完全量测试")
+        if not e.get("health"):
+            missing.append(f"缺少健康检查，在 project.yaml 的 environments.{r.env}.health 设置 url 或 cmd")
+        if not rollback_target(r, e):
+            missing.append("没有可回退版本，请核对现网快照、baseline 和退回配置后重新准备")
+        before = r.before or {}
+        if not before.get("release"):
+            initial = "现网镜像" if before.get("workloads") or before.get("containers") else "未运行"
+            evidence.append(f"首次部署 baseline {base or initial}")
+        # “主线已包含”是重复登记，不应盖掉同一提交已经完成的集成验证。
+        item = s.scalar(select(Integration).where(Integration.project == r.project, Integration.commit == r.commit,
+                                                 Integration.status == "已合入",
+                                                 Integration.run.is_not(None) | Integration.error.startswith("未验证")).order_by(Integration.n.desc()))
+        verified = s.get(Run, item.run) if item and item.run else None
+        if (verified and verified.project == r.project and verified.commit == r.commit and not verified.trial
+                and verified.status == "通过" and not (item.error or "").startswith("未验证")):
+            evidence.append(f"集成 INT-{item.n} RUN-{item.run}")
+        else:
+            missing.append(f"提交 {r.commit[:7]} 未通过集成验证，请发布经 ap topic integrate 验证并合入的提交")
+    if r.migrations:
+        proofs = migration_reviews(s, r)
+        if absent := sorted(set(r.migrations) - proofs.keys()):
+            missing.append(f"迁移文件缺少已关闭任务的异构审查：{'、'.join(absent)}，请由另一家模型审查对应交付并关闭任务")
+        if migration_rollback not in MIGRATION:
+            missing.append("请用 --migration-rollback yes/no/destructive 写明迁移能否退回，无法退回且删除或改写数据选 destructive")
+        elif migration_rollback == "destructive" and not backup_discussed:
+            missing.append("迁移不能退回且会删除或改写数据，先在会话里问用户是否备份，得到答复后加 --backup-discussed")
+        else:
+            evidence += [MIGRATION[migration_rollback], backup_info(r, e)["backup"], *sorted(set(proofs.values()))]
+    if missing:
+        raise Refused("不能部署", missing, "按 missing 补齐后再批准")
+    return "，".join(evidence)
+
+
+def waiting_gaps(s, r, cfg, e):
+    if r.status != "待批准":
+        return {}
+    flag = " --migration-rollback …" if r.migrations else ""
+    result = {"next": f"ap deploy REL-{r.n}{flag} --wait"}
+    try:
+        approval(s, r, cfg, e)
+    except Refused as exc:
+        result["missing"] = exc.missing or [exc.message]
+    return result
 
 
 # ---------- 测试覆盖 ----------
@@ -188,17 +318,22 @@ def _definition(spec: dict, base: str | None = None) -> dict:
     return out | {"base": spec.get("base") or base} if spec.get("use") == "hygiene" else out
 
 
-def tested_run(s, project: str, sha: str, tests: str, need: list[dict], base: str | None = None) -> str | None:
+def tested_run(s, project: str, sha: str, tests: str, need: list[dict], base: str | None = None,
+               *, passed_only: bool = False, run_n: int | None = None) -> str | None:
     """同一提交、同一份测试代码，且已通过的步骤覆盖 need 的全部步骤时，返回那次运行。
 
     逐个比较步骤的完整定义，不只比名字：精简档位的结果不能当成全量，改过命令的步骤也要重跑。
     卫生检查还要求基线完全一致，base 是本次的基线；不知道基线时，只认同样没有基线的全量检查。
-    后面的构建失败、部署配置改过，都不影响测试结果。
+    发布准备允许复用后续构建失败的测试结果。集成只复用整次通过的运行，批准时可指定准备选定的运行。
     """
     want = [_definition(x, base) for x in need]
     q = select(Run).where(Run.project == project, Run.commit == sha, Run.tests_hash == tests, Run.trial.is_(False), Run.status != "运行中")
+    if passed_only:
+        q = q.where(Run.status == "通过")
+    if run_n is not None:
+        q = q.where(Run.n == run_n)
     for x in s.scalars(q.order_by(Run.n.desc())) if want else []:
-        if x.phase not in (None, "准备", "集成"):
+        if x.phase not in (None, "准备", "集成") or (x.phase != "准备" and x.status != "通过"):
             continue
         steps = [y for y in s.scalars(select(Step).where(Step.run == x.n)) if y.spec["do"] == "run"]
         done = [_definition(y.spec) for y in steps]
@@ -218,7 +353,12 @@ def verify_needed(s, project: str, env: str, cfg: dict, sha: str, migrations: bo
     """发布准备要跑的测试步骤，以及选档用的现网基线。"""
     old = live(s, project, env)
     base = old.commit if old else cfg["environments"][env].get("baseline")
-    return base, pl.release_verify_steps(cfg, project, base, sha, migrations)
+    if migrations or cfg["environments"][env].get("production"):
+        return base, pl._default_steps(cfg)
+    changed = set(g.git(g.repo(project), "diff", "--no-renames", "--name-only", base, sha).splitlines()) if base and base != sha else set()
+    if not changed or touched(project, base, sha, cfg.get("risk_high") or []):
+        return base, pl._default_steps(cfg)
+    return base, pl.guard_runtime(cfg, project, base, sha, pl.select_profile(cfg, "medium", changed)[1])
 
 
 # ---------- 计划 ----------
@@ -233,7 +373,7 @@ def commands(items: list[dict], role: str, prefix: str = "") -> list[dict]:
 
 
 def migrate_steps(e: dict, r: Release) -> list[dict]:
-    """有数据库迁移时：先备份，再确认时间，然后迁移。迁移完成后才更新服务。"""
+    """仅运行显式配置的迁移前命令，确认时间后迁移，再更新服务。"""
     if not r.migrations:
         return []
     m = e["migrate"]

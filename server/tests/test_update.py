@@ -1,0 +1,217 @@
+"""安装版更新：模拟 App 和下载源，真实运行安装脚本、更新进程、服务和数据库。"""
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+from contextlib import suppress
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+import pytest
+from conftest import Platform, start
+
+from ap.config import APP_VERSION as OLD
+
+SRC = Path(__file__).resolve().parents[2]
+NEW = "99.0.0"
+TARBALL = f"Gatehelm_{NEW}_universal.app.tar.gz"
+pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="只有 macOS 有安装版")
+
+
+class Installed(Platform):
+    """装好当前版本并已启动的平台。命令入口由平台自己的 install-cli 生成。"""
+
+    def __init__(self, tmp: Path):
+        super().__init__(tmp / "my home")
+        self.app, self.mirror, self.shim = tmp / "my apps/Gatehelm.app", tmp / "mirror", tmp / "bin/ap"
+        self.data, self.got, self.pass_download = self.home / "data", [], threading.Event()
+        self.pass_download.set()
+        self.mirror.mkdir()
+        owner = self
+
+        class Mirror(SimpleHTTPRequestHandler):
+            def do_GET(self):
+                owner.got.append(self.path.rsplit("/", 1)[-1])
+                if self.path.endswith(".gz"):
+                    owner.pass_download.wait(30)
+                super().do_GET()
+
+            def log_message(self, *_):
+                pass
+
+        self.web_server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Mirror, directory=str(self.mirror)))
+        threading.Thread(target=self.web_server.serve_forever, daemon=True).start()
+        self.source_env = dict(self.env)
+        self.env |= {"PYTHONPATH": str(self.app / "Contents/Resources/runtime/server/src"), "PYTHONDONTWRITEBYTECODE": "1", "TEST_PYTHON": sys.executable,
+                     "GATEHELM_APP_DIR": str(self.app.parent), "GATEHELM_BASE_URL": f"http://127.0.0.1:{self.web_server.server_port}", "AP_SESSION_ID": "main"}
+        self.bundle(self.app, OLD)
+        subprocess.run([self.app / "Contents/MacOS/gatehelm", "--bootstrap"], env=self.env, check=True)
+        self.ap("install-cli", "--bin-dir", self.shim.parent)
+        self.run("up")
+
+    def close(self):
+        self.pass_download.set()
+        for pid in (self.progress().get("pid") if (self.data / "update-active").exists() else None, self.pid()):
+            with suppress(ProcessLookupError):
+                if pid:
+                    os.killpg(pid, signal.SIGKILL)
+        self.web_server.shutdown()
+        self.web_server.server_close()
+        super().close()
+
+    def run(self, *a, code=0, **env):
+        r = subprocess.run([self.shim, *a], capture_output=True, text=True, env=self.env | env, timeout=60)
+        assert r.returncode == code, (a, r.returncode, r.stdout, r.stderr)
+        return json.loads(r.stdout)
+
+    def bundle(self, app, version, boot="", migration=""):
+        runtime = app / "Contents/Resources/runtime"
+        shutil.copytree(SRC / "server/src", runtime / "server/src", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(SRC / "server/pyproject.toml", runtime / "server")
+        config = runtime / "server/src/ap/config.py"
+        config.write_text(config.read_text().replace(f'"Gatehelm", "{OLD}"', f'"Gatehelm", "{version}"'))
+        assert f'"{version}"' in config.read_text()
+        (runtime / "VERSION").write_text(version + "\n")
+        (runtime / "scripts").mkdir()
+        shutil.copy(SRC / "scripts/install.sh", runtime / "scripts")
+        if migration:
+            old = self.sql("select version_num from alembic_version")[0][0]
+            (runtime / "server/src/ap/migrations/versions/9999_next.py").write_text(
+                f"import json, os, signal\nfrom alembic import op\nrevision, down_revision = 'next', '{old}'\n\n\ndef upgrade():\n"
+                f"    op.execute(\"UPDATE task SET title = '新版改写'\")\n    {migration}\n")
+        main = app / "Contents/MacOS/gatehelm"
+        main.parent.mkdir(parents=True)
+        main.write_text('#!/bin/sh\nset -e\nmkdir -p "$AP_HOME/.venv/bin"\n'
+                        "printf '#!/bin/sh\\nexec \"$TEST_PYTHON\" -P -m ap \"$@\"\\n' > \"$AP_HOME/.venv/bin/ap\"\n"
+                        f'chmod +x "$AP_HOME/.venv/bin/ap"\n{boot}\n')
+        main.chmod(0o755)
+
+    def publish(self, tmp, *, version=NEW, checksum="", **fault):
+        """发布标为 NEW 的安装包。version 是包里程序实际自报的版本。"""
+        shutil.rmtree(tmp, ignore_errors=True)
+        self.bundle(tmp / "Gatehelm.app", version, **fault)
+        for folder in (f"download/v{NEW}", "latest/download"):
+            (self.mirror / folder).mkdir(parents=True, exist_ok=True)
+            (self.mirror / folder / "latest.json").write_text(json.dumps({"version": NEW, "tag": f"v{NEW}", "arch": "universal", "assets": {"tarball": TARBALL}}))
+        package = self.mirror / f"download/v{NEW}" / TARBALL
+        with tarfile.open(package, "w:gz") as t:
+            t.add(tmp / "Gatehelm.app", arcname="Gatehelm.app")
+        (self.mirror / f"download/v{NEW}/SHA256SUMS.txt").write_text(f"{checksum or hashlib.sha256(package.read_bytes()).hexdigest()}  {TARBALL}\n")
+
+    def progress(self):
+        with suppress(FileNotFoundError):
+            return json.loads((self.data / "update.json").read_text())
+        return {}
+
+    def ended(self):
+        return self.until(lambda: (x := self.progress()) and (x["status"] == "manual" or not (self.data / "update-active").exists()) and x, 60)
+
+    def version(self):
+        with suppress(httpx.HTTPError):
+            return self.http.get("/api/health").json()["version"]
+
+    def kept(self):
+        """更新前后必须一致的内容：任务、项目、结构版本和项目配置。"""
+        return ([self.sql(f"select * from {t}") for t in ("task", "project", "alembic_version")], (self.home / "projects/demo-app/project.yaml").read_bytes())
+
+    def leftovers(self):
+        return [x.name for x in (*self.app.parent.iterdir(), *self.home.iterdir()) if x.name.startswith(".gatehelm-") or x.name == ".venv.before-update"]
+
+
+@pytest.fixture
+def old(tmp_path):
+    x = Installed(tmp_path)
+    try:
+        yield x
+    finally:
+        x.close()
+
+
+def test_failed_update_restores_the_old_version_and_data(old, repo, tmp_path):
+    start(old, repo)
+    before, pid = old.kept(), old.pid()
+    (old.data / "backups").mkdir(exist_ok=True)
+    (old.data / "backups" / f"{before[0][2][0][0]}-1.sqlite").write_text("以前升级留下的副本，不能拿来恢复")
+
+    # 下载内容不对：旧服务一刻都没停
+    old.publish(tmp_path / "new", checksum="0" * 64)
+    old.run("update")
+    x = old.ended()
+    assert x["status"] == "failed" and "校验和不一致" in x["message"]
+    assert old.version() == OLD and old.pid() == pid and old.kept() == before
+
+    # 新版启动并改写了数据，但版本不对：程序和数据一起退回
+    old.publish(tmp_path / "new", version="98.0.0", migration="pass")
+    old.run("update")
+    x = old.ended()
+    assert x["status"] == "failed" and f"应为 v{NEW}，实际为 98.0.0" in x["message"] and "已丢弃" in x["database"]
+    assert old.version() == OLD and old.pid() != pid and old.kept() == before and not old.leftovers()
+
+    old.publish(tmp_path / "new")
+    old.run("update")
+    assert old.ended()["status"] == "success"
+    assert old.version() == NEW and old.kept() == before and not old.leftovers()
+    assert old.http.get("/api/update-status").json()["message"] == f"已更新到 v{NEW}"
+    assert not old.run("update").get("hasUpdate") and not [x for x in old.got if x.endswith(".sh")]
+
+
+@pytest.mark.parametrize("stage", ["初始化", "启动后"])
+def test_killed_update_recovers_on_next_start(old, repo, tmp_path, stage):
+    start(old, repo)
+    before = old.kept()
+    if stage == "初始化":  # App 已换成新版，旧服务已停
+        old.publish(tmp_path / "new", boot='kill -9 "$(plutil -extract pid raw -o - "$AP_HOME/data/update.json")"')
+        old.run("update")
+        old.until(lambda: "正在初始化" in old.progress()["message"], 30)
+    else:  # 新版已在运行，并且改写了数据
+        old.publish(tmp_path / "new", migration="os.kill(json.load(open(os.environ['AP_HOME'] + '/data/update.json'))['pid'], signal.SIGKILL)")
+        old.run("update")
+        old.until(lambda: old.version() == NEW, 30)
+        assert old.kept() != before
+    old.until(lambda: subprocess.run([old.shim, "up"], capture_output=True, env=old.env, timeout=60).returncode == 0, 30)
+    x = old.ended()
+    assert x["status"] == "failed" and x["restored"] == OLD
+    assert old.version() == OLD and old.kept() == before and not old.leftovers()
+
+
+def test_update_waits_for_work_and_runs_once(old, repo, tmp_path):
+    task = start(old, repo)
+    old.publish(tmp_path / "new")
+    pid = old.pid()
+
+    # 源码运行、看板、Worker 都不能更新；有 Worker 在做事时主会话也不能
+    r = subprocess.run([sys.executable, "-m", "ap", "update"], capture_output=True, text=True, env=old.source_env | {"PYTHONPATH": str(SRC / "server/src")})
+    assert r.returncode == 2 and "源码运行" in r.stdout
+    assert old.web("update").status_code == 403
+    d = old.launch(task)["dispatch"]
+    assert "Worker 不能执行更新" in old.run("update", code=2, AP_TOKEN_FILE=str(old.data / "workers" / d / "token"))["error"]
+    assert "运行中的Worker" in old.run("update", code=2)["error"]
+    old.ap("worker", d, "--ended", "已停")
+    assert old.run("update", "--check")["hasUpdate"] and not old.progress() and TARBALL not in old.got
+
+    # 下载期间照常工作；重复执行只返回进度，桌面 App 不会另起服务
+    old.pass_download.clear()
+    old.run("update")
+    old.until(lambda: TARBALL in old.got, 20)
+    assert old.run("update")["status"] == "running"
+    assert subprocess.run([old.data / "update-active", "guard"], capture_output=True).returncode == 2
+    d = old.launch(task)["dispatch"]
+    old.pass_download.set()
+    x = old.ended()
+    assert x["status"] == "failed" and "运行中的Worker" in x["message"]
+    assert old.pid() == pid and old.version() == OLD and old.got.count(TARBALL) == 1
+
+    # 复查之后、停服之前到达的命令被拒绝，不会随旧服务一起丢掉
+    old.ap("worker", d, "--ended", "已停")
+    (old.data / "update-active").touch()
+    (old.data / "update.json").write_text(json.dumps(x | {"status": "running", "frozen": True}))
+    assert old.post("pause", project="demo-app").status_code == 409
+    (old.data / "update-active").unlink()
+    assert old.post("pause", project="demo-app").status_code == 200

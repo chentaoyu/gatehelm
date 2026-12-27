@@ -55,6 +55,10 @@ export interface ScorecardRow {
 }
 export interface Scorecard {
   project?: string | null; sinceDays?: number | null
+  coordinator?: {
+    netTokens: number | null; cachedTokens: number | null; calls: number | null
+    avgContext: number | null; netShare: number | null; unknownSessions: number; reason: string | null
+  }
   northStar: {
     closedTasks: number; trustedClosedTasks: number; trustedCompletionRate: number | null
     finishedDispatches: number; outcomeRecorded: number; dispatchOutcomeRate: number | null
@@ -66,6 +70,7 @@ export const QUOTA_LIMIT = 95
 export interface Finding { text: string; blocking: boolean; resolution?: string }
 export interface Evidence { id: string; command: string; exitCode: number; commit: string; seconds: number }
 export interface Task {
+  cancelledDependencies?: string[]
   id: string; project: string; title: string; goal: string; nonGoals: string
   status: Status; risk: Risk; scope: string[]; criteria: Criterion[]; dispatches: Dispatch[]
   findings: Finding[]; reviewExempt?: string; evidence: Evidence[]; remainingRisk?: string
@@ -85,12 +90,20 @@ export interface TopicIntegration {
   conflicts: string[]; error?: string | null; release?: string | null
   mergedBy?: string | null; mergedAt?: number | null; createdAt: number; updatedAt: number
 }
+export const DEPLOY = {
+  已上线: 'ok', 部分上线: 'accent', 已回退: 'warn', 本机已生效: 'ok', 已合入交付: 'ok',
+  '已合入，待部署': 'warn', 部分合入: 'accent', 未合入: 'neutral', 无任务: 'neutral',
+} satisfies Record<string, Tone>
+export function deployLabel(dep: TopicDeploy) {
+  return dep.state === '部分上线' ? `${dep.state} ${dep.liveTasks}/${dep.totalTasks}` : dep.state
+}
 export interface TopicDeploy {
-  state: '未部署' | '部分上线' | '已上线' | '已回退'
+  state: keyof typeof DEPLOY
   liveTasks: number; closedTasks: number; totalTasks: number
   latestVersion?: string | null; latestRelease?: string | null; deployedAt?: number | null
   releases: { id: string; version: string; env: string; status: ReleaseStatus; updatedAt: number }[]
 }
+export const topicStatuses = { draft: '草稿', active: '进行中', done: '已完成', archived: '已归档' }
 export interface Milestone {
   id: string; project: string; name: string; goal: string; target: number
   /** 建立需求主题/里程碑时计划的任务数，用来显示范围变化 */
@@ -110,52 +123,26 @@ export interface LogEvent {
 }
 export interface Decision {
   id: string; project: string; task?: string; question: string; why: string
-  options: string[]; recommended: string; answer?: string; createdAt: number
+  answer?: string; createdAt: number
 }
 export interface Project {
   id: string; name: string; path: string; branch: string; trusted: boolean; mode: '手动' | '半自动' | '自动'
   paused: boolean; controller?: string
   /** 主会话当前在做什么（自述） */
-  doing?: string; testCommand?: string; configHash?: string; configDiff?: string
+  doing?: string; testCommand?: string; configDiff?: string
   /** 交付形态与 project.yaml 原文；旧后台不返回。configError 为配置解析失败的原因 */
   deliveryMode?: DeliveryMode; configYaml?: string; configError?: string
 }
 
 export type DeliveryMode = 'merge_only' | 'local_service' | 'docker_compose' | 'kubernetes' | 'package_release' | 'custom_command'
-/** short 用于徽章；summary 在后台没有给出说明时使用。顺序即向导里的卡片顺序 */
-export const DELIVERY: Record<DeliveryMode, { label: string; short: string; summary: string }> = {
-  merge_only: { label: '纯代码合并主线', short: '仅合并', summary: '测试通过后合入主线即完成，不部署任何服务。' },
-  local_service: { label: '本地服务', short: '本地服务', summary: '合入后在本机启动服务，并做健康检查。' },
-  docker_compose: { label: 'Docker Compose', short: 'Docker 编排', summary: '构建镜像，用 Compose 更新本机容器。' },
-  kubernetes: { label: 'Kubernetes 集群', short: 'K8s 集群', summary: '构建镜像并滚动更新集群里的工作负载。' },
-  package_release: { label: '客户端 / 发包发布', short: '发包发布', summary: '打包客户端或库，执行发布命令。' },
-  custom_command: { label: '自定义命令', short: '自定义命令', summary: '按你给出的命令部署。' },
+export const DELIVERY: Record<DeliveryMode, string> = {
+  merge_only: '仅合并',
+  local_service: '本地服务',
+  docker_compose: 'Docker 编排',
+  kubernetes: 'K8s 集群',
+  package_release: '发包发布',
+  custom_command: '自定义命令',
 }
-export const DELIVERY_MODES = Object.keys(DELIVERY) as DeliveryMode[]
-
-export interface VerifyStep { name: string; cmd?: string[]; use?: string }
-/** POST /api/projects/probe 的只读扫描结果 */
-export interface ProbeResult {
-  ok: boolean; path: string; name: string; id: string; prefix: string; branch: string
-  dirtyFiles: number; testFilesFound: number; stacks: string[]
-  recommendedMode: DeliveryMode; modeReason: string
-  modes: { id: DeliveryMode; label: string; summary: string; recommended: boolean }[]
-  verify: VerifyStep[]; services: string[]; draftYaml: string; warnings: string[]
-}
-/** project_add 的可选参数，字段名即后台契约 */
-export interface ImportOptions { delivery_mode?: DeliveryMode; env_url?: string; service_cmd?: string; release_cmd?: string }
-export interface ImportResult { project: string; existing?: boolean }
-export interface AgentClient { id: string; name: string; installed: boolean; bin: string | null }
-/** GET /api/projects/{project}/scaffold */
-export interface ScaffoldInfo {
-  project: string; name: string; path: string; configPath: string
-  deliveryMode: DeliveryMode; recommendedMode: DeliveryMode; modeReason: string; stacks: string[]
-  prompt: string; cliCommand: string; validateCommand: string; availableAgents: AgentClient[]
-}
-export interface ValidateResult { ok: true; project: string; deliveryMode: DeliveryMode; verifySteps: string[]; environments: string[]; warnings: string[]; configHash: string }
-export interface SaveConfigResult { ok: true; project: string; deliveryMode: DeliveryMode; configHash: string; trusted: false }
-export interface ScaffoldRunResult { ok: true; project: string; agent: string; deliveryMode: DeliveryMode; yaml: string; configHash: string; trusted: false; warnings: string[] }
-
 /** 颜色含义：neutral 不强调，accent 进行中，ok 完成，warn 等待处理，bad 有问题 */
 export type Tone = 'neutral' | 'accent' | 'ok' | 'warn' | 'bad'
 export const STATUS: Record<Status, { label: string; tone: Tone }> = {
@@ -179,7 +166,7 @@ export const RISK: Record<Risk, { label: string; tone: Tone }> = {
 export const SOURCE: Record<Source, { label: string; hint: string; tone: Tone }> = {
   observed: { label: '实测', hint: '由平台直接采集', tone: 'ok' },
   claimed: { label: '自述', hint: 'Agent 自己说的，不能单独作为完成依据', tone: 'neutral' },
-  user: { label: '你', hint: '你的操作', tone: 'accent' },
+  user: { label: '用户', hint: '历史用户操作', tone: 'accent' },
 }
 
 /** 关闭门禁。返回缺少的内容，空数组表示可以关闭。 */
@@ -197,16 +184,21 @@ export function missingForClose(task: Task): string[] {
   }
   if (!task.verified) missing.push('没有通过的验证流水线')
   else if (task.verified.commit !== task.delivery?.commit) missing.push('验证流水线跑的不是当前提交')
-  const builders = new Set(task.dispatches.filter((d) => d.kind !== '审查').map((d) => d.family))
-  const reviews = task.dispatches.filter((d) => d.kind === '审查' && d.outcome === '已核收')
-  if (task.risk === 'high') {
-    if (!reviews.some((d) => !builders.has(d.family))) missing.push('高风险任务缺少不同模型家族的审查')
-  } else if (!reviews.length && !(task.risk === 'low' && task.reviewExempt)) {
-    missing.push(task.risk === 'low' ? '没有审查，也没写豁免理由' : '缺少独立审查')
-  }
+  const gap = reviewGap(task)
+  if (gap) missing.push(gap)
   for (const f of task.findings) if (f.blocking && !f.resolution) missing.push(`阻断问题未处理：${f.text}`)
   if (!task.remainingRisk) missing.push('没有写明剩余风险')
   return missing
+}
+
+export function reviewGap(task: Task) {
+  const builders = new Set(task.dispatches.filter((d) => d.kind !== '审查').map((d) => d.family))
+  const reviews = task.dispatches.filter((d) => d.kind === '审查' && d.outcome === '已核收')
+  if (task.risk === 'high') {
+    if (!reviews.some((d) => !builders.has(d.family))) return '高风险任务缺少不同模型家族的审查'
+  } else if (!reviews.length && !(task.risk === 'low' && task.reviewExempt)) {
+    return task.risk === 'low' ? '没有审查，也没写豁免理由' : '缺少独立审查'
+  }
 }
 
 /** 派工门禁。 */
@@ -218,17 +210,10 @@ export function missingForDispatch(task: Task, tasks: Task[], project?: Project)
   if (!task.scope.length) missing.push('没有确定允许修改的范围')
   for (const id of task.dependsOn ?? []) {
     const d = tasks.find((t) => t.id === id)
-    if (!d || !isClosed(d)) missing.push(`依赖未完成：${id}${d ? ` ${d.title}` : ''}`)
+    if (d?.status === 'cancelled') missing.push(`依赖已取消：${id} ${d.title}`)
+    else if (!d || !isClosed(d)) missing.push(`依赖未完成：${id}${d ? ` ${d.title}` : ''}`)
   }
   return missing
-}
-
-/** 用户能把任务拖到哪里。其余转换由平台根据执行结果推进。 */
-export function dropTargets(status: Status): Status[] {
-  if (status === 'ready') return ['ready', 'running']
-  if (status === 'review') return ['ready']
-  if (status === 'accept') return ['ready', 'done']
-  return []
 }
 
 export const isClosed = (t: Task) => t.status === 'done' || t.status === 'archived'
@@ -251,13 +236,9 @@ export interface Environment {
   id: string; project: string; name: string; production: boolean; url: string
   version: string; commit: string; deployedAt: number; health: '正常' | '检查中' | '异常' | '未检查'
   target?: string
-  /** 发布由谁批准。只有生产环境能配置，非生产环境后台也会回默认值 user，判断时用 needsUserApproval */
-  approve?: 'user' | 'agent'
   /** 以下由真实后台定时读取。services 为空表示还没有读到 */
   services?: Service[] | null; servicesAt?: number; servicesError?: string | null; head?: string
 }
-/** 发布会停在「待批准」等用户：后台只对生产环境停靠 */
-export const needsUserApproval = (env?: Environment) => Boolean(env?.production && env.approve === 'user')
 export type ServiceState = '正常' | '更新中' | '异常' | '已停止' | '未运行' | '未知'
 export const SERVICE: Record<ServiceState, Tone> = { 正常: 'ok', 更新中: 'accent', 异常: 'bad', 已停止: 'neutral', 未运行: 'neutral', 未知: 'neutral' }
 export interface Service {
@@ -267,6 +248,7 @@ export interface Service {
   need?: boolean; behind?: number | null; drift?: string[]; avoid?: string[]
 }
 export type ReleaseStatus = '准备中' | '待批准' | '部署中' | '观察中' | '已上线' | '已取代' | '退回中' | '已回退' | '已取消' | '准备失败' | '部署失败' | '退回失败'
+export const releaseLabel = (status: ReleaseStatus) => status === '待批准' ? '待处理' : status
 export const RELEASE: Record<ReleaseStatus, Tone> = {
   准备中: 'accent', 待批准: 'warn', 部署中: 'accent', 观察中: 'accent', 已上线: 'ok', 已取代: 'neutral', 退回中: 'accent', 已回退: 'warn', 已取消: 'neutral',
   准备失败: 'bad', 部署失败: 'bad', 退回失败: 'bad',
@@ -280,14 +262,9 @@ export interface Release {
   /** 以下由真实后台提供 */
   missing?: string[]; services?: string[]; images?: Record<string, string>; note?: string; runs?: string[]
   before?: string[]; autoRollback?: boolean; avoid?: string[]
-  /** 由谁批准。包含数据库迁移时一律由用户批准 */
-  approver?: 'user' | 'agent'; migrations?: string[]; auto?: boolean; by?: string
+  migrations?: string[]; auto?: boolean; by?: string
 }
-/** 可以由用户批准。真实后台准备完成后是“待批准”，示例数据按门禁计算 */
-export const canApprove = (r: Release, tasks: Task[], releases: Release[]) =>
-  r.status === '待批准' || (r.status === '准备中' && !r.missing && !missingForRelease(r, tasks, releases).length)
-
-/** 部署门禁。生产环境通过后仍须用户批准。 */
+/** 示例发布的检查缺项。 */
 export function missingForRelease(r: Release, tasks: Task[], releases: Release[]): string[] {
   const missing: string[] = []
   if (!r.tasks.length) missing.push('没有包含任何任务')
@@ -309,19 +286,6 @@ export function missingForRelease(r: Release, tasks: Task[], releases: Release[]
 /** 任务有没有上线到生产环境 */
 export function liveIn(task: Task, releases: Release[], environments: Environment[]): Release | undefined {
   return releases.find((r) => r.tasks.includes(task.id) && (r.status === '已上线' || r.status === '观察中' || r.status === '已取代') && environments.some((e) => e.id === r.env && e.production))
-}
-
-/** 等用户处理的事：待答问题、可以验收的任务、可以合入主线的主题、可以批准的部署、待确认信任的项目、需要核实的 Worker。 */
-export function inbox(s: { decisions: Decision[]; tasks: Task[]; projects: Project[]; releases: Release[]; milestones?: Milestone[] }) {
-  return {
-    questions: s.decisions.filter((d) => !d.answer),
-    acceptable: s.tasks.filter((t) => t.status === 'accept' && !missingForClose(t).length),
-    mergeable: (s.milestones ?? []).filter((m) => m.integration?.status === '待合入'),
-    deployable: s.releases.filter((r) => r.approver !== 'agent' && canApprove(r, s.tasks, s.releases)),
-    failed: s.releases.filter((r) => r.status === '部署失败' || r.status === '退回失败'),
-    untrusted: s.projects.filter((p) => !p.trusted),
-    lost: s.tasks.flatMap((task) => task.dispatches.filter((d) => d.state === 'lost').map((d) => ({ ...d, task }))),
-  }
 }
 
 export const day = (t: number) => new Date(t).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })

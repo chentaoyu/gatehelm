@@ -1,21 +1,26 @@
 import { CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, LoadingOutlined, MinusCircleOutlined, PauseCircleOutlined } from '@ant-design/icons'
 import { Link, useParams } from '@tanstack/react-router'
-import { Alert, App, Button, Card, Image, Result, Table } from 'antd'
+import { Alert, Button, Card, Image, Result, Table } from 'antd'
 import { useEffect, useRef, useState } from 'react'
+import { stripAnsi } from '../ansi'
 import { clock, day } from '../model'
-import { send } from '../live'
-import { RUN, bytes, missingForVerify, receipt, type Artifact, type Run, type StepState } from '../pipeline'
-import { Mark, SourceTag, useAct } from '../parts'
-import { live, store, useScoped, useStore } from '../store'
+import { readRunStatus } from '../live'
+import { RUN, bytes, missingForVerify, queueLabel, receipt, type Artifact, type Run, type StepState } from '../pipeline'
+import { Mark, SourceTag } from '../parts'
+import { live, useScoped, useStore } from '../store'
 
 export const icon: Record<StepState, React.ReactNode> = {
   pass: <CheckCircleFilled style={{ color: 'var(--ok)' }} />, fail: <CloseCircleFilled style={{ color: 'var(--bad)' }} />,
   running: <LoadingOutlined style={{ color: 'var(--accent)' }} />, waiting: <PauseCircleOutlined style={{ color: 'var(--warn)' }} />,
   pending: <ClockCircleOutlined className="muted" />, skipped: <MinusCircleOutlined className="muted" />,
 }
-export const word: Record<StepState, string> = { pass: '通过', fail: '失败', running: '运行中', waiting: '等你批准', pending: '未开始', skipped: '已跳过' }
+export const word: Record<StepState, string> = { pass: '通过', fail: '失败', running: '运行中', waiting: '等待主会话处理', pending: '未开始', skipped: '已跳过' }
 const total = (r: Run) => r.artifacts.reduce((a, x) => a + x.bytes, 0)
 const tests = (r: Run) => (r.tests ? `${r.tests.passed}/${r.tests.total} 通过${r.tests.failed ? `，${r.tests.failed} 失败` : ''}` : '—')
+
+function RunStatusMark({ run }: { run: Run }) {
+  return <Mark tone={run.queue ? 'neutral' : RUN[run.status]}>{run.queue ? queueLabel(run.queue) : run.status === '等待批准' ? '等待主会话处理' : run.status}</Mark>
+}
 
 export function Runs() {
   const { runs } = useScoped()
@@ -23,7 +28,7 @@ export function Runs() {
     <Card size="small" title={`流水线（${runs.length}）`}>
       <Table<Run> rowKey="id" size="small" pagination={{ pageSize: 20, hideOnSinglePage: true }} scroll={{ x: 820 }} dataSource={runs} locale={{ emptyText: '还没有运行过流水线' }} columns={[
         { title: '编号', width: 90, render: (_, r) => <Link to="/runs/$id" params={{ id: r.id }}>{r.id}</Link> },
-        { title: '状态', width: 100, render: (_, r) => <Mark tone={RUN[r.status]}>{r.status}</Mark> },
+        { title: '状态', width: 100, render: (_, r) => <RunStatusMark run={r} /> },
         { title: '类型', width: 110, render: (_, r) => (r.trial ? `${r.kind}（试跑）` : r.kind) },
         { title: '对象', render: (_, r) => (r.task ? <Link to="/task/$id" params={{ id: r.task }}>{r.task}</Link> : <Link to="/releases">{r.release}</Link>) },
         { title: '提交', width: 100, render: (_, r) => <span className="mono">{r.commit}</span> },
@@ -43,11 +48,16 @@ function Preview({ a }: { a: Artifact }) {
 
 const SHOW = 200_000
 export function TextFile({ a }: { a: Artifact }) {
-  const [text, setText] = useState(a.text)
+  const [text, setText] = useState(() => (a.text === undefined ? undefined : stripAnsi(a.text) || '（没有输出）'))
   useEffect(() => {
-    if (a.text !== undefined || !a.url) return
+    if (a.text !== undefined) { setText(stripAnsi(a.text) || '（没有输出）'); return }
+    if (!a.url) return
     let gone = false
-    fetch(a.url).then((r) => (r.ok ? r.text() : Promise.reject(new Error()))).then((t) => { if (!gone) setText(t.length > SHOW ? `只显示最后一部分，完整内容请点“打开原文件”\n…\n${t.slice(-SHOW)}` : t || '（没有输出）') }).catch(() => { if (!gone) setText('读取失败，文件可能已到期清理') })
+    fetch(a.url).then((r) => (r.ok ? r.text() : Promise.reject(new Error()))).then((t) => {
+      if (gone) return
+      const clean = stripAnsi(t)
+      setText(clean.length > SHOW ? `只显示最后一部分，完整内容请点“打开原文件”\n…\n${clean.slice(-SHOW)}` : clean || '（没有输出）')
+    }).catch(() => { if (!gone) setText('读取失败，文件可能已到期清理') })
     return () => { gone = true }
   }, [a])
   return <pre className="log" tabIndex={0} aria-label={a.name}>{text ?? '正在读取…'}</pre>
@@ -68,12 +78,21 @@ export function LiveLog({ id, step }: { id: string; step?: number }) {
   useEffect(() => { if (follow.current && box.current) box.current.scrollTop = box.current.scrollHeight }, [log])
   return (
     <Card size="small" title={`实时日志${log?.step ? ` · ${log.step}` : ''}`} extra={<span className="muted">{log ? `${bytes(log.bytes)}，显示末尾` : ''}</span>}>
-      <pre ref={box} className="log" tabIndex={0} aria-label="实时日志" onScroll={(e) => { const x = e.currentTarget; follow.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40 }}>{log?.text || '还没有输出'}</pre>
+      <pre ref={box} className="log" tabIndex={0} aria-label="实时日志" onScroll={(e) => { const x = e.currentTarget; follow.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40 }}>{stripAnsi(log?.text ?? '') || '还没有输出'}</pre>
     </Card>
   )
 }
 
 export const took = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒` : `${s} 秒`)
+
+function QueueNotice({ since }: { since: number }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  return <Alert type="info" showIcon title="前面的测试结束后自动开始" description={`已排队 ${took(Math.max(0, Math.floor((now - since) / 1000)))}`} />
+}
 
 /** 真实后台时显示 Agent 实际收到的回执，示例数据时在本地生成 */
 function useReceipt(run?: Run) {
@@ -82,7 +101,7 @@ function useReceipt(run?: Run) {
   useEffect(() => {
     if (!run || !live) return
     let gone = false
-    send('run_status', { run: run.id }).then((r) => { if (!gone) setText(JSON.stringify(r)) }).catch(() => { if (!gone) setText('读取失败') })
+    readRunStatus(run.id).then((r) => { if (!gone) setText(JSON.stringify(r)) }).catch(() => { if (!gone) setText('读取失败') })
     return () => { gone = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key])
@@ -121,7 +140,7 @@ export function RunPage() {
     <div className="stack">
       <div>
         <Link to="/runs">← 流水线</Link>
-        <div className="between" style={{ marginTop: 8, justifyContent: 'flex-start' }}><h1 className="h1">{run.id} · {run.kind}</h1><Mark tone={RUN[run.status]}>{run.status}</Mark>{run.trial && <Mark tone="neutral">试跑，不能用来关闭任务</Mark>}</div>
+        <div className="between" style={{ marginTop: 8, justifyContent: 'flex-start' }}><h1 className="h1">{run.id} · {run.kind}</h1><RunStatusMark run={run} />{run.trial && <Mark tone="neutral">试跑，不能用来关闭任务</Mark>}</div>
         <div className="meta" style={{ marginTop: 8 }}>
           {run.task ? <Link to="/task/$id" params={{ id: run.task }}>{run.task}</Link> : <Link to="/releases">{run.release}</Link>}
           <span className="mono">{run.commit}</span><span>{run.trigger} 启动</span><span>{day(run.startedAt)} {clock(run.startedAt)}</span><span>测试 {tests(run)}</span>
@@ -129,10 +148,11 @@ export function RunPage() {
       </div>
       {run.failures?.map((f) => <Alert key={f.name} type="error" showIcon title={`失败：${f.name}`} description={f.message} />)}
       {!!run.moreFailures && <div className="muted">另有 {run.moreFailures} 项失败，见测试报告</div>}
-      {run.status === '等待批准' && <Alert type="warning" showIcon title="前面的步骤已通过，等你批准后部署到生产" action={<Link to="/releases">去批准</Link>} />}
+      {run.status === '等待批准' && <Alert type="warning" showIcon title="部署尚未开始，由主会话处理" action={<Link to="/releases">查看发布</Link>} />}
+      {run.queue && <QueueNotice since={run.queue.since} />}
       <div className="split">
         <div className="stack">
-          {live && run.status === '运行中' && <LiveLog id={run.id} />}
+          {live && run.status === '运行中' && !run.queue && <LiveLog id={run.id} />}
           <Card size="small" title={`运行结果（${run.artifacts.length} 份，${bytes(total(run))}）`}>
             {shown ? <div className="stack" style={{ gap: 12 }}>
               <div className="between" style={{ justifyContent: 'flex-start' }}>
@@ -157,23 +177,17 @@ export function RunPage() {
 
 /** 任务详情里的流水线卡片 */
 export function TaskRuns({ id }: { id: string }) {
-  const { runs, tasks, connected } = useStore()
-  const { message } = App.useApp()
-  const act = useAct()
+  const { runs, tasks } = useStore()
   const task = tasks.find((t) => t.id === id)!
   const own = runs.filter((r) => r.task === id)
   const missing = missingForVerify(task)
   const active = task.status === 'running' || task.status === 'review' || task.status === 'accept'
   return (
-    <Card size="small" title="验证流水线" extra={active && <Button size="small" disabled={!connected || missing.length > 0} onClick={() => act(async () => {
-      const r = await store.verify(id)
-      if (r.reused) message.info(`提交没有变化，复用 ${r.run}`)
-      else if (r.run) message.success(`已启动 ${r.run}`)
-    })}>运行测试</Button>}>
+    <Card size="small" title="验证流水线">
       <div className="stack" style={{ gap: 8 }}>
         {task.testReview && <div><span className="muted">测试代码：</span>{task.testReview.reviewedHash === task.testReview.currentHash ? `${task.testReview.by} 已查验` : `${task.testReview.by} 查验后又有改动`}</div>}
         {active && missing.map((m) => <div key={m} className="muted">还不能运行：{m}</div>)}
-        {own.length ? <ul className="rows">{own.map((r) => <li key={r.id}><div className="between"><span><Link to="/runs/$id" params={{ id: r.id }}>{r.id}</Link> <span className="mono muted">{r.commit}</span> {tests(r)}</span><Mark tone={RUN[r.status]}>{r.status}</Mark></div></li>)}</ul> : <div className="empty">还没有运行过</div>}
+        {own.length ? <ul className="rows">{own.map((r) => <li key={r.id}><div className="between"><span><Link to="/runs/$id" params={{ id: r.id }}>{r.id}</Link> <span className="mono muted">{r.commit}</span> {tests(r)}</span><RunStatusMark run={r} /></div></li>)}</ul> : <div className="empty">还没有运行过</div>}
       </div>
     </Card>
   )

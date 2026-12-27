@@ -11,13 +11,29 @@ from typing import Literal
 from sqlalchemy import select
 
 from . import git as g
+from . import limits, test_admission
 from .config import DATA, PROJECTS, Refused, digest, scope_matches
-from .core import LABEL, PENDING, Actor, command, current_tests, dispatches, get, number, trusted_config
-from .db import Artifact, Dispatch, Project, Run, Task, log, now, read, tx
+from .core import (
+    LABEL,
+    PENDING,
+    Actor,
+    command,
+    current_tests,
+    dispatches,
+    get,
+    number,
+    require_active,
+    task_admin,
+    trusted_config,
+)
+from .db import Artifact, Dispatch, Event, Project, Run, Task, log, now, read, tx
 
 # Worker 能做的事。令牌只对一次派工有效，结束后失效
 COMMON = {"show", "progress", "test", "run_status", "excerpt", "ask"}
 ALLOWED = {"实现": COMMON | {"submit"}, "返修": COMMON | {"submit"}, "审查": COMMON | {"review"}}
+
+
+STARTING = "正在启动"
 
 
 def folder(n: int) -> Path:
@@ -35,7 +51,7 @@ def check_worker(actor: Actor, name: str, args: dict) -> None:
     with read() as s:
         d = s.get(Dispatch, actor.dispatch)
         if name not in ALLOWED[d.kind]:
-            raise Refused(f"{d.kind} Worker 不能执行这个操作", next="需要时用 ap ask 交给用户决定")
+            raise Refused(f"{d.kind} Worker 不能执行这个操作", next="需要时用 ap ask 交给主会话决定")
         task = args.get("task")
         if name == "run_status":
             task = get(s, Run, number(str(args.get("run")), "RUN"), "运行").task
@@ -69,12 +85,20 @@ def match_rules(cfg: dict, scope: list[str]) -> tuple[list[str], list[str]]:
 
 
 def brief(s, d: Dispatch, t: Task) -> str:
-    """任务书。只写目标、边界和命令，内容由 Worker 自己到文件里读。"""
+    """任务书。只写目标、边界、裁决和命令，内容由 Worker 自己到文件里读。"""
+    from .lease import rulings  # lease 经 routing 间接依赖本模块
+
     cfg = trusted_config(s.get(Project, t.project))
     ap = shlex.quote(str(folder(d.n) / "ap"))
+    text_file = lambda name: shlex.quote(str(folder(d.n) / name))  # noqa: E731
+    how = f"正文先写进文件再传入，反引号、引号和换行都会原样保存；文件名写 `-` 则从标准输入读取。文件放在工作目录之外，例如 `{folder(d.n)}` 目录里"
+    decided = rulings(s, t.id)
+    summary = (t.delivery or {}).get("summary") or ""
+    fence = "`" * max(3, 1 + max(map(len, re.findall("`+", summary)), default=0))  # 比正文里的反引号都长，正文不能冒充任务书的其他章节
     tests = str(PROJECTS / t.project / "tests") if cfg["tests"] == "platform" else "项目内：" + "、".join(cfg["test_files"])
     extra_reads, rule_notes = match_rules(cfg, t.scope)
     read_list = list(dict.fromkeys([*(cfg.get("instructions") or []), *extra_reads]))
+    revisions = list(s.scalars(select(Event.text).where(Event.task == t.id, Event.category == "要求修订").order_by(Event.seq))) if d.kind == "审查" else []
     lines = [
         f"# {t.id} {t.title}（{d.kind}，D-{d.n}）", "",
         f"工作目录：{g.worktree(t.id)}", f"测试代码：{tests}",
@@ -82,24 +106,33 @@ def brief(s, d: Dispatch, t: Task) -> str:
         "", f"目标：{t.goal}", f"不做：{t.non_goals}", f"允许修改：{'、'.join(t.scope)}", "",
         *([] if not rule_notes else ["## 范围规范", *[f"- {n}" for n in rule_notes], ""]),
         "验收标准：", *[f"{i}. {c['text']}" for i, c in enumerate(t.criteria, 1)], "",
+        *([] if not revisions else ["## 要求修订（按时间先后）", "", *revisions, ""]),
+        *([] if not decided else ["## 主会话裁决", "", "按时间先后排列。", "", *[f"{i}. {x}" for i, x in enumerate(decided, 1)], ""]),
+        *([] if d.kind != "审查" or not summary else ["## 交付说明", "", "实现者自述，须核实，不是裁决。", "", fence, summary, fence, ""]),
         *([] if not t.findings else ["之前提出的问题：", *[f"{i}. {f['text']}{'（已处理）' if f.get('resolution') else ''}" for i, f in enumerate(t.findings, 1)], ""]),
         "## 平台命令", "", f"只用这个命令，它带有你的身份：`{ap}`",
         f"- 报告进展：`{ap} note {t.id} '正在…'`",
         f"- 试跑测试：先 `git commit` 再运行 `{ap} test {t.id} --trial --wait`（流水线只测试已提交的 HEAD）。不要自己跑全量测试",
         f"- 看日志片段：`{ap} excerpt A-编号 --grep 关键字`。不要读取截图、录像和完整日志",
-        f"- 需要用户决定：`{ap} ask {t.id} '问题' --option 甲 --option 乙`", "", "## 交付", "",
+        f"- 需要主会话决定：`{ap} ask {t.id} '问题' --option 甲 --option 乙`", "", "## 交付", "",
     ]
     if d.kind == "审查":
         lines += [
             "你是独立审查者。**不要修改任何文件，也不要提交代码。**",
-            "实际阅读测试代码和被测代码后判断：每条验收标准是否都有测试；断言能否在功能坏掉时失败；有没有跳过、恒真或依赖外网的测试；边界和错误情况是否遗漏了重要的。",
-            "只把会让测试失去作用、或让验收标准不成立的问题列为需要返修，次要建议写在 --note 里。", "",
-            f"- 通过：`{ap} review {t.id} --verdict pass --note '依据，写明看了哪些文件'`",
+            "核对实现、临时验证及反向验证。功能不符合验收标准、原有测试失效或清单外新增用例须返修。缺少测试只写建议，不作为返修理由。",
+            "逐项核对主会话交付的清单和代码，人工检查动态写法、旧用例内的新场景、改名、移动、合并、删除及数据替换。",
+            *[f"交付清单：{json.dumps(row, ensure_ascii=False)}" for row in (t.delivery or {}).get("testCases", [])],
+            *(t.delivery or {}).get("testWarnings", []),
+            f"{how}。工作目录里有新文件时，审查会被拒绝登记。", "",
+            f"- 通过：`{ap} review {t.id} --verdict pass --note-file {text_file('note.md')}`，写明依据和看了哪些文件，最多 {limits.REVIEW_NOTE} 字",
             *(["  先逐条核实“之前提出的问题”，确认已处理的加 `--resolved 序号`（可写多次）。没处理的不能通过"] if any(not f.get("resolution") for f in t.findings) else []),
-            f"- 需要返修：`{ap} review {t.id} --verdict changes --finding '文件:行号 问题和后果'`，可写多条",
+            f"- 需要返修：`{ap} review {t.id} --verdict changes --finding-file {text_file('finding-1.md')}`，写明文件、行号、问题和后果；一个文件是一条，可写多次，每条最多 {limits.FINDING} 字",
         ]
     else:
-        lines += ["在工作目录里完成修改并提交（不要推送），测试代码一起写好，试跑通过后：", f"`{ap} submit {t.id} --summary '改了什么'`"]
+        lines += ["不增加测试用例，包括新函数、测试块、参数组、子测试数据及旧用例里的新场景。只有主会话能设计和写入新用例，交付时附清单，由另一家模型审查。",
+                  "用工作目录外的临时脚本验证，必须有反向验证。交付说明列出命令、结果和建议长期保留的检查，旧断言不适用时写明哪一条及原因。",
+                  "在工作目录里完成修改并提交（不要推送），试跑通过后：", f"`{ap} submit {t.id} --summary-file {text_file('summary.md')}`", "",
+                  f"交付说明写明改了什么，最多 {limits.SUMMARY} 字。{how}，不要提交进仓库。"]
     return "\n".join([*lines, "", "登记成功后，再按 Orca 的要求报告完成。报告只写结论，不要粘贴日志。"]) + "\n"
 
 
@@ -112,10 +145,12 @@ def prepare_worker(actor: Actor, dispatch: str, quota_waived: str | None = None)
         t = get(s, Task, d.task, "任务")
         if d.state != "running" or d.ref:
             raise Refused("这次派工已经启动或结束")
-        if quota_waived:
-            log(s, t.project, f"D-{d.n} 未做额度检查，转述用户同意（“{quota_waived[:200]}”）", task=t.id, source=actor.source, actor=actor.label)
+        if quota_waived is not None:
+            if not quota_waived.strip():
+                raise Refused("跳过额度检查须写明原因")
+            log(s, t.project, f"D-{d.n} 未做额度检查，原因：{quota_waived.strip()[:200]}", task=t.id, source=actor.source, actor=actor.label)
         token = secrets.token_urlsafe(32)
-        d.token_hash, d.action = digest(token.encode()), "正在启动"
+        d.token_hash, d.action = digest(token.encode()), STARTING
         home = folder(d.n)
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
         (home / "token").touch(mode=0o600)
@@ -183,20 +218,23 @@ def dispatch_review(actor: Actor, task: str, tool: str, model: str = "未提供"
     """派出独立审查者。"""
     from .routing import pool_of, validate_model_guard
 
-    with tx() as s:
+    with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
         if t.status not in ("review", "accept"):
             raise Refused(f"任务是“{LABEL[t.status]}”，交付后才能审查")
         ds = dispatches(s, task)
         old = next((d for d in ds if d.kind == "审查" and d.state == "running"), None)
         if old:
+            if old.n <= task_admin.evidence_floor(s, task)[0]:
+                raise Refused(f"审查 D-{old.n} 派出后要求已修订，请核实旧审查是否结束", next=f"ap worker D-{old.n}")
             return {"task": task, "dispatch": f"D-{old.n}", "existing": True}
         validate_model_guard(None if model in ("", "默认", "未提供") else model, t.risk, s)
-        if t.risk == "high" and family in {d.family for d in ds if d.kind != "审查"}:
-            raise Refused("高风险任务须由不同模型家族审查", [f"实现者使用 {family}"])
+        family = family or model_family(tool.lower(), model)
+        test_admission.check_family(t, ds, family)
+        require_active(s.get(Project, t.project))
         trusted_config(s.get(Project, t.project))
         eff_pool = pool or pool_of(tool.lower(), "" if model in ("默认", "未提供") else model)
-        d = Dispatch(task=task, kind="审查", tool=tool, model=model, family=family or tool.lower(),
+        d = Dispatch(task=task, kind="审查", tool=tool, model=model, family=family,
                      pool=eff_pool, effort=effort or None, role=role or "qa", route_reason=route_reason[:300] if route_reason else None,
                      state="running", action="准备审查", started_at=now(), last_beat=now(), tests_hash=current_tests(s, t))
         s.add(d)
@@ -274,13 +312,16 @@ def quota_problem(agent: str, model: str) -> tuple[str, list[str]] | None:
 def launch(info: dict, agent: str, model: str | None, effort: str | None) -> tuple[str, str | None, str]:
     """调用 Orca 启动。返回 (结果, Orca 派工编号, 说明)。"""
     home = Path(info["brief"]).parent
-    code, repos = orca("repo", "list")
-    if code:
-        return "failed", None, f"Orca 不可用：{find(repos, 'message') or ''}"
-    if info["repo"] not in {r.get("path") for r in (repos.get("result") or {}).get("repos", [])}:
-        code, added = orca("repo", "add", "--path", info["repo"])
+    try:
+        code, repos = orca("repo", "list")
         if code:
-            return "failed", None, f"无法在 Orca 登记项目副本：{find(added, 'message') or ''}"
+            return "failed", None, f"Orca 不可用：{find(repos, 'message') or ''}"
+        if info["repo"] not in {r.get("path") for r in (repos.get("result") or {}).get("repos", [])}:
+            code, added = orca("repo", "add", "--path", info["repo"])
+            if code:
+                return "failed", None, f"无法在 Orca 登记项目副本：{find(added, 'message') or ''}"
+    except (OSError, subprocess.TimeoutExpired) as e:  # 还没有让 Orca 启动 Worker
+        return "failed", None, f"Orca 不可用：{type(e).__name__}"
     extra = [*(["--model", model] if model else []), *(["--effort", effort] if model and effort else [])]
     try:
         code, r = orca("orchestration", "worker-start", "--spec-file", info["brief"], "--task-title", info["title"], "--worktree", f"path:{info['path']}",

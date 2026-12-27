@@ -2,9 +2,9 @@ import { Link } from '@tanstack/react-router'
 import { Button, Card, Input, Select, Statistic, Table } from 'antd'
 import { useState } from 'react'
 import { selfChecks } from '../data'
-import { RISK, SOURCE, clock, day, missingForClose, tokens, type Category, type Dispatch, type ModelEntry, type PoolEffectiveModels, type PoolPolicy, type ScorecardRow, type Source, type Task } from '../model'
-import { Feed, Mark, StatusTag, useAct } from '../parts'
-import { live, store, useScoped } from '../store'
+import { RISK, SOURCE, clock, day, missingForClose, tokens, type Category, type Dispatch, type ModelEntry, type PoolEffectiveModels, type PoolPolicy, type Scorecard, type ScorecardRow, type Source, type Task } from '../model'
+import { Feed, Mark, StatusTag } from '../parts'
+import { live, useScoped } from '../store'
 
 const mark = { pass: ['通过', 'ok'], warn: ['提醒', 'warn'], block: ['阻塞', 'bad'] } as const
 const POOL_NAME: Record<string, string> = {
@@ -15,9 +15,7 @@ const POOL_NAME: Record<string, string> = {
 }
 
 export function Session() {
-  const { projects, events, decisions, leases, checkpoints, doctorChecks, connected } = useScoped()
-  const act = useAct()
-  const answered = decisions.filter((d) => d.answer)
+  const { projects, events, decisions, leases, checkpoints, doctorChecks } = useScoped()
   const checks = live ? (doctorChecks ?? []) : selfChecks
   const leaseByProject = new Map((leases ?? []).map((l) => [l.project, l]))
   return (
@@ -44,7 +42,7 @@ export function Session() {
                 {c.notes && <div className="muted">备注：{c.notes}</div>}
               </li>
             ))}</ul>
-          ) : <div className="empty">还没有主会话检查点（用 ap checkpoint 落库）</div>}
+          ) : <div className="empty">还没有主会话检查点</div>}
         </Card>
         <Card size="small" title="管理日志"><Feed events={events.filter((e) => e.category === '管理')} /></Card>
       </div>
@@ -56,7 +54,6 @@ export function Session() {
               <li key={p.id}>
                 <div className="between">
                   <strong>{p.name}</strong>
-                  {l && <Button size="small" disabled={!connected} onClick={() => act(() => store.releaseLease(p.id), '已释放主控租约')}>释放租约</Button>}
                 </div>
                 <div className="muted">{p.controller ?? '空闲（无活跃租约）'}</div>
                 {l && <div className="muted">到期 {clock(l.expiresAt)} · 最近活跃 {clock(l.lastSeenAt)}</div>}
@@ -65,7 +62,14 @@ export function Session() {
             )
           })}</ul>
         </Card>
-        <Card size="small" title="你做过的决定">{answered.length ? <ul className="rows">{answered.map((d) => <li key={d.id}><div>{d.question}</div><div className="muted">{d.answer}</div></li>)}</ul> : <div className="empty">还没有记录</div>}</Card>
+        <Card size="small" title="决策记录">{decisions.length ? <ul className="rows">
+          {decisions.map((d) => <li key={d.id}>
+            {d.task && <Link to="/task/$id" params={{ id: d.task }}>{d.task}</Link>}
+            <div>{d.question}</div>
+            <div className="muted">{d.why}</div>
+            <div>{d.answer ?? '由主会话处理'}</div>
+          </li>)}
+        </ul> : <div className="empty">还没有记录</div>}</Card>
       </aside>
     </div>
   )
@@ -73,8 +77,7 @@ export function Session() {
 
 type Row = Dispatch & { task: Task }
 export function Workers() {
-  const { tasks, poolPolicies, models, connected } = useScoped()
-  const act = useAct()
+  const { tasks, poolPolicies, models } = useScoped()
   const [showAllModels, setShowAllModels] = useState(false)
   const rows: Row[] = tasks.flatMap((task) => task.dispatches.map((d) => ({ ...d, task })))
   const order = { lost: 0, running: 1, finished: 2 }
@@ -90,14 +93,6 @@ export function Workers() {
             { title: '当前剩余', width: 90, align: 'right', render: (_, p) => (p.minRemaining != null ? `${p.minRemaining}%` : '—') },
             { title: '窗口策略', width: 100, render: (_, p) => (p.windowPolicy === 'weekly_only' ? '仅看本周' : '全部窗口') },
             { title: '说明', render: (_, p) => <span className="muted">{p.reason ?? '正常可派工'}</span> },
-            {
-              title: '操作', width: 100, align: 'right',
-              render: (_, p) => (
-                <Button size="small" disabled={!connected} onClick={() => act(() => store.togglePoolPause(p.pool, p.paused), p.paused ? `已恢复 ${p.pool}` : `已暂停 ${p.pool}`)}>
-                  {p.paused ? '恢复池' : '暂停池'}
-                </Button>
-              ),
-            },
           ]} />
         </Card>
       )}
@@ -108,7 +103,6 @@ export function Workers() {
           extra={(
             <span className="between">
               <Button size="small" onClick={() => setShowAllModels((v) => !v)}>{showAllModels ? '收起明细' : `查看全部（${models.count}）`}</Button>
-              <Button size="small" disabled={!connected} onClick={() => act(() => store.refreshModels(), '模型库已刷新')}>刷新模型库</Button>
             </span>
           )}
         >
@@ -125,14 +119,6 @@ export function Workers() {
                 { title: '模型 ID', dataIndex: 'model', render: (v: string) => <span className="mono">{v}</span> },
                 { title: '名称', dataIndex: 'label', width: 160 },
                 { title: '属性', width: 110, render: (_, m) => <span className="marks">{m.disabled && <Mark tone="bad">已禁用</Mark>}{m.small && <Mark tone="neutral">轻量</Mark>}{!m.disabled && !m.small && <Mark tone="ok">可用</Mark>}</span> },
-                {
-                  title: '操作', width: 90, align: 'right',
-                  render: (_, m) => (
-                    <Button size="small" disabled={!connected} onClick={() => act(() => store.toggleModelDisabled(m.model, !m.disabled, m.agent), m.disabled ? `已启用 ${m.model}` : `已禁用 ${m.model}`)}>
-                      {m.disabled ? '启用' : '禁用'}
-                    </Button>
-                  ),
-                },
               ]} />
             </div>
           )}
@@ -178,6 +164,39 @@ export function Logs() {
   )
 }
 
+function CoordinatorUsage({ scorecard }: { scorecard: Scorecard }) {
+  const c = scorecard.coordinator
+  const known = c?.calls != null
+  const format = (value: number | null) => value == null ? '未知' : value.toLocaleString('zh-CN')
+  const share = c?.netShare == null ? '未知' : c.netShare.toLocaleString('zh-CN', { style: 'percent', maximumFractionDigits: 2 })
+  return (
+    <Card size="small" title="主会话用量" style={{ overflowWrap: 'anywhere' }}>
+      <section className="stack" aria-label="主会话用量" style={{ gap: 10 }}>
+        <div className="meta">
+          <span>{scorecard.project ?? '全部项目'} · {scorecard.sinceDays ? `近 ${scorecard.sinceDays} 天` : '全部时间'}</span>
+          <span>净用量为新输入和输出之和，占比按主会话与 Worker 的已知净用量计算。</span>
+        </div>
+        {known && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 155px), 1fr))', gap: 12 }}>
+            <Statistic title="净用量（Token）" value={format(c.netTokens)} />
+            <Statistic title="占已知净用量" value={share} />
+            <Statistic title="缓存读取（Token）" value={format(c.cachedTokens)} />
+            <Statistic title="调用次数" value={format(c.calls)} />
+            <Statistic title="平均每次上下文（Token）" value={format(c.avgContext)} />
+          </div>
+        )}
+        {known && c.netShare == null && <span>已知净用量合计为零，占比未知。</span>}
+        {(!known || c.unknownSessions > 0 || c.reason) && (
+          <div>
+            <Mark tone="warn">{c?.unknownSessions ? `${c.unknownSessions} 个会话用量未知` : '用量未知'}</Mark>{' '}
+            {c?.reason || '后台未提供主会话用量记录'}
+          </div>
+        )}
+      </section>
+    </Card>
+  )
+}
+
 export function Review() {
   const { tasks, scorecard } = useScoped()
   const closed = tasks.filter((t) => t.status === 'done' || t.status === 'archived')
@@ -211,6 +230,7 @@ export function Review() {
           </Card>
         )}
       </div>
+      {scorecard && <CoordinatorUsage scorecard={scorecard} />}
       {scorecard && (
         <Card size="small" title="模型绩效与净 Token 成本矩阵（ap scorecard）">
           <Table<ScorecardRow> rowKey={(r) => `${r.model}-${r.pool}-${r.kind}-${r.risk}`} size="small" pagination={false} scroll={{ x: 960 }} dataSource={scorecard.rows} locale={{ emptyText: '还没有派工绩效数据' }} columns={[

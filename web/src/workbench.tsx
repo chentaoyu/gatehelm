@@ -1,11 +1,11 @@
 import { CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, CloseOutlined, ExpandOutlined, SearchOutlined } from '@ant-design/icons'
-import { Link, useNavigate } from '@tanstack/react-router'
-import { Alert, App, Button, Descriptions, Drawer, Input, Modal, Tabs } from 'antd'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { Alert, Button, Checkbox, Descriptions, Drawer, Input, Modal, Select, Tabs } from 'antd'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { STATUS, isClosed, liveIn, missingForClose, missingForDispatch, tokens, usageText } from './model'
+import { RISK, STATUS, deployLabel, isClosed, liveIn, missingForClose, missingForDispatch, tokens, topicStatuses, releaseLabel, usageText } from './model'
 import { checkUpdate, openSite } from './pages/setup'
-import { Feed, Mark, ReturnModal, RiskTag, StatusTag, useAct } from './parts'
-import { live, store, useScoped, useStore } from './store'
+import { Feed, Mark, RiskTag, StatusTag, TaskOwner } from './parts'
+import { useScoped, useStore } from './store'
 
 const icon = {
   pass: <CheckCircleFilled style={{ color: 'var(--ok)' }} />,
@@ -16,10 +16,7 @@ const word = { pass: '通过', fail: '未通过', pending: '待验证' }
 
 /** 保上下文任务检视面板正文：可嵌入 /topics 右侧分屏，也可挂在 /flow 抽屉里 */
 export function TaskInspectorBody({ taskId, onClose }: { taskId: string; onClose?: () => void }) {
-  const { tasks, events, connected, projects, milestones, releases, environments } = useStore()
-  const act = useAct()
-  const { message } = App.useApp()
-  const [returning, setReturning] = useState(false)
+  const { tasks, events, projects, milestones, releases, environments } = useStore()
   const task = tasks.find((t) => t.id === taskId)
   if (!task) return <div className="empty">未找到任务 {taskId}</div>
 
@@ -28,19 +25,7 @@ export function TaskInspectorBody({ taskId, onClose }: { taskId: string; onClose
   const deployed = liveIn(task, releases, environments)
   const project = projects.find((p) => p.id === task.project)
   const blockers = task.status === 'ready' ? missingForDispatch(task, tasks, project) : []
-  const canReturn = task.status === 'accept' || task.status === 'review'
   const taskEvents = events.filter((e) => e.task === task.id)
-
-  const dispatch = () => act(async () => {
-    const left = await store.dispatch(task.id)
-    if (left.length) message.warning('还不能派工')
-    else message.success('已派工')
-  })
-  const close = () => act(async () => {
-    const left = await store.close(task.id)
-    if (left.length) message.warning(`还缺 ${left.length} 项，不能关闭`)
-    else message.success('任务已关闭')
-  })
 
   return (
     <div className="wb-insp-inner">
@@ -63,10 +48,7 @@ export function TaskInspectorBody({ taskId, onClose }: { taskId: string; onClose
       </div>
 
       <div className="between" style={{ justifyContent: 'flex-start' }}>
-        {task.status === 'ready' && <Button size="small" type="primary" disabled={!connected || blockers.length > 0} onClick={dispatch}>批准派工</Button>}
-        {canReturn && <Button size="small" disabled={!connected} onClick={() => setReturning(true)}>退回返修</Button>}
-        {task.status === 'accept' && <Button size="small" type="primary" disabled={!connected} onClick={close}>验收并关闭</Button>}
-        {task.status === 'done' && <Button size="small" type="primary" disabled={!connected} onClick={() => act(() => store.archive(task.id), '已归档')}>归档</Button>}
+        <TaskOwner task={task} />
         <Link to="/task/$id" params={{ id: task.id }} className="muted" style={{ fontSize: 12 }}>查看完整详情 →</Link>
       </div>
 
@@ -74,7 +56,7 @@ export function TaskInspectorBody({ taskId, onClose }: { taskId: string; onClose
       {blockers.length > 0 && <Alert type="info" showIcon title="还不能派工" description={<ul className="missing">{blockers.map((m) => <li key={m}>{m}</li>)}</ul>} />}
       {task.status === 'accept' && (missing.length
         ? <Alert type="warning" showIcon title={`还缺 ${missing.length} 项，暂时不能关闭`} description={<ul className="missing">{missing.map((m) => <li key={m}>{m}</li>)}</ul>} />
-        : <Alert type="success" showIcon title="证据齐全，可以关闭" />)}
+        : <Alert type="success" showIcon title="验收证据齐全" />)}
 
       <Tabs
         size="small"
@@ -88,6 +70,7 @@ export function TaskInspectorBody({ taskId, onClose }: { taskId: string; onClose
                   { key: 'g', label: '目标', children: task.goal || '—' },
                   { key: 'n', label: '不做', children: task.nonGoals || '—' },
                   { key: 's', label: '范围', children: task.scope.length ? <span className="mono">{task.scope.join('、')}</span> : '未确定' },
+                  ...(task.dependsOn?.length ? [{ key: 'p', label: '依赖', children: <span className="mono">{task.dependsOn.map((id) => task.cancelledDependencies?.includes(id) ? id + '（依赖已取消）' : id).join('、')}</span> }] : []),
                   { key: 'd', label: '交付', children: task.delivery ? <span><span className="mono">{task.delivery.commit}</span> · {task.delivery.files} 文件 · {task.delivery.merged ? '已合入' : '未合入'}</span> : '尚未交付' },
                   { key: 'l', label: '上线', children: deployed ? <Link to="/releases"><span className="mono">{deployed.version}</span>（{deployed.id}）</Link> : '未上线' },
                   { key: 'r', label: '剩余风险', children: task.remainingRisk ?? '未填写' },
@@ -147,7 +130,6 @@ export function TaskInspectorBody({ taskId, onClose }: { taskId: string; onClose
           任务累计用量：{tokens(task.dispatches.reduce((a, d) => a + (d.tokens ?? 0), 0))}
         </div>
       )}
-      <ReturnModal id={returning ? task.id : undefined} onClose={() => setReturning(false)} />
     </div>
   )
 }
@@ -169,7 +151,6 @@ export function CommandPalette({ open, onClose, onToggleDark, onOpenInbox }: {
 }) {
   const { milestones, tasks, releases } = useScoped()
   const go = useNavigate()
-  const act = useAct()
   const [query, setQuery] = useState('')
   const [idx, setIdx] = useState(0)
   const inputRef = useRef<{ focus: () => void }>(null)
@@ -195,16 +176,15 @@ export function CommandPalette({ open, onClose, onToggleDark, onOpenInbox }: {
       { id: 'nav-review', group: '治理', title: '效能计分板与归档', subtitle: '/review', run: () => void go({ to: '/review' }) },
       { id: 'nav-logs', group: '治理', title: '全局审计日志', subtitle: '/logs', run: () => void go({ to: '/logs' }) },
       { id: 'nav-setup', group: '治理', title: '接入与环境', subtitle: '/setup', run: () => void go({ to: '/setup' }) },
-      { id: 'act-inbox', group: '快捷动作', title: '打开「等你处理」审批抽屉', run: () => onOpenInbox() },
+      { id: 'act-inbox', group: '快捷动作', title: '最近进展与需要关注', run: () => onOpenInbox() },
       { id: 'act-theme', group: '快捷动作', title: '切换浅色 / 深色主题', run: () => onToggleDark() },
       { id: 'act-site', group: '快捷动作', title: '访问官网', subtitle: 'Gatehelm', run: openSite },
       { id: 'act-update', group: '快捷动作', title: '检查更新', subtitle: '版本与更新', run: () => void checkUpdate(true) },
-      ...(live ? [{ id: 'act-models', group: '快捷动作', title: '立即刷新本机模型库（orca agent models）', run: () => void act(() => store.refreshModels(), '模型库已刷新') }] : []),
     ]
     const topicItems: CmdItem[] = milestones.map((m) => ({
       id: `tp-${m.id}`, group: '需求主题', title: `${m.id} ${m.name}`,
-      subtitle: `${m.deploy?.state ?? '里程碑'} · ${m.goal.slice(0, 40)}`,
-      run: () => void go({ to: '/topics', search: { id: m.id } }),
+      subtitle: `${m.deploy ? deployLabel(m.deploy) : '里程碑'} · ${m.goal.slice(0, 40)}`,
+      run: () => void go({ to: '/topics', search: { id: m.id, history: m.status === 'archived' || undefined } }),
     }))
     const taskItems: CmdItem[] = tasks.map((t) => ({
       id: `tk-${t.id}`, group: '任务', title: `${t.id} ${t.title}`,
@@ -213,14 +193,14 @@ export function CommandPalette({ open, onClose, onToggleDark, onOpenInbox }: {
     }))
     const relItems: CmdItem[] = releases.slice(0, 20).map((r) => ({
       id: `rel-${r.id}`, group: '发布版本', title: `${r.id} ${r.version}`,
-      subtitle: `${r.status} · ${r.env}`,
-      run: () => void go({ to: '/releases' }),
+      subtitle: `${releaseLabel(r.status)} · ${r.env}`,
+      run: () => void go({ to: '/release/$id', params: { id: r.id } }),
     }))
     const all = [...topicItems, ...taskItems, ...relItems, ...navs]
     const q = query.trim().toLowerCase()
     if (!q) return [...topicItems.slice(0, 4), ...taskItems.slice(0, 5), ...navs.slice(0, 6)]
     return all.filter((x) => `${x.title} ${x.subtitle ?? ''} ${x.group}`.toLowerCase().includes(q)).slice(0, MAX_HITS)
-  }, [milestones, tasks, releases, query, go, act, onOpenInbox, onToggleDark])
+  }, [milestones, tasks, releases, query, go, onOpenInbox, onToggleDark])
 
   const pick = (item: CmdItem) => {
     onClose()
@@ -265,4 +245,43 @@ export function CommandPalette({ open, onClose, onToggleDark, onOpenInbox }: {
       </div>
     </Modal>
   )
+}
+
+type Filters = { keyword?: string; topic?: string; risk?: string; status?: string; history?: boolean; id?: string; project?: string }
+export function useFilters() {
+  const search = useSearch({ strict: false }) as Filters
+  const history = search.history === true || search.status === 'cancelled' || search.status === 'archived'
+  const keyword = String(search.keyword ?? '').trim().toLowerCase()
+  return { ...search, history, matches: (...fields: (string | undefined)[]) =>
+    !keyword || fields.some((field) => field?.toLowerCase().includes(keyword)) }
+}
+
+export function ListFilters({ topics = false }: { topics?: boolean }) {
+  const navigate = useNavigate()
+  const search = useSearch({ strict: false }) as Filters
+  const { history } = useFilters()
+  const { milestones } = useScoped()
+  const options = milestones.filter((m) => history || m.status !== 'archived')
+  const set = (patch: Filters) => void navigate({
+    to: topics ? '/topics' : '/flow', replace: true, resetScroll: false, search: { ...search, ...patch },
+  })
+  const statuses = topics ? topicStatuses : Object.fromEntries(Object.entries(STATUS).map(([k, v]) => [k, v.label]))
+  return <div className="between" style={{ justifyContent: 'start', flex: '1 1 420px' }}>
+    <Input aria-label="关键字" allowClear placeholder={topics ? '编号、主题名称或目标' : '编号、标题或目标'}
+      style={{ flex: '1 1 170px', maxWidth: 300 }} value={String(search.keyword ?? '')}
+      onChange={(e) => set({ keyword: e.target.value || undefined })} />
+    {!topics && <Select aria-label="按里程碑筛选" value={search.topic ?? ''} onChange={(topic) => set({ topic: topic || undefined })}
+      style={{ flex: '1 1 170px', maxWidth: 260 }} showSearch={{ optionFilterProp: 'label' }}
+      options={[{ value: '', label: '全部主题 / 里程碑' }, ...options.map((m) => ({ value: m.id, label: `${m.id} ${m.name}` }))]} />}
+    <Select aria-label="按状态筛选" value={search.status ?? ''} onChange={(status) => set({ status: status || undefined })}
+      style={{ width: 112 }} options={[{ value: '', label: '全部状态' }, ...Object.entries(statuses).map(([value, label]) => ({ value, label }))]} />
+    <Select aria-label="按风险筛选" value={search.risk ?? ''} onChange={(risk) => set({ risk: risk || undefined })}
+      style={{ width: 112 }} options={[{ value: '', label: '全部风险' }, ...Object.entries(RISK).map(([value, r]) => ({ value, label: r.label }))]} />
+    <Checkbox checked={history} onChange={(e) => set(e.target.checked ? { history: true } : {
+      history: undefined, status: ['cancelled', 'archived'].includes(search.status ?? '') ? undefined : search.status,
+      topic: milestones.find((m) => m.id === search.topic)?.status === 'archived' ? undefined : search.topic,
+    })}>{topics ? '显示已归档' : '显示已取消和已归档'}</Checkbox>
+    {(history || search.keyword || search.topic || search.status || search.risk) &&
+      <Button type="link" onClick={() => set({ keyword: undefined, topic: undefined, history: undefined, status: undefined, risk: undefined })}>清除筛选</Button>}
+  </div>
 }

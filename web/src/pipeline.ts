@@ -1,12 +1,14 @@
 import type { Task, Tone } from './model'
 
 export type StepState = 'pending' | 'running' | 'pass' | 'fail' | 'skipped' | 'waiting'
-export type RunStatus = '运行中' | '等待批准' | '通过' | '失败' | '已回退'
-export const RUN: Record<RunStatus, Tone> = { 运行中: 'accent', 等待批准: 'warn', 通过: 'ok', 失败: 'bad', 已回退: 'warn' }
+export type RunStatus = '运行中' | '等待批准' | '通过' | '失败' | '已回退' | '已取消'
+export const RUN: Record<RunStatus, Tone> = { 运行中: 'accent', 等待批准: 'warn', 通过: 'ok', 失败: 'bad', 已回退: 'warn', 已取消: 'neutral' }
 export interface Artifact { id: string; name: string; type: '日志' | '报告' | '图片' | '视频'; bytes: number; step?: number; url?: string; text?: string; keep: string }
 export interface Run {
   id: string; project: string; kind: string; task?: string; release?: string; commit: string; trigger: string
   status: RunStatus; startedAt: number; steps: { name: string; state: StepState; seconds?: number; startedAt?: number }[]
+  /** 项目内的排队位次从 1 开始，since 是入队时间（毫秒）。 */
+  queue?: { position: number; since: number }
   tests?: { total: number; passed: number; failed: number; skipped: number }
   failures?: { name: string; message: string }[]
   moreFailures?: number
@@ -15,8 +17,10 @@ export interface Run {
   artifacts: Artifact[]
 }
 
+export const queueLabel = ({ position }: NonNullable<Run['queue']>) => `排队中，第 ${position} 位`
+
 export const VERIFY_STEPS = ['取出指定提交', '安装依赖', '类型与规范检查', '单元测试', '浏览器测试', '保存结果']
-export const RELEASE_STEPS = ['构建', '部署到测试环境', '冒烟测试', '备份数据', '你的批准', '部署到生产', '健康检查']
+export const RELEASE_STEPS = ['构建', '部署到测试环境', '冒烟测试', '备份数据', '发布检查', '部署到生产', '健康检查']
 
 /** 验证流水线的启动条件：代码已提交，测试代码经 QA 查验，且查验后没有再改。 */
 export function missingForVerify(task: Task): string[] {

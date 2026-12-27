@@ -69,9 +69,24 @@ PLAN
     return 0
   fi
 
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/gatehelm.XXXXXX")"
-  trap 'rm -rf "${tmp}"' EXIT
+  # 随包更新分两次调用，临时目录和旧版由独立更新进程保管到验版结束。
+  phase="${GATEHELM_UPDATE_PHASE:-}"
+  if [ -n "${phase}" ]; then
+    [ "${launch}" = 0 ] && { [ "${phase}" = prepare ] || [ "${phase}" = apply ]; } || die "更新阶段不正确"
+    tmp="${GATEHELM_UPDATE_DIR:?}"
+  else
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/gatehelm.XXXXXX")"
+    trap 'rm -rf "${tmp}"' EXIT
+  fi
 
+  if [ "${phase}" != apply ]; then
+    prepare_app
+    [ "${phase}" != prepare ] || return 0
+  fi
+  install_app
+}
+
+prepare_app() {
   step "读取版本信息"
   fetch "${meta}" "${tmp}/latest.json"
   tag="$(field tag "${tmp}/latest.json")"
@@ -93,21 +108,31 @@ PLAN
   [ "${actual}" = "${expected}" ] || die "校验和不一致，已放弃安装（应为 ${expected}，实际 ${actual}）"
   echo "    SHA-256 一致：${actual}"
 
-  step "安装到 ${app}"
+  step "解包 Gatehelm ${tag}"
   mkdir -p "${tmp}/unpacked"
   tar -C "${tmp}/unpacked" -xzf "${tmp}/${name}"
   [ -x "${tmp}/unpacked/Gatehelm.app/Contents/MacOS/gatehelm" ] || die "安装包内容不完整"
+}
+
+install_app() {
+  step "安装到 ${app}"
   mkdir -p "${app_dir}" 2>/dev/null || true
   [ -w "${app_dir}" ] || die "没有写入 ${app_dir} 的权限。可改装到个人目录：GATEHELM_APP_DIR=\"\$HOME/Applications\""
   [ "${launch}" = 0 ] || osascript -e 'if application id "io.github.chentaoyu.gatehelm" is running then quit app id "io.github.chentaoyu.gatehelm"' </dev/null >/dev/null 2>&1 || true
   # 旧版本先挪开，新版本放好后才删除
-  [ ! -e "${app}" ] || mv "${app}" "${tmp}/previous.app"
-  if ! mv "${tmp}/unpacked/Gatehelm.app" "${app}"; then
-    [ ! -e "${tmp}/previous.app" ] || mv "${tmp}/previous.app" "${app}"
-    die "安装失败，原版本未改动"
+  if [ "${phase}" = apply ]; then
+    # 同盘原子交换，断电也不会出现没有 App 可启动的间隙。
+    "${GATEHELM_UPDATE_RUNNER}" swap "${app}" "${tmp}/unpacked/Gatehelm.app"
+  else
+    [ ! -e "${app}" ] || mv "${app}" "${tmp}/previous.app"
+    if ! mv "${tmp}/unpacked/Gatehelm.app" "${app}"; then
+      [ ! -e "${tmp}/previous.app" ] || mv "${tmp}/previous.app" "${app}"
+      die "安装失败，原版本未改动"
+    fi
   fi
   xattr -cr "${app}"
 
+  [ "${phase}" != apply ] || "${GATEHELM_UPDATE_RUNNER}" bootstrap
   step "初始化运行环境（首次约几分钟）"
   "${app}/Contents/MacOS/gatehelm" --bootstrap </dev/null ||
     die "初始化失败。解决上面的问题后重新运行本脚本，或直接打开 ${app} 重试。"

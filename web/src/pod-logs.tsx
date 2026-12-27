@@ -1,6 +1,7 @@
 import { ReloadOutlined } from '@ant-design/icons'
 import { Alert, Button, Segmented, Select, Skeleton, Switch } from 'antd'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { stripAnsi } from './ansi'
 import { Mark } from './parts'
 import { live } from './store'
 
@@ -192,7 +193,7 @@ function ServicePodLogs({ project, envKey, service }: PanelProps) {
                 <span className="muted">{loadingLog || !logData ? '拉取中…' : `${logData.lines} 行${logData.truncated ? '（已截断，敏感信息自动脱敏）' : ' · 已自动脱敏'}`}</span>
               </div>
               <pre ref={preRef} className="log" tabIndex={0} aria-label="Pod 运行日志" style={{ maxHeight: 300 }}>
-                {logData ? (logData.text || '（暂无输出）') : '加载中…'}
+                {logData ? (stripAnsi(logData.text) || '（暂无输出）') : '加载中…'}
               </pre>
             </div>
           )}

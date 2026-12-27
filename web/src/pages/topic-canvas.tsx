@@ -1,8 +1,8 @@
 import { Background, BackgroundVariant, Controls, Handle, MarkerType, Position, ReactFlow, type Edge, type Node, type NodeProps } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import { useEffect, useMemo, useState } from 'react'
-import { buildTopicPipelineGraph, type PipelineNodeSpec } from '../pipeline-graph'
-import type { DeliveryMode, Environment, Milestone, Release, Task } from '../model'
+import type { PipelineNodeSpec, TopicPipelineGraph } from '../pipeline-graph'
+import type { Milestone } from '../model'
 
 const STAGE_HEADERS = [
   { num: 1, title: '1. 需求与设计', en: 'Spec' },
@@ -46,13 +46,10 @@ const FIT_SHORT = { padding: 0.12, maxZoom: 1.1 }
 
 /** Topic 交付画布（五阶段，纯代码合并交付为三阶段）：宽屏渲染 @xyflow/react 交互式 DAG，窄屏（< 768px）自动降级为纵向阶段卡确保 390px 零溢出 */
 export function TopicPipelineCanvas({
-  topic, tasks, releases, environments, deliveryMode, selectedNodeId, onSelect,
+  topic, graph, selectedNodeId, onSelect,
 }: {
   topic: Milestone
-  tasks: Task[]
-  releases: Release[]
-  environments: Environment[]
-  deliveryMode?: DeliveryMode
+  graph: TopicPipelineGraph
   selectedNodeId?: string
   onSelect: (spec: PipelineNodeSpec) => void
 }) {
@@ -64,10 +61,6 @@ export function TopicPipelineCanvas({
     return () => mq.removeEventListener('change', on)
   }, [])
 
-  const graph = useMemo(
-    () => buildTopicPipelineGraph(topic, tasks, releases, environments, deliveryMode),
-    [topic, tasks, releases, environments, deliveryMode],
-  )
   const short = graph.stageCount === 3
   const headers = short ? [STAGE_HEADERS[0], STAGE_HEADERS[1], { num: 3, title: '3. 集成合入交付', en: 'Merge' }] : STAGE_HEADERS
   const fit = short ? FIT_SHORT : FIT
@@ -151,7 +144,7 @@ export function TopicPipelineCanvas({
       <div className="rf-legend">
         <span><i className="rf-dot st-ok" />已通过</span>
         <span><i className="rf-dot st-run" />执行中</span>
-        <span><i className="rf-dot st-warn" />待审批/待合入</span>
+        <span><i className="rf-dot st-warn" />待处理/待合入</span>
         <span><i className="rf-dot st-bad" />冲突/失败</span>
         <span><i className="rf-dot st-wait" />等待前置</span>
         <span className="muted">· 当前策略：{graph.riskPolicy} · 点击任意节点联动右侧检视</span>

@@ -10,25 +10,28 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
 import httpx
 from dbos import DBOS, SetWorkflowID
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from . import git as g
 from . import pipeline as pl
 from .config import DATA, URL, Refused, digest, in_window, parse_config
-from .core import Actor, command, get, number, trusted_config
-from .db import Artifact, Project, Release, Run, Step, log, now, read, tx
+from .core import Actor, command, get, number, require_active, require_manager, trusted_config
+from .db import Artifact, Integration, Project, Release, Run, Step, log, now, read, tx
 from .deploy_gates import (
     DOCKER_NODE,
     LIVE,
     ancestor,
+    approval,
+    backup_info,
     blocked,
     changed_since,
-    check_actor,
     check_time,
     commit_of,
     holders,
@@ -38,14 +41,14 @@ from .deploy_gates import (
     release_tasks,
     risk_reasons,
     service_names,
+    staging,
+    staging_gap,
     tested_run,
     verify_needed,
+    waiting_gaps,
 )
 
 BUSY = ("准备中", "待批准", "部署中", "退回中")
-RETRY_S = 10
-# 只认镜像仓库的网络问题，代码或依赖错误不重试
-NETWORK = re.compile(r"(?m)^#\d+ ERROR: .*(failed to authorize|failed to do request|DeadlineExceeded|i/o timeout|TLS handshake timeout|connection reset)")
 PASS = ("KUBECONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
 
 
@@ -224,30 +227,12 @@ def do_target(n, i, spec, r, cfg, e, old) -> int:
 
 
 def do_build(n, i, spec, r, cfg, e, old) -> int:
-    svc, src = spec["service"], pl.run_dir(n) / "src"
+    from .precheck import build_image
+    svc = spec["service"]
     x = cfg["services"][svc]
-    for p in x.get("prepare") or []:
-        if code := sh(n, i, p["cmd"], src, step_env(r.n), int(p.get("timeout_s", 600))):
-            return code
-    ref = f"{x['image']}:{image_tag(r)}"  # 每次部署的标签都不同，不会覆盖正在使用的镜像
-    context = src / x.get("context", ".")
-    cmd = ["docker", "build", "-f", str(src / x["file"]) if x.get("file") else str(context / "Dockerfile"), "-t", ref,
-           "--label", f"ap.commit={r.commit}", "--label", f"ap.version={getattr(r, 'version', None) or r.commit[:7]}", *(["--target", x["target"]] if x.get("target") else [])]
-    for k, v in (x.get("args") or {}).items():
-        cmd += ["--build-arg", f"{k}={v}"]
-    out = pl.run_dir(n) / "out" / f"step-{i}.log"
-    for left in (2, 1, 0):
-        start = out.stat().st_size if out.exists() else 0
-        code = sh(n, i, [*cmd, str(context)], src, {"DOCKER_BUILDKIT": "1"}, int(x.get("timeout_s", 1800)))
-        if not code:
-            break
-        with out.open("rb") as f:
-            f.seek(start)
-            text = f.read().decode(errors="replace")
-        if not left or not NETWORK.search(text):
-            return code
-        say(n, i, f"镜像仓库的网络超时，{RETRY_S} 秒后重试，还可重试 {left} 次")
-        time.sleep(RETRY_S)
+    ref = f"{x['image']}:{image_tag(r)}"
+    if code := build_image(n, i, x, ref, step_env(r.n), passed()):
+        return code
     with tx() as s:
         row = s.get(Release, r.n)
         row.images = {**row.images, svc: {"ref": ref, "id": query("docker", "image", "inspect", ref, "--format", "{{.Id}}")}}
@@ -361,6 +346,8 @@ def up(n: int, i: int, r: Release, cfg: dict, e: dict, folder: Path, images: dic
 
 def do_compose_undo(n, i, spec, r, cfg, e, old) -> int:
     images = kept_images(r, cfg)
+    if not r.services and r.before.get("release"):  # 仅改配置也要用上次的 Compose 文件恢复
+        return up(n, i, r, cfg, e, deployed_dir(r.before["release"]), images)
     with read() as s:
         newest = max(holders(s, r.project, r.env, r.n).values(), key=lambda x: x.deployed_at, default=None)
         folder = deployed_dir(newest.n if newest and deployed_dir(newest.n).is_dir() else r.n)
@@ -411,7 +398,7 @@ def probe(h: dict) -> str | None:
 
 
 def do_window(n, i, spec, r, cfg, e, old) -> int:
-    """备份可能用了很久，改数据库前再确认一次时间。"""
+    """迁移前命令可能用了很久，改数据库前再确认一次时间。"""
     check_time(r, cfg, e)
     say(n, i, "现在可以改数据库")
     return 0
@@ -423,15 +410,18 @@ STEPS = {"window": do_window, "target": do_target, "build": do_build, "recheck":
 
 # ---------- 流程 ----------
 
-def add_run(s, r: Release, phase: str, by: str, verify: list[dict] = [], base: str | None = None, profile: list[dict] | None = None) -> tuple[int, list[str]]:
-    """verify 是准备阶段真正要跑的测试步骤，profile 是选出的档位（复用测试结果时 verify 为空，profile 仍有值）。"""
+def add_run(s, r: Release, phase: str, by: str, profile: list[dict] | None = None,
+            base: str | None = None, tested: str | None = None) -> tuple[int, list[str]]:
+    """准备时记录选定的档位、卫生检查基线和测试运行。复用已有结果时省去测试步骤。"""
     cfg, e = env_of(r)
     whole = digest(r.config.encode())
     run = Run(project=r.project, release=r.n, phase=phase, commit=r.commit, tests_hash=g.tests_hash(r.project, cfg, r.commit) or "",
               config_hash=pl.profile_hash(whole, cfg, profile) if profile is not None else whole, trial=False, trigger=by, status="运行中", started_at=now(), failures=[])
     s.add(run)
     s.flush()
-    steps = plan(cfg, e, r, phase, verify, base=base)
+    steps = plan(cfg, e, r, phase, [] if tested else profile or [], base=base)
+    if phase == "准备":
+        steps[0].update(verify_base=base, verify_run=number(tested, "RUN") if tested else run.n)
     s.add_all(Step(run=run.n, i=i, name=x["name"], spec=x, state="pending", attempts=0) for i, x in enumerate(steps))
     r.updated_at = now()
     return run.n, [x["role"] for x in steps]
@@ -461,7 +451,7 @@ def launch(n: int, roles: list[str]) -> None:
 
 @DBOS.step()
 def conclude(n: int, ok: bool, touched: bool, undone: bool | None) -> list | None:
-    """登记结果。非生产环境准备好后直接部署，返回下一次运行。"""
+    """登记结果。准备后仅在全部部署条件通过时自动继续。"""
     follow = None
     with tx() as s:
         run = s.get(Run, n)
@@ -474,19 +464,20 @@ def conclude(n: int, ok: bool, touched: bool, undone: bool | None) -> list | Non
         pl.settle(s, run, "通过" if ok else "已回退" if undone else "失败")
         reason = f"：{run.failures[0]['name']}，{run.failures[0]['message'][:120]}" if run.failures else ""
         if run.phase == "准备":
-            hold = None
-            if ok and r.auto and e.get("production"):  # 批准过的内容没有变化，才能直接部署
+            go, hold = ok and r.auto, ""
+            if go:
+                s.flush()
                 try:
-                    if trusted_config(s.get(Project, r.project)) != cfg:
-                        raise Refused("准备期间项目配置改过")
-                    check_time(r, cfg, e)
+                    require_active(s.get(Project, r.project))
+                    proof = approval(s, r, cfg, e)
+                    if proof:
+                        r.note = f"{r.note} {proof}".strip()
                 except Refused as x:
-                    hold = x.message
-            go = r.auto and not hold or not e.get("production") and r.approver != "user"  # 触发了人工审批闸门的，非生产环境也停下
+                    go, hold = False, "；".join(x.missing) or x.message
             r.status = "准备失败" if not ok else "部署中" if go else "待批准"
-            text = f"{where} 准备失败{reason}" if not ok else f"{where} 准备完成，开始部署" if go else f"{where} 已准备好，等{'你' if r.approver == 'user' else '主会话'}批准{f'：{hold}' if hold else ''}"
-            if ok and go:
-                follow = list(add_run(s, r, "部署", r.by if r.auto else "平台"))
+            text = f"{where} 准备失败{reason}" if not ok else f"{where} 准备完成，开始部署" if go else f"{where} 已准备好，等主会话核对{f'：{hold}' if hold else ''}"
+            if go:
+                follow = list(add_run(s, r, "部署", r.by))
         elif run.phase == "部署" and ok:
             r.status, r.deployed_at, text = LIVE, now(), f"{where} 部署完成，健康检查通过，版本 {r.commit[:7]}"
             settle_live(s, r.project, r.env)
@@ -527,12 +518,17 @@ def told_before(e: dict, b: dict | None) -> str:
 
 
 _syncing = threading.Lock()
+SYNC_WAIT_S = 60
 
 
 def sync(project: str) -> None:
     """从原仓库取回最新提交。只读取原仓库，不写入。"""
-    with _syncing:
+    if not _syncing.acquire(timeout=SYNC_WAIT_S):
+        raise Refused(f"另一个同步还没有结束，等了 {SYNC_WAIT_S} 秒", next="稍后重试")
+    try:
         g.git(g.repo(project), "fetch", "--quiet", "--prune", "origin")
+    finally:
+        _syncing.release()
 
 
 def inspect(project: str, env: str, commit: str | None, service: list[str], handled: str = "") -> dict:
@@ -568,13 +564,13 @@ def inspect(project: str, env: str, commit: str | None, service: list[str], hand
             if m.get("image") and m["image"] not in services:
                 added = [m["image"]]
                 services = [x for x in known if x in services or x in added]
-    if e.get("production") and not ancestor(project, sha, main):
+    if e.get("production") and not ancestor(g.repo(project), sha, main):
         missing.append(f"提交 {sha[:7]} 还没有合入 {branch}")
     tests = g.tests_hash(project, cfg, sha)
     if not tests:
         missing.append("没有测试代码")
     if e["use"] == "command" and not old and not e.get("baseline"):
-        missing.append("第一次部署，须在配置里用 baseline 写明现网的提交，才能退回")
+        missing.append("没有可回退版本，首次命令部署须在 project.yaml 用 baseline 写明现网提交")
     stuck = blocked(project, e["block_paths"], since, sha) if e.get("block_paths") else []
     if stuck and not (handled.strip() and since):
         missing += stuck
@@ -593,17 +589,29 @@ def inspect(project: str, env: str, commit: str | None, service: list[str], hand
 
 @command
 def release(actor: Actor, project: str, env: str, commit: str | None = None, service: list[str] = [], note: str = "", handled: str = "", auto: bool = False, topic: str | None = None, hold: list[str] = [], version: str | None = None, bump: str | None = None) -> dict:
-    """准备一次部署：检查条件，运行测试，构建镜像。没指定服务时只选有改动的。auto 表示已经批准，准备好后直接部署。
+    """准备一次部署，准备好后按策略核对部署条件。"""
+    with read() as s:
+        require_active(get(s, Project, project, "项目"))
+    require_manager(actor)
+    return release_inspected(actor, project, env, inspect(project, env, commit, service, handled), note, auto, topic, hold, version, bump)
 
-    发布内容含高风险任务、高风险路径、数据库迁移或人工处理的变更时，不论谁触发都停在“待批准”。hold 是调用方另外要求停下的原因。"""
+
+class ReleaseBlocked(Refused):
+    """发布被业务规则拦住，区别于同步、Git、数据库等运行错误。"""
+
+
+def release_inspected(actor: Actor, project: str, env: str, x: dict, note: str, auto: bool, topic: str | None, hold: list[str],
+                      version: str | None = None, bump: str | None = None, *, before_release: Callable[[Session], Integration] | None = None) -> dict:
+    """沿用同一次检查。自动发布在创建记录的事务内再次确认主题设置，并关联对应的集成。"""
     from .topics import resolve_release_meta
-    x = inspect(project, env, commit, service, handled)
     cfg, e, sha, services, migrations, missing = (x[k] for k in ("cfg", "e", "sha", "services", "migrations", "missing"))
-    if x["known"] and not services:
-        raise Refused("现网已经是最新的，没有需要部署的服务", next="要重新部署时用 --service 写明")
     if x["handled"]:
         note = f"人工处理：{x['handled']}{f'。{note}' if note else ''}"
-    with tx() as s:
+    with tx(bounded=before_release is not None) as s:
+        require_active(s.get(Project, project))
+        integration = before_release(s) if before_release else None
+        if x["known"] and not services:
+            raise ReleaseBlocked("现网已经是最新的，没有需要部署的服务", next="要重新部署时用 --service 写明")
         # 检查之后可能刚有别的部署启动，写入前再确认一次
         busy = [r for r in s.scalars(select(Release).where(Release.project == project, Release.env == env, Release.status.in_(BUSY)))
                 if e["use"] != "kubernetes" or set(r.services) & set(services)]
@@ -611,12 +619,10 @@ def release(actor: Actor, project: str, env: str, commit: str | None = None, ser
             missing.append(f"REL-{busy[0].n} {busy[0].status}，刚刚启动")
         images = {}
         if e.get("after"):
-            source = s.scalar(select(Release).where(Release.project == project, Release.env == e["after"], Release.commit == sha, Release.status.in_((LIVE, "已取代")))
-                              .order_by(Release.n.desc()))
-            if not source or any(y not in source.images for y in services if cfg.get("services")):
-                missing.append(f"同一提交还没有在 {e['after']} 环境部署成功")
-            else:
+            if source := staging(s, project, e, sha, services):
                 images = {k: source.images[k] for k in services}
+            else:
+                missing.append(staging_gap(project, e))
         included, risky = release_tasks(s, project, x)
         tasks = [y.id for y in included]
         if e.get("production"):
@@ -627,25 +633,26 @@ def release(actor: Actor, project: str, env: str, commit: str | None = None, ser
         else:
             version, rel_topics = resolve_release_meta(s, project, tasks, sha, topic, version=version, bump=bump)
             gate = [*risk_reasons(project, x, risky), *hold]
-            approver = "user" if gate else e.get("approve", "user") if e.get("production") else "agent"
-            auto = auto and not gate and (actor.kind == "user" or approver == "agent")
+            auto = not gate and (auto or not e.get("production"))
             if gate:
-                note = f"{note}{'。' if note else ''}须由用户批准：{'、'.join(gate)}"
+                note = f"{note}{'。' if note else ''}主会话核对：{'、'.join(gate)}"
             r = Release(project=project, env=env, commit=sha, version=version, topics=rel_topics, services=services, tasks=tasks, images=images,
-                        config=x["text"], status="准备中", note=note[:300], migrations=migrations, approver=approver, auto=auto, by=actor.label, updated_at=now())
+                        config=x["text"], status="准备中", note=note[:300], migrations=migrations, approver="agent", auto=auto, by=actor.label, updated_at=now())
             s.add(r); s.flush()  # noqa: E702
+            if integration:
+                integration.release = r.n
             # 现网基线可能在检查之后变了，写入时按最新的重新选档并核对能否复用
             base, need = verify_needed(s, project, env, cfg, sha, bool(migrations))
             tested = tested_run(s, project, sha, x["tests"], need, base)
-            n, roles = add_run(s, r, "准备", actor.label, [] if tested else need, base, need)
-            log(s, project, f"{'批准部署' if auto else '开始准备'} REL-{r.n}（{version}）：{'、'.join(services) + ' ' if services else ''}{sha[:7]} → {e.get('name') or env}{f'，测试复用 {tested}' if tested else ''}{'，准备好后直接部署' if auto else ''}", source=actor.source, actor=actor.label)
+            n, roles = add_run(s, r, "准备", actor.label, need, base, tested)
+            log(s, project, f"开始准备 REL-{r.n}（{version}）：{'、'.join(services) + ' ' if services else ''}{sha[:7]} → {e.get('name') or env}{f'，测试复用 {tested}' if tested else ''}{'，准备好后自动核对部署条件' if auto else ''}", source=actor.source, actor=actor.label)
             left = [y for y in x["known"] if x["diff"][y]["need"] and y not in services]
             result = {"release": f"REL-{r.n}", "version": version, "topics": rel_topics, "commit": sha[:7], "run": f"RUN-{n}", "services": services, "tasks": tasks, "tests_reused": tested,
-                      **({"added_for_migration": x["added"]} if x["added"] else {}), **({"not_included": left} if left else {}), **({"migrations": migrations} if migrations else {}),
-                      **({"approver": "已批准" if auto else "用户" if approver == "user" else "主会话"} if e.get("production") or gate else {}),
+                      **({"added_for_migration": x["added"]} if x["added"] else {}), **({"not_included": left} if left else {}), **({"migrations": migrations, **backup_info(r, e)} if migrations else {}),
+                      **({"approver": "自动核对" if auto else "主会话"} if e.get("production") or gate else {}),
                       **({"gate": gate} if gate else {}), "next": f"ap rel REL-{r.n} --wait"}
     if not result:
-        raise Refused("不能部署", missing)
+        raise ReleaseBlocked("不能部署", missing)
     launch(n, roles)
     return result
 
@@ -674,24 +681,25 @@ def release_preview(actor: Actor, project: str, env: str, service: list[str] = [
 
 
 @command
-def deploy(actor: Actor, release: str) -> dict:
+def deploy(actor: Actor, release: str, migration_rollback: str | None = None, backup_discussed: bool = False) -> dict:
     """批准部署。"""
     with tx() as s:
         r = get(s, Release, number(release, "REL"), "部署")
+        require_active(s.get(Project, r.project))
         cfg, e = env_of(r)
-        check_actor(actor, r, e, "部署")
+        require_manager(actor)
         if r.status != "待批准":
             raise Refused(f"{release} 是“{r.status}”，不能批准")
-        if trusted_config(s.get(Project, r.project)) != cfg:
-            raise Refused("准备之后项目配置改过，请重新准备")
-        check_time(r, cfg, e)
+        proof = approval(s, r, cfg, e, migration_rollback, backup_discussed)
+        backup = backup_info(r, e)
+        r.note = f"{r.note} {proof}".strip()
         r.status = "部署中"
         n, roles = add_run(s, r, "部署", actor.label)
-        log(s, r.project, f"批准部署 {release}：{r.commit[:7]} → {e.get('name') or r.env}", source=actor.source, actor=actor.label)
+        log(s, r.project, f"批准部署 {release}：{r.commit[:7]} → {e.get('name') or r.env} {proof}", source=actor.source, actor=actor.label)
     launch(n, roles)
     from .services import wake
     wake()
-    return {"release": release, "run": f"RUN-{n}"}
+    return {"release": release, "run": f"RUN-{n}", "evidence": proof, **backup}
 
 
 @command
@@ -700,7 +708,7 @@ def rollback(actor: Actor, release: str, reason: str) -> dict:
     with tx() as s:
         r = get(s, Release, number(release, "REL"), "部署")
         _, e = env_of(r)
-        check_actor(actor, r, e, "退回")
+        require_manager(actor)
         if not (r.status in ("部署失败", "退回失败") and r.before) and r.status != LIVE:
             raise Refused("只能退回正在使用的版本")
         for x in s.scalars(select(Release).where(Release.project == r.project, Release.env == r.env, Release.status.in_(("部署中", "退回中")))):
@@ -721,8 +729,7 @@ def release_cancel(actor: Actor, release: str) -> dict:
         r = get(s, Release, number(release, "REL"), "部署")
         if r.status != "待批准":
             raise Refused(f"{release} 是“{r.status}”，不能取消")
-        if r.approver == "user" and actor.kind != "user":
-            raise Refused(f"{release} 须由用户批准，也只能由用户取消", next=f"请用户打开 {URL}/#/releases")
+        require_manager(actor)
         r.status, r.updated_at = "已取消", now()
         log(s, r.project, f"取消 {release}", source=actor.source, actor=actor.label)
         return {"release": release, "status": r.status}
@@ -732,14 +739,13 @@ def release_cancel(actor: Actor, release: str) -> dict:
 def release_status(actor: Actor, release: str) -> dict:
     with read() as s:
         r = get(s, Release, number(release, "REL"), "部署")
-        _, e = env_of(r)
+        cfg, e = env_of(r)
         run = s.scalar(select(Run).where(Run.release == r.n).order_by(Run.n.desc()))
         steps = list(s.scalars(select(Step).where(Step.run == run.n).order_by(Step.i)))
         got = pl.receipt(run, steps, list(s.scalars(select(Artifact).where(Artifact.run == run.n))))
         return {"release": release, "version": r.version or r.commit[:7], "topics": r.topics or None, "env": r.env, "status": r.status, "commit": r.commit[:7], "rollback_to": told_before(e, r.before), "run": got["run"], "phase": run.phase,
                 "step": got.get("step"), "tests": got.get("tests"), "failures": got.get("failures"), "excerpt": got.get("excerpt"), "url": f"{URL}/#/releases",
-                "migrations": r.migrations or None,
-                "next": None if r.status != "待批准" else f"ap deploy {release} --wait" if r.approver == "agent" else f"请用户在 {URL}/#/releases 批准"}
+                "migrations": r.migrations or None, "note": r.note, **backup_info(r, e), **waiting_gaps(s, r, cfg, e)}
 
 
 # ---------- 看板 ----------
@@ -750,7 +756,7 @@ def views(s, parsed: dict[str, dict | None], health: dict) -> tuple[list, list]:
     for pid, cfg in parsed.items():
         for name, e in ((cfg or {}).get("environments") or {}).items():
             r = live(s, pid, name)
-            envs.append({"id": f"{pid}/{name}", "project": pid, "name": e.get("name") or name, "production": bool(e.get("production")), "approve": e.get("approve", "user"), "url": e.get("url") or "",
+            envs.append({"id": f"{pid}/{name}", "project": pid, "name": e.get("name") or name, "production": bool(e.get("production")), "approve": "agent", "url": e.get("url") or "",
                          "target": {"docker": "本机 Docker", "kubernetes": f"K8s · {e.get('namespace')}", "command": "自定义命令"}[e["use"]],
                          "version": (r.version or r.commit[:7]) if r else "", "commit": r.commit[:7] if r else "", "deployedAt": r.deployed_at if r else 0,
                          "health": health.get((pid, name), "未检查")})
@@ -767,7 +773,7 @@ def views(s, parsed: dict[str, dict | None], health: dict) -> tuple[list, list]:
         out.append({"id": f"REL-{r.n}", "project": r.project, "env": f"{r.project}/{r.env}", "version": r.version or r.commit[:7], "topics": r.topics or [], "commit": r.commit[:7], "tasks": r.tasks, "status": r.status,
                     "checks": checks, "rollbackTo": {"version": told_before(e, r.before), "commit": ""} if r.before else None, "updatedAt": r.updated_at,
                     "services": r.services, "images": {k: v["ref"] for k, v in r.images.items() if k in r.services}, "note": r.note, "runs": [f"RUN-{x.n}" for x in runs],
-                    "approver": r.approver, "migrations": r.migrations, "auto": r.auto, "by": r.by,
+                    "approver": "agent" if r.status == "待批准" else r.approver, "migrations": r.migrations, "auto": r.auto, "by": r.by,
                     "before": [x["name"] for x in e.get("before") or []], "autoRollback": e.get("on_failure", "rollback") == "rollback",
                     "avoid": sorted({*(e.get("avoid") or []), *(w for k in r.services for w in env_of(r)[0]["services"][k].get("avoid") or [])}), "missing": []})
     return envs, out

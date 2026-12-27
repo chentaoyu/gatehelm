@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test'
-import { DELIVERY, DELIVERY_MODES, type DeliveryMode, type Environment, type Milestone, type ProbeResult, type Project, type ScaffoldInfo, type Task, type TopicIntegration } from '../src/model'
+import type { Environment, Milestone, Project, Task, TopicIntegration } from '../src/model'
 import type { State } from '../src/store'
 
 /** 用浏览器路由模拟平台后台，让页面走真实数据源（live）分支。EventSource 换成可手动触发的假对象。 */
@@ -49,25 +49,17 @@ export async function mockLive(page: Page, state: State = liveState()) {
     window.EventSource = FakeSource as unknown as typeof EventSource
   })
   await page.route('**/api/**', (r) => r.fulfill({ json: {} }))
+  await page.route('**/api/topics/*/timing', (r) => {
+    const topic = decodeURIComponent(new URL(r.request().url()).pathname.split('/')[3])
+    const tasks = backend.state.tasks.filter((t) => t.milestone === topic && t.status !== 'cancelled')
+    const metrics = { totalMs: 0, flowEfficiency: null, bottleneck: null, trialMs: { test: 0, queue: 0 },
+      partsMs: { test: 0, queue: 0, review: 0, rework: 0, development: 0, userWait: 0, mergeWait: 0, handoff: 0 } }
+    return r.fulfill({ json: {
+      topic, status: 'active', asOf: Date.now(), summary: { ...metrics, wallMs: 0, cancelledCount: 0 },
+      batches: [{ topic, batch: 1, integration: null, failures: 0, totalMs: 0, stages: [{ key: 'dispatchWait', ms: 0 }], effect: { status: '未合入' } }],
+      tasks: tasks.map((t) => ({ ...metrics, task: t.id, batch: 1, startedAt: null })),
+    } })
+  })
   await page.route('**/api/state', (r) => r.fulfill({ json: backend.state }))
   return Object.assign(backend, { push: () => page.evaluate(() => (window as unknown as { __push: () => void }).__push()) })
 }
-
-export const probeResult = (deliveryMode: DeliveryMode = 'docker_compose', patch: Partial<ProbeResult> = {}): ProbeResult => ({
-  ok: true, path: '/tmp/sample', name: 'sample', id: 'sample', prefix: 'SAM', branch: 'main', dirtyFiles: 2, testFilesFound: 7,
-  stacks: ['Node · pnpm', 'Python · uv', 'Docker Compose'], recommendedMode: 'docker_compose', modeReason: '发现 compose.yaml',
-  modes: DELIVERY_MODES.map((id) => ({ id, label: DELIVERY[id].label, summary: DELIVERY[id].summary, recommended: id === 'docker_compose' })),
-  verify: [{ name: '卫生检查', use: 'hygiene' }, { name: `步骤-${deliveryMode}`, cmd: ['pnpm', 'test'] }], services: [],
-  draftYaml: `id: sample\ndelivery_mode: ${deliveryMode}\n`, warnings: [], ...patch,
-})
-
-export const scaffoldInfo = (patch: Partial<ScaffoldInfo> = {}): ScaffoldInfo => ({
-  project: 'demo', name: '演示项目', path: '/tmp/demo', configPath: '/tmp/gh/projects/demo/project.yaml',
-  deliveryMode: 'merge_only', recommendedMode: 'kubernetes', modeReason: '发现 deploy 目录下的清单', stacks: ['Python · uv'],
-  prompt: '请起草演示项目的 project.yaml。\n只改这一个文件。', cliCommand: 'ap project scaffold demo', validateCommand: 'ap project validate demo',
-  availableAgents: [
-    { id: 'claude', name: 'Claude Code', installed: true, bin: '/usr/local/bin/claude' },
-    { id: 'codex', name: 'Codex', installed: false, bin: null },
-  ],
-  ...patch,
-})

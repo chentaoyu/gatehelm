@@ -1,19 +1,14 @@
-import { PlusOutlined } from '@ant-design/icons'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { Button, Card, Progress } from 'antd'
-import { useState } from 'react'
-import { DELIVERY, HEALTH, QUOTA_LIMIT, clock, day, isClosed, liveIn, milestoneState, tokens, type Project } from '../model'
-import { InboxList, Mark, Activity, TrustModal, useAct, useInboxCount } from '../parts'
-import { ProjectImport } from '../project-import'
-import { ProjectScaffold } from '../project-scaffold'
+import { DELIVERY, DEPLOY, HEALTH, QUOTA_LIMIT, clock, day, deployLabel, isClosed, liveIn, milestoneState, tokens, type Project } from '../model'
+import { InboxList, Mark, Activity, useInboxCount } from '../parts'
 import { store, useScoped } from '../store'
 
 const POOL: Record<string, string> = { claude: 'Claude', codex: 'Codex', 'antigravity:gemini': 'Antigravity · Gemini', 'antigravity:claude/gpt': 'Antigravity · Claude 和 GPT' }
 
-function ProjectCard({ p, onTrust, onConfigure }: { p: Project; onTrust: () => void; onConfigure: () => void }) {
-  const { tasks: all, milestones, environments, releases, connected } = useScoped()
+function ProjectCard({ p }: { p: Project }) {
+  const { tasks: all, milestones, environments, releases } = useScoped()
   const go = useNavigate()
-  const act = useAct()
   const own = all.filter((t) => t.project === p.id && t.status !== 'cancelled')
   const n = (s: string) => own.filter((t) => t.status === s).length
   const today = new Date().setHours(0, 0, 0, 0)
@@ -26,13 +21,19 @@ function ProjectCard({ p, onTrust, onConfigure }: { p: Project; onTrust: () => v
   const waiting = own.filter((t) => isClosed(t) && !liveIn(t, releases, environments)).length
   const reached = road.filter((r) => r.s.health === '已达成').length
   const mergeOnly = p.deliveryMode === 'merge_only'
-  const configure = <Button size="small" disabled={!connected} onClick={onConfigure}>配置与编排</Button>
   return (
-    <Card size="small" className="ob-card" title={p.name} extra={<span className="marks ob-wrap"><Mark tone="neutral">{p.mode}</Mark>{p.paused && <Mark tone="warn">已暂停派工</Mark>}{!p.trusted && <Mark tone="warn">未确认信任</Mark>}{p.deliveryMode && <Mark tone="accent">{DELIVERY[p.deliveryMode]?.short ?? p.deliveryMode}</Mark>}</span>}>
+    <Card size="small" className="ob-card" title={p.name} extra={<span className="marks ob-wrap"><Mark tone="neutral">{p.mode}</Mark>{p.paused && <Mark tone="warn">已暂停派工</Mark>}{!p.trusted && <Mark tone="warn">未确认信任</Mark>}{p.deliveryMode && <Mark tone="accent">{DELIVERY[p.deliveryMode] ?? p.deliveryMode}</Mark>}</span>}>
       <div className="stack" style={{ gap: 12 }}>
         <div className="meta"><span className="mono">{p.path}</span><span>分支 {p.branch}</span></div>
+        {(p.configError || p.configDiff || p.configYaml || p.testCommand) && <details>
+          <summary>项目配置与验证命令</summary>
+          {p.configError && <div className="reason">{p.configError}</div>}
+          {p.testCommand && <div className="mono">{p.testCommand}</div>}
+          {p.configDiff && <pre className="log">{p.configDiff}</pre>}
+          {p.configYaml && <pre className="log">{p.configYaml}</pre>}
+        </details>}
         {!p.trusted ? (
-          <div className="between"><span className="muted">已完成只读扫描。确认信任和测试命令后才能派工。</span><span className="between">{configure}<Button size="small" disabled={!connected} onClick={onTrust}>确认信任</Button></span></div>
+          <div className="muted">配置未确认，派工受阻，由主会话处理。</div>
         ) : <>
           {current ? (
             <div>
@@ -40,7 +41,7 @@ function ProjectCard({ p, onTrust, onConfigure }: { p: Project; onTrust: () => v
                 <strong>当前里程碑：{current.m.name}</strong>
                 <span className="marks">
                   <Mark tone={HEALTH[current.s.health]}>{current.s.health}</Mark>
-                  {current.m.deploy && !(mergeOnly && current.m.deploy.state === '未部署') && <Mark tone={current.m.deploy.state === '已上线' ? 'ok' : current.m.deploy.state === '部分上线' ? 'accent' : 'neutral'}>{current.m.deploy.state}</Mark>}
+                  {current.m.deploy && <Mark tone={DEPLOY[current.m.deploy.state]}>{deployLabel(current.m.deploy)}</Mark>}
                 </span>
               </div>
               <Progress size="small" percent={Math.round((current.s.closed / Math.max(1, current.s.tasks.length)) * 100)} format={() => `${current.s.closed}/${current.s.tasks.length}`} />
@@ -53,11 +54,7 @@ function ProjectCard({ p, onTrust, onConfigure }: { p: Project; onTrust: () => v
             : <div><span className="muted">线上：</span>{prod ? <>{prod.version || '平台还没有部署过'} · {prod.health}{waiting > 0 && <> · <Link to="/releases">{waiting} 个已完成任务还没上线</Link></>}</> : '还没有配置部署环境'}</div>}
           <div className="between">
             <span className="muted">执行中 {n('running')} · 待审查 {n('review')} · 待验收 {n('accept')} · 今天完成 {doneToday} · 用量 {tokens(known.reduce((a, d) => a + d.tokens!, 0))}{known.length < used.length && `（${used.length - known.length} 次派工未统计）`}</span>
-            <span className="between">
-              {configure}
-              <Button size="small" disabled={!connected} onClick={() => act(() => store.togglePause(p.id))}>{p.paused ? '恢复派工' : '暂停派工'}</Button>
-              <Button size="small" onClick={() => { store.selectProject(p.id); void go({ to: '/flow' }) }}>查看工作流</Button>
-            </span>
+            <Button size="small" onClick={() => { store.selectProject(p.id); void go({ to: '/flow' }) }}>查看工作流</Button>
           </div>
         </>}
       </div>
@@ -66,18 +63,14 @@ function ProjectCard({ p, onTrust, onConfigure }: { p: Project; onTrust: () => v
 }
 
 export function Overview() {
-  const { projects, connected, quota, poolPolicies } = useScoped()
+  const { projects, quota, poolPolicies } = useScoped()
   const policyByPool = new Map((poolPolicies ?? []).map((p) => [p.pool, p]))
   const count = useInboxCount()
-  const [trusting, setTrusting] = useState<string>()
-  const [configuring, setConfiguring] = useState<string>()
-  /** 每次打开换一个 session，向导从第一步开始 */
-  const [wizard, setWizard] = useState({ open: false, session: 0 })
   return (
     <div className="split">
       <div className="stack">
-        <div className="between"><h1 className="h1">项目（{projects.length}）</h1><Button icon={<PlusOutlined />} disabled={!connected} onClick={() => setWizard((w) => ({ open: true, session: w.session + 1 }))}>导入项目</Button></div>
-        {projects.map((p) => <ProjectCard key={p.id} p={p} onTrust={() => setTrusting(p.id)} onConfigure={() => setConfiguring(p.id)} />)}
+        <h1 className="h1">项目（{projects.length}）</h1>
+        {projects.map((p) => <ProjectCard key={p.id} p={p} />)}
         <Card size="small" title="模型额度（所有项目共用）">
           {quota.pools.length ? <ul className="rows">{quota.pools.map((q) => {
             const pol = policyByPool.get(q.name)
@@ -109,12 +102,9 @@ export function Overview() {
         </Card>
       </div>
       <aside className="stack side">
-        <Card size="small" title={`等你处理（${count}）`}><InboxList /></Card>
+        <Card size="small" title={`最近进展与需要关注（${count}）`}><InboxList /></Card>
         <Activity />
       </aside>
-      <TrustModal id={trusting} onClose={() => setTrusting(undefined)} />
-      <ProjectImport key={wizard.session} open={wizard.open} onClose={() => setWizard((w) => ({ ...w, open: false }))} onConfigure={setConfiguring} onTrust={setTrusting} />
-      <ProjectScaffold id={configuring} onClose={() => setConfiguring(undefined)} onTrust={(id) => { setConfiguring(undefined); setTrusting(id) }} />
     </div>
   )
 }

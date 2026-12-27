@@ -5,9 +5,9 @@ const ago = (min: number) => now - min * 60_000
 const inDays = (d: number) => now + d * 86_400_000
 
 export const projects: Project[] = [
-  { id: 'demo-report', name: '示例 · 日报服务', path: '~/demo/report', branch: 'main', trusted: true, mode: '半自动', paused: false, controller: 'Claude · 会话 A', doing: '等你确认邮件订阅的范围，同时跟进 PDF 导出', testCommand: 'pnpm test' },
-  { id: 'demo-ui', name: '示例 · 组件站点', path: '~/demo/ui', branch: 'main', trusted: true, mode: '手动', paused: false, controller: 'Codex · 会话 B', doing: '核实失联的 Worker，并为表格任务找审查模型', testCommand: 'pnpm test' },
-  { id: 'demo-new', name: '示例 · 刚导入', path: '~/demo/new', branch: 'main', trusted: false, mode: '手动', paused: false },
+  { id: 'demo-report', name: '示例 · 日报服务', deliveryMode: 'docker_compose', path: '~/demo/report', branch: 'main', trusted: true, mode: '半自动', paused: false, controller: 'Claude · 会话 A', doing: '主会话正在确认邮件订阅的范围，同时跟进 PDF 导出', testCommand: 'pnpm test' },
+  { id: 'demo-ui', name: '示例 · 组件站点', deliveryMode: 'package_release', path: '~/demo/ui', branch: 'main', trusted: true, mode: '手动', paused: false, controller: 'Codex · 会话 B', doing: '核实失联的 Worker，并为表格任务找审查模型', testCommand: 'pnpm test' },
+  { id: 'demo-new', name: '示例 · 刚导入', deliveryMode: 'merge_only', path: '~/demo/new', branch: 'main', trusted: false, mode: '手动', paused: false },
 ]
 
 const pool = (name: string, week: number, fiveHour: number) => ({ name, windows: [{ name: '5 小时', used: fiveHour, resetsAt: now + 7_200_000 }, { name: '本周', used: week, resetsAt: inDays(3) }] })
@@ -172,8 +172,7 @@ export const releases: Release[] = [
 ]
 
 export const decisions: Decision[] = [
-  { id: 'Q-5', project: 'demo-report', task: 'RP-13', question: '邮件订阅第一版要支持退订吗？', why: '没有退订会影响收件体验，但会增加一个页面。', options: ['支持退订', '先不支持'], recommended: '支持退订', createdAt: ago(5) },
-  { id: 'Q-4', project: 'demo-ui', task: 'UI-08', question: '是否批准派工：更新安装说明？', why: '这个项目是手动模式，每次派工都要你批准。', options: ['批准派工', '暂不派工'], recommended: '批准派工', createdAt: ago(28) },
+  { id: 'Q-5', project: 'demo-report', task: 'RP-13', question: '邮件订阅第一版要支持退订吗？', why: '没有退订会影响收件体验，但会增加一个页面。', createdAt: ago(5) },
 ]
 
 const raw: Omit<LogEvent, 'seq'>[] = [
@@ -187,7 +186,7 @@ const raw: Omit<LogEvent, 'seq'>[] = [
   { time: ago(14), project: 'demo-report', task: 'RP-12', category: 'Worker', source: 'observed', actor: '平台', text: '派工 D-41 已启动，独立工作树已建立' },
   { time: ago(13), project: 'demo-ui', task: 'UI-05', category: '系统', source: 'observed', actor: '平台', text: 'D-15 心跳超时，标为失联，未自动重派' },
   { time: ago(9), project: 'demo-report', task: 'RP-11', category: '管理', source: 'claimed', actor: '主会话 A', text: '单文件小修，建议豁免审查' },
-  { time: ago(5), project: 'demo-report', task: 'RP-13', category: '管理', source: 'claimed', actor: '主会话 A', text: '需求缺少退订规则，已向你提问' },
+  { time: ago(5), project: 'demo-report', task: 'RP-13', category: '管理', source: 'claimed', actor: '主会话 A', text: '需求缺少退订规则，主会话正在核实' },
   { time: ago(2), project: 'demo-ui', task: 'UI-07', category: 'Worker', source: 'claimed', actor: 'Worker D-22', text: '上下键已完成，开始处理焦点恢复' },
   { time: ago(1), project: 'demo-report', task: 'RP-12', category: '任务', source: 'observed', actor: '平台', text: '检查 export-font 通过，退出码 0' },
 ]

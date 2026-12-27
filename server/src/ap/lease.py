@@ -1,23 +1,42 @@
 """按项目单写主控租约与主会话自检（DESIGN.md §4）。"""
-from sqlalchemy import select
+import re
+from collections import Counter
+
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
+from . import config, limits
 from . import git as g
 from .config import Refused
-from .core import Actor, command, get, trusted_config
-from .db import Checkpoint, Dispatch, Lease, Project, Task, bump, log, now, read, tx
+from .core import Actor, command, get, pending_decisions, trusted_config
+from .db import (
+    Checkpoint,
+    Decision,
+    Dispatch,
+    Event,
+    Lease,
+    Project,
+    Run,
+    Task,
+    bump,
+    log,
+    now,
+    read,
+    tx,
+)
 from .routing import evaluate_all
 
 DEFAULT_TTL = 1800  # 秒
 MIN_TTL, MAX_TTL = 60, 86400
 
 # 需要受主控租约保护的写操作，以及如何解析其目标项目
-PROJECT_ARG_WRITES = {"task_add", "pause", "release", "checkpoint_save", "topic_add"}
-TASK_ARG_WRITES = {"task_edit", "task_amend", "dispatch", "dispatch_review", "submit", "review", "accept", "close", "send_back", "archive", "test"}
+PROJECT_ARG_WRITES = {"task_add", "pause", "release", "checkpoint_save", "topic_add", "trust", "project_config_save"}
+TASK_ARG_WRITES = {"task_edit", "task_cancel", "task_amend", "dispatch", "dispatch_review", "submit", "review", "accept", "close", "send_back", "archive", "test", "ask", "progress"}
 TOPIC_ARG_WRITES = {"topic_edit", "topic_plan_check", "topic_exit_check", "topic_integrate", "topic_merge"}
 DISPATCH_ARG_WRITES = {"prepare_worker", "worker_started", "worker_ended"}
 RELEASE_ARG_WRITES = {"deploy", "rollback", "release_cancel"}
 RUN_ARG_WRITES = {"run_cancel"}
+QUESTION_ARG_WRITES = {"answer"}
 
 
 def _active_lease(s: Session, project: str, at: int | None = None) -> Lease | None:
@@ -30,7 +49,7 @@ def _active_lease(s: Session, project: str, at: int | None = None) -> Lease | No
 
 def resolve_project(s: Session, name: str, args: dict) -> str | None:
     from .core import number
-    from .db import Release, Run
+    from .db import Release
 
     if name in PROJECT_ARG_WRITES:
         return args.get("project")
@@ -61,29 +80,48 @@ def resolve_project(s: Session, name: str, args: dict) -> str | None:
             return x.project if x else None
         except Refused:
             return None
+    if name in QUESTION_ARG_WRITES and (qid := args.get("question")):
+        try:
+            q = s.get(Decision, number(str(qid), "Q"))
+            return q.project if q else None
+        except Refused:
+            return None
+    if name == "restore" and (target := str(args.get("target") or "")):
+        from .db import Topic
+
+        obj = s.get(Task, target) or s.get(Topic, target)
+        return obj.project if obj else None
     return None
 
 
-def enforce_write_lease(actor: Actor, name: str, args: dict) -> None:
-    """无活跃租约时放行；有活跃租约时仅允许持有会话写入并自动续期，其余主会话降为只读。"""
+# 这些命令在业务写事务内核对并续租，拒绝时一并回滚续租。
+ADMIN_WRITES = {"project_config_save", "trust", "task_add", "task_edit", "task_cancel", "restore", "task_amend",
+                "topic_add", "topic_edit", "topic_plan_check", "topic_exit_check"}
+
+
+def check_writer(s: Session, actor: Actor, project: str) -> None:
     if actor.kind != "agent":
+        raise Refused("Worker 不能执行这个操作")
+    t = now()
+    row = _active_lease(s, project, t)
+    if not row:
         return
-    with tx() as s:
-        pid = resolve_project(s, name, args)
-        if not pid:
-            return
-        t = now()
-        row = _active_lease(s, pid, t)
-        if not row:
-            return
-        if actor.session and row.session_id == actor.session:
-            row.last_seen_at = t
-            row.expires_at = max(row.expires_at, t + DEFAULT_TTL * 1000)
-            return
+    if not actor.session or row.session_id != actor.session:
         raise Refused(
-            f"项目 {pid} 主控租约由 {row.actor}（{row.session_id[:16]}）持有，当前会话只读",
-            next=f"接管主控：ap claim {pid} --takeover",
+            f"项目 {project} 主控租约由 {row.actor}（{row.session_id[:16]}）持有，当前会话只读",
+            next=f"接管主控：ap claim {project} --takeover",
         )
+    row.last_seen_at = t
+    row.expires_at = max(row.expires_at, t + DEFAULT_TTL * 1000)
+
+
+def enforce_write_lease(actor: Actor, name: str, args: dict) -> None:
+    """无活跃租约时放行；有活跃租约时仅允许持有会话写入并自动续期。"""
+    if actor.kind != "agent" or name in ADMIN_WRITES:
+        return
+    with tx(bounded=True) as s:
+        if pid := resolve_project(s, name, args):
+            check_writer(s, actor, pid)
 
 
 def _lease_view(row: Lease, at: int) -> dict:
@@ -109,7 +147,7 @@ def claim_lease(actor: Actor, project: str, ttl: int = DEFAULT_TTL, takeover: bo
     """申请、续期或显式接管项目主控租约。"""
     if not MIN_TTL <= ttl <= MAX_TTL:
         raise Refused(f"ttl 须在 {MIN_TTL} 到 {MAX_TTL} 秒之间")
-    sid = actor.session or (f"user:{actor.label}" if actor.kind == "user" else "")
+    sid = actor.session
     if not sid:
         raise Refused("缺少会话标识（AP_SESSION_ID）", next="通过 ap 命令行调用，或设置 AP_SESSION_ID")
     t = now()
@@ -152,14 +190,14 @@ def claim_lease(actor: Actor, project: str, ttl: int = DEFAULT_TTL, takeover: bo
 
 @command
 def release_lease(actor: Actor, project: str) -> dict:
-    """主动释放项目主控租约（持有者或看板用户可释放）。"""
+    """主动释放项目主控租约（仅持有者可释放）。"""
     with tx() as s:
         get(s, Project, project, "项目")
         row = s.get(Lease, project)
         if not row or row.expires_at <= now():
             return {"project": project, "released": False, "note": "当前无活跃租约"}
-        if actor.kind != "user" and row.session_id != actor.session:
-            raise Refused(f"只能由租约持有者 {row.actor} 或看板用户释放", next=f"需要接管请用 ap claim {project} --takeover")
+        if row.session_id != actor.session:
+            raise Refused(f"只能由租约持有者 {row.actor} 释放", next=f"需要接管请用 ap claim {project} --takeover")
         old_actor = row.actor
         s.delete(row)
         log(s, project, f"释放主控租约（原持有者 {old_actor}）", source=actor.source, actor=actor.label)
@@ -185,18 +223,11 @@ def doctor_snapshot(s: Session, actor: Actor, project: str | None = None, quota_
         if row:
             mine = bool(actor.session and row.session_id == actor.session)
             leases.append({**_lease_view(row, t), "mine": mine})
-            if actor.kind == "user":
-                checks.append({
-                    "name": f"主控租约 · {p.id}",
-                    "state": "pass",
-                    "detail": f"由 {row.actor}（{row.session_id[:16]}）持有",
-                })
-            else:
-                checks.append({
-                    "name": f"主控租约 · {p.id}",
-                    "state": "pass" if mine else "block",
-                    "detail": "本会话持有写权限" if mine else f"由 {row.actor} 持有，本会话只读（接管：ap claim {p.id} --takeover）",
-                })
+            checks.append({
+                "name": f"主控租约 · {p.id}",
+                "state": "pass" if mine or actor.kind != "agent" else "block",
+                "detail": "本会话持有写权限" if mine else f"由 {row.actor} 持有，本会话只读（接管：ap claim {p.id} --takeover）",
+            })
         else:
             checks.append({"name": f"主控租约 · {p.id}", "state": "pass", "detail": "空闲（可写，建议 ap claim 声明主控）"})
     if untrusted:
@@ -304,33 +335,66 @@ def checkpoint_save(actor: Actor, project: str, doing: str, goal: str = "", agre
     return view
 
 
+# 裁决单独记一条事件，用专门的类别标明来源：Worker 的进展和提问写不出这个类别
+RULING_CATEGORY, RULING_HEAD = "裁决", "裁决："
+# 旧格式把裁决接在修订事件末尾。新的修订事件改用“依据”开头，两者不会混淆
+OLD_AMEND_HEAD = "运行中口径修订（原因："
+OLD_AMEND = re.compile(rf"{OLD_AMEND_HEAD}.*?）：(?:(?:目标|非目标|扩权范围\(\+\d+：.*?\)|验收标准\(\d+条\))；)*裁决：(.*)", re.DOTALL)
+
+
+def rulings(s: Session, task: str) -> list[str]:
+    """任务的全部裁决，按时间顺序。旧记录当时已被截断的，照现状返回。"""
+    # 答复提问的事件以 Worker 写的问题开头，类别也是“管理”，要排除，否则问题可以冒充旧格式的裁决
+    answered = tuple(f"{q} → {a}"[:2000] for q, a in s.execute(
+        select(Decision.question, Decision.answer).where(Decision.task == task, Decision.answer.is_not(None))))
+    out = []
+    for e in s.scalars(select(Event).where(Event.task == task, or_(
+            Event.category == RULING_CATEGORY,
+            and_(Event.category == "管理", Event.text.startswith(OLD_AMEND_HEAD)))).order_by(Event.seq)):
+        if e.category == RULING_CATEGORY:
+            out.append(e.text.removeprefix(RULING_HEAD))
+        elif not e.text.startswith(answered) and (m := OLD_AMEND.fullmatch(e.text)):
+            out.append(m[1])
+    return out
+
+
 @command
 def task_amend(actor: Actor, task: str, reason: str, goal: str | None = None, non_goals: str | None = None,
                scope: list[str] | None = None, accept: list[str] | None = None, note: str = "") -> dict:
-    """运行中/审查中修订任务口径、审计扩权或记录对 Worker 提问的裁决，保留完整审计记录并失效旧审查/验证。"""
+    """实质性修订使旧证据失效。裁决与修订前后的内容写进后续任务书。"""
     from .core import LABEL
 
-    clean_reason = reason.strip()[:240]
-    if not clean_reason:
+    limits.check(("--reason", reason, limits.REASON), ("--note", note, limits.RULING))
+    if not reason.strip():
         raise Refused("修订运行中任务必须填写 --reason 说明依据")
     if goal is None and non_goals is None and not scope and not accept and not note.strip():
         raise Refused("请至少提供 --goal、--non-goals、--scope、--accept 或 --note 之一")
-    with tx() as s:
+    with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
+        check_writer(s, actor, t.project)
         if t.status not in ("running", "review", "accept"):
             raise Refused(f"{LABEL[t.status]}的任务请用 ap edit（仅执行中/待审查/待验收支持 ap amend）")
+        if scope:
+            if any(not x.strip() for x in scope):
+                raise Refused("范围不能为空")
+            others = s.scalars(select(Task).where(Task.project == t.project, Task.status.in_(("running", "review", "accept")), Task.id != t.id))
+            overlap = [f"与 {o.id} 重叠" for o in others if config.scopes_overlap(o.scope, scope)]
+            if overlap:
+                raise Refused("扩权范围与在途任务冲突", overlap)
+        before = [c["text"] for c in t.criteria]
+        if accept is not None and (not accept or any(not a.strip() for a in accept)):
+            raise Refused("请保留至少一条验收标准，每条都要写明内容")
+        old = {"目标": t.goal, "不做": t.non_goals, "范围": t.scope, "验收标准": before}
         changed = []
-        if goal is not None and goal.strip():
-            t.goal = goal.strip()
+        if goal is not None:
+            if not goal.strip():
+                raise Refused("目标不能为空")
+            t.goal = goal
             changed.append("目标")
-        if non_goals is not None and non_goals.strip():
+        if non_goals is not None:
             t.non_goals = non_goals.strip()
             changed.append("非目标")
         if scope:
-            others = s.scalars(select(Task).where(Task.project == t.project, Task.status.in_(("running", "review", "accept")), Task.id != t.id))
-            overlap = [f"与 {o.id} 重叠" for o in others if set(o.scope) & set(scope)]
-            if overlap:
-                raise Refused("扩权范围与在途任务冲突", overlap)
             merged = list(dict.fromkeys([*t.scope, *scope]))
             added = [x for x in merged if x not in t.scope]
             t.scope = merged
@@ -338,17 +402,39 @@ def task_amend(actor: Actor, task: str, reason: str, goal: str | None = None, no
                 changed.append(f"扩权范围(+{len(added)}：{', '.join(added[:3])})")
         invalidated = False
         if accept:
-            old_map = {c["text"]: c for c in t.criteria}
-            t.criteria = [old_map[a] if a in old_map else {"text": a, "state": "pending"} for a in accept]
+            remaining = list(t.criteria)
+            criteria = []
+            for a in accept:
+                match = next((c for c in remaining if c["text"] == a), None)
+                if match:
+                    remaining.remove(match)
+                criteria.append(match or {"text": a, "state": "pending"})
+            t.criteria = criteria
             t.test_review = None
             t.verified = None
             invalidated = True
             changed.append(f"验收标准({len(accept)}条)")
+        new = {"目标": t.goal, "不做": t.non_goals, "范围": t.scope, "验收标准": accept or before}
+        diff = [f"{k}改前：{v}\n{k}改后：{new[k]}" for k, v in old.items() if new[k] != v]
+        if any(old[k] != new[k] for k in ("目标", "不做", "范围")) or Counter(before) - Counter(new["验收标准"]):
+            # 用事务内已分配的编号划界，避免同毫秒启动的旧审查或迟到的正式结果被复用。
+            d = s.scalar(select(func.max(Dispatch.n)).where(Dispatch.task == task)) or 0
+            r = s.scalar(select(func.max(Run.n)).where(Run.task == task)) or 0
+            detail = "\n".join([f"截至 D-{d}、RUN-{r} 的证据已失效。依据：{reason}", *diff])
+            s.add(Event(time=now(), project=t.project, task=task, category="要求修订", source=actor.source, actor=actor.label, text=detail))
+            t.criteria = [{"text": a, "state": "pending"} for a in new["验收标准"]]
+            t.test_review = t.verified = t.risk_left = t.exempt = None
+            if t.status == "accept":
+                t.status = "review"
+            invalidated = True
         if note.strip():
-            changed.append(f"裁决：{note.strip()[:160]}")
+            changed.append(f"裁决（{len(note)} 字，全文另记）")
         t.updated_at = now()
-        text = f"运行中口径修订（原因：{clean_reason}）：{'；'.join(changed)}"
+        text = f"运行中口径修订（依据：{reason}）：{'；'.join(changed)}"
         log(s, t.project, text, task=t.id, category="管理", source=actor.source, actor=actor.label)
+        if note.strip():  # 不经过 log()：它会把超过 2000 字的正文截断
+            s.add(Event(time=now(), project=t.project, task=t.id, category=RULING_CATEGORY, source=actor.source, actor=actor.label,
+                        text=RULING_HEAD + note))
         return {"task": task, "status": LABEL[t.status], "changed": changed, "scope": t.scope, "invalidatedReview": invalidated,
                 "criteria": [f"{i}. [{c['state']}] {c['text'][:80]}" for i, c in enumerate(t.criteria, 1)]}
 
@@ -360,7 +446,6 @@ def resume(actor: Actor, project: str, claim: bool = False, takeover: bool = Fal
     from . import monitor
     from .config import config_path, parse_config
     from .core import LABEL, next_steps
-    from .db import Decision
 
     if takeover:
         claim_lease(actor, project=project, ttl=ttl, takeover=True)
@@ -396,21 +481,22 @@ def resume(actor: Actor, project: str, claim: bool = False, takeover: bool = Fal
         ]
         pending_q = [
             {"id": f"Q-{q.n}", "task": q.task, "question": q.question[:80]}
-            for q in s.scalars(select(Decision).where(Decision.project == p.id, Decision.answer.is_(None)))
+            for q in s.scalars(pending_decisions().where(Decision.project == p.id))
         ]
         recent_q = [
             {"id": f"Q-{q.n}", "task": q.task, "question": q.question[:60], "answer": q.answer[:80]}
             for q in s.scalars(select(Decision).where(Decision.project == p.id, Decision.answer.is_not(None)).order_by(Decision.n.desc()).limit(5))
         ]
         from .db import Release, Topic
-        from .topics import _prod_envs, deploy_summary
+        from .timing import local_tasks
+        from .topics import deploy_summary
 
         ptasks_all = list(s.scalars(select(Task).where(Task.project == p.id)))
         prels_all = list(s.scalars(select(Release).where(Release.project == p.id).order_by(Release.n.desc())))
-        prod_set = _prod_envs({p.id: cfg}).get(p.id, set())
+        local = local_tasks(s, [p])
         active_topics = []
         for tp in s.scalars(select(Topic).where(Topic.project == p.id, Topic.status != "archived").order_by(Topic.updated_at.desc()).limit(8)):
-            dep = deploy_summary(tp.id, ptasks_all, prels_all, prod_set)
+            dep = deploy_summary(tp, ptasks_all, prels_all, cfg, local)
             active_topics.append({
                 "id": tp.id,
                 "name": tp.name,
@@ -448,7 +534,6 @@ def project_context(actor: Actor, project: str) -> dict:
     """单项目最小恢复上下文摘要：租约、配置概况、活跃任务、待决定事项与下一步。"""
     from .config import config_path, parse_config
     from .core import LABEL, next_steps
-    from .db import Decision
 
     t = now()
     with read() as s:
@@ -470,7 +555,7 @@ def project_context(actor: Actor, project: str) -> dict:
         ]
         pending_q = [
             {"id": f"Q-{q.n}", "task": q.task, "question": q.question[:80]}
-            for q in s.scalars(select(Decision).where(Decision.project == p.id, Decision.answer.is_(None)))
+            for q in s.scalars(pending_decisions().where(Decision.project == p.id))
         ]
     nxt = next_steps(actor, project=project)
     return {

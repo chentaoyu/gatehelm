@@ -1,39 +1,44 @@
-import { Link, useNavigate } from '@tanstack/react-router'
-import { Alert, App, Button, Card, Input, Modal, Tooltip } from 'antd'
-import { useEffect, useState, type ReactNode } from 'react'
-import { RISK, SOURCE, STATUS, clock, inbox, isClosed, missingForClose, type Decision, type LogEvent, type Risk, type Source, type Status, type Task, type Tone } from './model'
-import { ProjectScaffold } from './project-scaffold'
-import { store, useScoped, useStore, live } from './store'
+import { Link } from '@tanstack/react-router'
+import { Alert, Card, Tooltip } from 'antd'
+import type { ReactNode } from 'react'
+import { RELEASE, releaseLabel, type ReleaseStatus, RISK, SOURCE, STATUS, clock, day, isClosed, missingForClose, type LogEvent, type Risk, type Source, type Status, type Task, type Tone } from './model'
+import { progress } from './progress'
+import { store, useScoped, useStore } from './store'
 
 export const Mark = ({ tone, children }: { tone: Tone; children: ReactNode }) => <span className={`mark ${tone}`}>{children}</span>
 export const StatusTag = ({ value }: { value: Status }) => <Mark tone={STATUS[value].tone}>{STATUS[value].label}</Mark>
+export const ReleaseTag = ({ status }: { status: ReleaseStatus }) => <Mark tone={RELEASE[status]}>{releaseLabel(status)}</Mark>
 export const RiskTag = ({ value }: { value: Risk }) => <Mark tone={RISK[value].tone}>{RISK[value].label}</Mark>
 export const SourceTag = ({ value }: { value: Source }) => (
   <Tooltip title={SOURCE[value].hint}><span className={`mark ${SOURCE[value].tone}`}>{SOURCE[value].label}</span></Tooltip>
 )
 
-export function useAct() {
-  const { message } = App.useApp()
-  return async (f: () => unknown, ok?: string) => {
-    try { await f(); if (ok) message.success(ok) } catch (e) { message.error((e as Error).message) }
-  }
+export function MigrationNotice({ migrations, before, added }: { migrations?: string[]; before?: string[]; added?: string[] }) {
+  if (!migrations?.length) return null
+  return <Alert type="warning" showIcon title={`包含 ${migrations.length} 个数据库迁移`} description={<>
+    {migrations.map((m) => <div key={m} className="mono">{m}</div>)}
+    <div>退回只恢复服务版本，数据库改动会保留。{before?.length === 0 && '没有备份步骤。'}</div>
+    {!!added?.length && <div>迁移需要一起部署 {added.join('、')}。</div>}
+  </>} />
 }
 
-export function TaskCard({ task, handle, onPeek }: { task: Task; handle?: ReactNode; onPeek?: (id: string) => void }) {
+export function TaskCard({ task, onPeek }: { task: Task; onPeek?: (id: string) => void }) {
   const { tasks } = useStore()
   const passed = task.criteria.filter((c) => c.state === 'pass').length
   const active = task.dispatches.find((d) => d.state !== 'finished')
   const missing = task.status === 'accept' ? missingForClose(task).length : 0
-  const waiting = isClosed(task) ? [] : (task.dependsOn ?? []).filter((id) => { const d = tasks.find((t) => t.id === id); return !d || !isClosed(d) })
+  const cancelled = task.cancelledDependencies ?? []
+  const waiting = isClosed(task) ? [] : (task.dependsOn ?? []).filter((id) => { const d = tasks.find((t) => t.id === id); return !d || (d.status !== 'cancelled' && !isClosed(d)) })
   return (
     <div className="card">
-      <div className="between nowrap"><span className="meta"><span className="mono">{task.id}</span>{task.milestone && <Mark tone="neutral">{task.milestone}</Mark>}<RiskTag value={task.risk} /></span>{handle}</div>
+      <div className="meta"><span className="mono">{task.id}</span>{task.milestone && <Mark tone="neutral">{task.milestone}</Mark>}<RiskTag value={task.risk} /></div>
       <Link to="/task/$id" params={{ id: task.id }} className="card-title">{task.title}</Link>
       <div className="between">
         <div className="meta">
           <span>{task.criteria.length ? `验收 ${passed}/${task.criteria.length}` : '还没有验收标准'}</span>
           {active && <span>{active.tool} · {active.state === 'lost' ? '需要核实' : `${active.minutes} 分钟`}</span>}
-          {task.status === 'accept' && <span>{missing ? `还缺 ${missing} 项` : '可以关闭'}</span>}
+          {task.status === 'accept' && <span>{missing ? `还缺 ${missing} 项` : '待主会话关闭'}</span>}
+          {cancelled.length > 0 && <Mark tone="warn">依赖已取消：{cancelled.join('、')}</Mark>}
           {waiting.length > 0 && <span>等待 {waiting.join('、')}</span>}
         </div>
         {onPeek && <button type="button" className="wb-peek-btn" aria-label={`检视 ${task.id}`} onClick={() => onPeek(task.id)}>检视</button>}
@@ -62,134 +67,6 @@ export function Feed({ events, limit }: { events: LogEvent[]; limit?: number }) 
   )
 }
 
-export function DecisionItem({ d, onNavigate }: { d: Decision; onNavigate?: () => void }) {
-  const act = useAct()
-  const { connected } = useScoped()
-  return (
-    <li>
-      <div className="meta">{d.task && <Link to="/task/$id" params={{ id: d.task }} onClick={onNavigate}>{d.task}</Link>}</div>
-      <div style={{ fontWeight: 500, margin: '2px 0' }}>{d.question}</div>
-      <div className="muted" style={{ marginBottom: 8 }}>{d.why}</div>
-      <div className="between" style={{ justifyContent: 'flex-start' }}>
-        {d.options.map((o) => (
-          <Button key={o} size="small" type={o === d.recommended ? 'primary' : 'default'} disabled={!connected}
-            onClick={() => act(() => store.answer(d.id, o), '已记录，主会话下次查询时会读到')}>{o}</Button>
-        ))}
-      </div>
-    </li>
-  )
-}
-
-export function useInboxCount() {
-  const box = inbox(useScoped())
-  return box.questions.length + box.acceptable.length + box.mergeable.length + box.deployable.length + box.untrusted.length + box.lost.length + box.failed.length
-}
-
-// 抽屉只有 400px，操作链接整体换行，不拆字
-const whole = { display: 'inline-block', whiteSpace: 'nowrap' } as const
-
-/** 所有等用户处理的事，总览和右上角共用。onNavigate：点了跳转就收起外层抽屉，已在目标页时也一样 */
-export function InboxList({ onNavigate }: { onNavigate?: () => void }) {
-  const navigate = useNavigate()
-  const scoped = useScoped()
-  const box = inbox(scoped)
-  const [trusting, setTrusting] = useState<string>()
-  /** 纯代码合并交付或没有部署环境的项目，合入后没有部署这一步 */
-  const deploys = (project: string) => scoped.allProjects.find((p) => p.id === project)?.deliveryMode !== 'merge_only' && scoped.environments.some((e) => e.project === project)
-  if (!useInboxCount()) return <div className="empty">没有等你处理的事</div>
-  return (
-    <>
-      <ul className="rows">
-        {box.questions.map((d) => <DecisionItem key={d.id} d={d} onNavigate={onNavigate} />)}
-        {box.lost.map((d) => (
-          <li key={d.id}>
-            <div className="meta"><span className="mono">{d.id}</span><Link to="/task/$id" params={{ id: d.task.id }} onClick={onNavigate}>{d.task.id}</Link></div>
-            <div style={{ fontWeight: 500, margin: '2px 0' }}>Worker 需要核实：{d.action}</div>
-            <div className="muted">平台不会自动重派。请主会话运行 <span className="mono">ap worker {d.id}</span> 处理。</div>
-          </li>
-        ))}
-        {box.acceptable.map((t) => (
-          <li key={t.id}>
-            <div className="meta"><Link to="/task/$id" params={{ id: t.id }} onClick={onNavigate}>{t.id}</Link></div>
-            <div style={{ fontWeight: 500, margin: '2px 0' }}>可以验收：{t.title}</div>
-            <div className="muted">证据齐全。<Link to="/task/$id" params={{ id: t.id }} onClick={onNavigate} style={whole}>查看并验收</Link></div>
-          </li>
-        ))}
-        {box.mergeable.map((m) => (
-          <li key={`merge-${m.id}`}>
-            <div className="meta"><span className="mono">{m.integration?.id}</span><Link to="/topics" search={{ id: m.id }} onClick={onNavigate}>{m.id}</Link></div>
-            <div style={{ fontWeight: 500, margin: '2px 0' }}>可以合入主线：{m.name}</div>
-            <div className="muted">交叉验证已通过（{m.integration?.commit}）。<Link to="/topics" search={{ id: m.id }} onClick={onNavigate} style={whole}>前往画布{deploys(m.project) ? '合入并部署' : '合入主线'}</Link></div>
-          </li>
-        ))}
-        {box.failed.map((r) => (
-          <li key={r.id}>
-            <div className="meta"><span className="mono">{r.id}</span></div>
-            <div style={{ fontWeight: 500, margin: '2px 0' }}>{r.status}：{scoped.allProjects.find((p) => p.id === r.project)?.name} {r.version}</div>
-            <div className="muted">现网可能需要处理。<Link to="/releases" search={{ release: r.id }} onClick={onNavigate} style={whole}>查看</Link></div>
-          </li>
-        ))}
-        {box.deployable.map((r) => (
-          <li key={r.id}>
-            <div className="meta"><span className="mono">{r.id}</span></div>
-            <div style={{ fontWeight: 500, margin: '2px 0' }}>可以部署：{scoped.allProjects.find((p) => p.id === r.project)?.name} {r.version}</div>
-            <div className="muted" style={{ marginBottom: 8 }}>检查已通过，可退回 {r.rollbackTo?.version}。</div>
-            <Button size="small" type="primary" style={{ whiteSpace: 'nowrap' }}
-              onClick={() => { onNavigate?.(); void navigate({ to: '/releases', search: { release: r.id }, resetScroll: false }) }}>查看并批准</Button>
-          </li>
-        ))}
-        {box.untrusted.map((p) => (
-          <li key={p.id}>
-            <div style={{ fontWeight: 500, marginBottom: 8 }}>确认是否信任：{p.name}</div>
-            <Button size="small" disabled={!scoped.connected} onClick={() => setTrusting(p.id)}>查看并确认</Button>
-          </li>
-        ))}
-      </ul>
-      <TrustModal id={trusting} onClose={() => setTrusting(undefined)} />
-    </>
-  )
-}
-
-export function TrustModal({ id, onClose }: { id?: string; onClose: () => void }) {
-  const act = useAct()
-  const project = useStore().projects.find((p) => p.id === id)
-  const [command, setCommand] = useState('')
-  // 记住打开窗口时看到的配置，期间被改动时后台会拒绝
-  const [seen, setSeen] = useState<string>()
-  const [shown, setShown] = useState<string>()
-  const [diff, setDiff] = useState<string>()
-  /** 打开配置与编排时先收起本窗口；回来时配置可能已经改过，重新记录看到的内容 */
-  const [configuring, setConfiguring] = useState(false)
-  useEffect(() => { setConfiguring(false) }, [id])
-  useEffect(() => { if (!configuring) { setSeen(project?.configHash); setShown(project?.testCommand); setDiff(project?.configDiff) } }, [id, configuring])
-  return (<>
-    <Modal title={`确认信任：${project?.name ?? ''}`} open={!!project && !configuring} okText="确认信任" cancelText="取消" okButtonProps={{ disabled: live ? !!project?.configError : !command.trim() }} onCancel={onClose}
-      onOk={() => act(async () => { await store.trust(id!, live ? seen ?? '' : command); setCommand(''); onClose() }, '已确认，可以派工')}>
-      <p>确认后，Worker 可以在这个项目的独立工作树里修改代码，平台会运行下面的测试命令。</p>
-      {project?.configError && <Alert type="error" showIcon title="项目配置有误" description={project.configError} style={{ marginBottom: 12 }} />}
-      {live ? <div>将运行：<b>{shown ?? '配置有误，请先修正'}</b><div className="muted">来自 projects/{id}/project.yaml，之后改动需要重新确认</div>{diff && <><div style={{ marginTop: 12 }}>上次确认后的改动（- 原来，+ 现在）</div><pre className="log" tabIndex={0} aria-label="配置改动">{diff}</pre></>}</div> : <>
-        <label htmlFor="command">测试命令</label>
-        <Input id="command" className="mono" value={command} onChange={(e) => setCommand(e.target.value)} placeholder="pnpm test" style={{ marginTop: 8 }} />
-      </>}
-      <Button type="link" style={{ padding: 0, marginTop: 8 }} onClick={() => setConfiguring(true)}>配置与 Agent 编排</Button>
-    </Modal>
-    <ProjectScaffold id={configuring ? id : undefined} onClose={() => setConfiguring(false)} onTrust={() => setConfiguring(false)} />
-  </>)
-}
-
-export function ReturnModal({ id, onClose }: { id?: string; onClose: () => void }) {
-  const act = useAct()
-  const { connected } = useStore()
-  const [reason, setReason] = useState('')
-  return (
-    <Modal title={`退回返修：${id ?? ''}`} open={!!id} okText="退回" cancelText="取消" okButtonProps={{ disabled: !reason.trim() || !connected }} onCancel={onClose}
-      onOk={() => act(async () => { await store.sendBack(id!, reason); setReason(''); onClose() }, '已退回，原因已写入日志')}>
-      <label htmlFor="reason">原因会写入日志，并交给主会话</label>
-      <Input.TextArea id="reason" rows={3} maxLength={300} value={reason} onChange={(e) => setReason(e.target.value)} style={{ marginTop: 8 }} />
-    </Modal>
-  )
-}
-
 export function Activity() {
   const { events } = useScoped()
   return <Card size="small" title="实时动态" extra={<Link to="/logs">全部日志</Link>}><Feed events={events} limit={8} /></Card>
@@ -199,4 +76,36 @@ export function Offline() {
   const { connected, syncedAt } = useScoped()
   if (connected) return null
   return <Alert banner type="warning" title={`连接已断开。画面停在 ${clock(syncedAt)}，不是实时数据，恢复后会自动补齐。`} />
+}
+
+export function TaskOwner({ task }: { task: Task }) {
+  if (isClosed(task) || task.status === 'cancelled') return null
+  const active = task.dispatches.find((d) => d.state === 'running')
+  return <span className="muted">{active ? `${active.tool} · ${active.kind}中` :
+    task.status === 'review' ? '由主会话跟进，等待独立审查' : '由主会话处理'}</span>
+}
+
+export function useInboxCount() {
+  return progress(useScoped()).length
+}
+
+export function InboxList({ onNavigate }: { onNavigate?: () => void }) {
+  const items = progress(useScoped())
+  if (!items.length) return <div className="empty">暂无进展或需要关注的事项</div>
+  return <ul className="rows progress-list" aria-label="最近进展与需要关注">
+    {items.map(({ kind, id, status, title, at, attention }) => (
+      <li key={`${kind}-${id}-${status}`}>
+        <div className="between">
+          <Mark tone={attention || status === '已回退' ? 'warn' : 'ok'}>{status}</Mark>
+          {at > 0 && <span className="muted">{day(at)} {clock(at).slice(0, 5)}</span>}
+        </div>
+        <div>{kind === 'task' ? <Link to="/task/$id" params={{ id }} onClick={onNavigate}>{id}</Link>
+          : kind === 'topic' ? <Link to="/topics" search={{ id, history: true }} onClick={onNavigate}>{id}</Link>
+          : kind === 'run' ? <Link to="/runs/$id" params={{ id }} onClick={onNavigate}>{id}</Link>
+          : kind === 'release' ? <Link to="/release/$id" params={{ id }} onClick={onNavigate}>{id}</Link>
+          : <Link to="/" onClick={() => { store.selectProject(id); onNavigate?.() }}>{id}</Link>} {title}</div>
+        {attention && <div className="muted">由主会话处理</div>}
+      </li>
+    ))}
+  </ul>
 }

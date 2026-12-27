@@ -3,6 +3,11 @@ name: 市场日报
 instructions: [AGENTS.md]
 risk_high: ["submissions/**"]   # 投稿服务和凭据处理
 tests: platform                 # 项目本身没有测试框架，测试代码由平台保存
+rules:
+  - match: ["**"]
+    notes:
+      - "每条验收标准至少有一个反例测试，功能坏掉时该测试必须失败；不要只断言空结果或过宽的异常类型。"
+      - "异步或懒加载内容要等到目标元素明确出现后再断言，不要依赖默认等待时间或固定休眠。"
 verify:
   - { name: 单元测试, use: pytest, path: unit, requirements: submissions/requirements.txt, timeout_s: 180 }
   - { name: 浏览器测试, use: playwright, path: browser, serve: ., timeout_s: 300 }

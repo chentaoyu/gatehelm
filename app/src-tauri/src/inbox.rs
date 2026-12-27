@@ -40,24 +40,20 @@ pub fn board_url(base: &str, path: &str) -> String {
 mod tests {
     use super::*;
 
-    fn item(id: &str) -> Item {
-        Item { id: id.into(), title: "t".into(), text: "x".into(), path: "/".into() }
-    }
-
+    /// 清单第 52 条
     #[test]
-    fn notifies_only_new_items() {
+    fn notifies_only_new_items_and_opens_only_board_pages() {
+        let item = |id: &str| Item { id: id.into(), title: "t".into(), text: "x".into(), path: "/".into() };
         let mut seen = Seen::default();
         assert!(seen.update(&[item("a"), item("b")]).is_empty(), "启动时已有的不通知");
-        assert!(seen.update(&[item("a"), item("b")]).is_empty());
-        assert_eq!(seen.update(&[item("b"), item("c")]), vec![item("c")]);
-        assert!(seen.update(&[]).is_empty());
-        assert_eq!(seen.update(&[item("c")]), vec![item("c")], "再次出现时重新通知");
-    }
+        assert!(seen.update(&[item("a"), item("b")]).is_empty(), "没有变化不通知");
+        assert_eq!(seen.update(&[item("b"), item("c")]), [item("c")]);
+        assert!(seen.update(&[item("b")]).is_empty());
+        assert_eq!(seen.update(&[item("b"), item("c")]), [item("c")], "处理完又出现的重新通知");
 
-    #[test]
-    fn only_board_paths() {
         assert_eq!(board_url("http://x", "/task/MD-1"), "http://x/#/task/MD-1");
-        assert_eq!(board_url("http://x", "https://evil"), "http://x/#/");
-        assert_eq!(board_url("http://x", "/a?b=javascript:"), "http://x/#/");
+        for bad in ["https://evil", "//evil.com", "/a?b=javascript:", "/a@evil", "task/MD-1", ""] {
+            assert_eq!(board_url("http://x", bad), "http://x/#/", "{bad}");
+        }
     }
 }

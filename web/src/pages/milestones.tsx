@@ -1,12 +1,11 @@
 import { CheckCircleFilled, ClockCircleOutlined } from '@ant-design/icons'
 import { Link } from '@tanstack/react-router'
 import { Card, Collapse, Empty, Progress, Timeline } from 'antd'
-import { HEALTH, RELEASE, clock, day, isClosed, milestoneState, type Health, type Milestone, type Task, type Tone } from '../model'
-import { Mark, StatusTag } from '../parts'
+import { DEPLOY, HEALTH, clock, day, deployLabel, isClosed, milestoneState, type Health, type Milestone, type Task } from '../model'
+import { Mark, StatusTag, ReleaseTag } from '../parts'
 import { useScoped, useStore } from '../store'
 
 const dot = { ok: 'var(--ok)', bad: 'var(--bad)', warn: 'var(--warn)', accent: 'var(--accent)', neutral: 'var(--muted)' }
-const deployTone: Record<string, Tone> = { 已上线: 'ok', 部分上线: 'accent', 未部署: 'neutral', 已回退: 'warn' }
 
 function due(m: Milestone, health: Health) {
   if (!m.target) return '未设截止日'
@@ -90,7 +89,7 @@ export function Milestones() {
                       <li key={r.id}>
                         <div className="between">
                           <Link to="/releases"><span className="mono">{r.id}</span> · <span className="mono">{r.version}</span></Link>
-                          <span className="marks"><Mark tone="neutral">{r.env}</Mark><Mark tone={RELEASE[r.status]}>{r.status}</Mark></span>
+                          <span className="marks"><Mark tone="neutral">{r.env}</Mark><ReleaseTag status={r.status} /></span>
                         </div>
                         <div className="muted">{day(r.updatedAt)} {clock(r.updatedAt).slice(0, 5)}</div>
                       </li>
@@ -103,12 +102,12 @@ export function Milestones() {
               key: m.id, color: dot[HEALTH[s.health]],
               content: (
                 <Card
-                  size="small"
+                  size="small" className="ob-card"
                   title={<span><span className="mono">{m.id}</span> {m.name}</span>}
                   extra={(
-                    <span className="marks">
+                    <span className="marks ob-wrap">
                       <Mark tone={HEALTH[s.health]}>{s.health}</Mark>
-                      {dep && <Mark tone={deployTone[dep.state] ?? 'neutral'}>{dep.state}{dep.state === '部分上线' ? ` ${dep.liveTasks}/${dep.totalTasks}` : ''}</Mark>}
+                      {dep && <Mark tone={DEPLOY[dep.state]}>{deployLabel(dep)}</Mark>}
                     </span>
                   )}
                 >

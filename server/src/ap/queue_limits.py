@@ -1,0 +1,303 @@
+"""单服务验证调度。Run 和第 0 步是持久队列，获得名额后才交给 DBOS 执行。"""
+import logging
+import os
+import signal
+import subprocess
+import threading
+import time
+from collections import Counter
+from typing import Annotated
+
+from dbos import DBOS, SetWorkflowID
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import select
+
+from .config import DATA, Refused
+from .core import Actor, command, get
+from .db import Project, Run, Step, bump, read, tx
+
+READY = "verify-ready"
+DEFAULT_PROJECT = 2
+_PATH = DATA / "queue-limits.json"
+_changed = threading.Event()
+_stopping = threading.Event()
+_thread: threading.Thread | None = None
+# 仅覆盖从 DBOS 接单到第 0 步落库的窗口。重启时从工作流所属队列恢复。
+_starting: set[int] = set()
+
+
+Limit = Annotated[int, Field(ge=1, le=8, strict=True)]
+
+
+class Limits(BaseModel):
+    total: Limit = 4
+    projects: dict[str, Limit] = Field(default_factory=dict)
+
+
+def limits(*, repair: bool = False) -> Limits:
+    try:
+        return Limits.model_validate_json(_PATH.read_bytes(), strict=True)
+    except FileNotFoundError:
+        return Limits()
+    except (ValidationError, OSError) as e:
+        if repair and isinstance(e, ValidationError):
+            return Limits()
+        raise Refused(f"无法读取验证并发配置，请检查 {_PATH}") from e
+
+
+def _active(s):
+    return s.execute(select(Run, Step.state).join(Step, Step.run == Run.n).where(
+        Run.status == "运行中", Run.release.is_(None), Step.i == 0,
+    ).order_by(Run.trial, Run.n)).all()
+
+
+def _waiting(rows):
+    # 先列已获名额、即将开始的运行，再按正式/集成优先，同级按入队序号。
+    reserved = _starting.copy()
+    return sorted((r for r, state in rows if state == "pending"), key=lambda r: r.n not in reserved)
+
+
+def _positions(rows) -> dict[int, dict]:
+    counts = Counter()
+    result = {}
+    for r in _waiting(rows):
+        counts[r.project] += 1
+        result[r.n] = {"position": counts[r.project], "since": r.started_at}
+    return result
+
+
+def positions(s) -> dict[int, dict]:
+    return _positions(_active(s))
+
+
+@command
+def queue_status(actor: Actor) -> dict:
+    with read() as s:
+        cfg, rows = limits(), _active(s)
+        projects = {p: cfg.projects.get(p, DEFAULT_PROJECT) for p in s.scalars(select(Project.id).order_by(Project.id))}
+        waiting = _positions(rows)
+        items = {r.n: {"run": f"RUN-{r.n}", "project": r.project, "task": r.task,
+                       "kind": "试跑" if r.trial else r.phase or "正式"} for r, _ in rows}
+        return {"total": cfg.total, "default": DEFAULT_PROJECT, "projects": projects,
+                "执行中": [item for n, item in items.items() if n not in waiting],
+                "排队中": [items[n] | q for n, q in waiting.items()]}
+
+
+@command
+def queue_config(actor: Actor, total: Limit | None = None, project: str | None = None, limit: Limit | None = None) -> dict:
+    if actor.kind != "agent":
+        raise Refused("仅主会话可设置验证并发")
+    if (project is None) != (limit is None) or (total is None and limit is None):
+        raise Refused("请指定 --total 或同时指定 --project 和 --limit")
+    with tx() as s:
+        cfg = limits(repair=True)
+        if total is not None:
+            cfg.total = total
+        if project is not None and limit is not None:
+            get(s, Project, project, "项目")
+            cfg.projects[project] = limit
+        tmp = _PATH.with_suffix(".tmp")
+        tmp.write_text(cfg.model_dump_json() + "\n")
+        tmp.replace(_PATH)
+    wake()
+    bump()
+    return queue_status(actor)
+
+
+def wake() -> None:
+    _changed.set()
+
+
+def _matches_git(command: str, expected: str) -> bool:
+    executable, _, args = command.partition(" ")
+    return executable.rsplit("/", 1)[-1] == "git" and "git " + args == expected
+
+
+def _wait_exit(pid: int, started: str) -> None:
+    for _ in range(100):
+        state = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+                               capture_output=True, text=True).stdout.split()
+        if not state or state[0].startswith("Z") or state[1:] != started.split():
+            return
+        time.sleep(0.02)
+    raise Refused(f"检出进程 {pid} 仍未退出")
+
+
+def _legacy_checkout(expected: str) -> None:
+    """旧版未登记 PID，也没有独立进程组。只处理命令完全匹配的 Git 及其子进程。"""
+    from .pipeline import born
+
+    processes = subprocess.run(["ps", "-Aww", "-o", "pid=,ppid=,lstart=,command="],
+                               check=True, capture_output=True, text=True, errors="replace")
+    children = {}
+    roots = []
+    for line in processes.stdout.splitlines():
+        parts = line.split(None, 7)
+        if len(parts) != 8 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        pid, parent = map(int, parts[:2])
+        started = " ".join(parts[2:7])
+        children.setdefault(parent, []).append((pid, started))
+        if _matches_git(parts[7], expected):
+            roots.append((pid, started))
+
+    def stop(pid, started):
+        if " ".join(born(pid).split()) != started:
+            return
+        for child in children.get(pid, []):
+            stop(*child)
+        try:
+            if " ".join(born(pid).split()) == started:
+                os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    for root in roots:
+        stop(*root)
+        _wait_exit(*root)
+
+
+def _stop_checkout(r: Run, mark: str | None) -> None:
+    """只结束本次检出的独立会话。即使 PID 被复用，也不能误杀其他命令。"""
+    from .pipeline import born, checkout_command
+
+    expected = " ".join(checkout_command(r))
+    if not mark:
+        _legacy_checkout(expected)
+        return
+    pid_text, _, started = mark.partition(" ")
+    if not pid_text.isdigit() or not started:
+        return
+    pid = int(pid_text)
+    cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid_text],
+                         text=True, capture_output=True).stdout.strip()
+    if not _matches_git(cmd, expected) or born(pid) != started:
+        return
+    try:
+        if os.getpgid(pid) != pid:
+            return
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    _wait_exit(pid, started)
+
+
+def recover_checkouts() -> None:
+    """在 DBOS 启动恢复之前处理上次的检出，以及终态落库后尚未删除的运行目录。"""
+    from .pipeline import clean_run, run_dir
+
+    with read() as s:
+        for rd in (DATA / "runs").glob("RUN-*"):
+            suffix = rd.name[4:]
+            if not suffix.isdigit() or rd.is_symlink() or rd != run_dir(int(suffix)):
+                continue
+            r = s.get(Run, int(suffix))
+            if not r or r.release:
+                continue
+            step = s.get(Step, (r.n, 0))
+            if not step or step.spec.get("do") != "checkout":
+                continue
+            if step.state == "running" or (step.state == "skipped" and step.attempts):
+                _stop_checkout(r, step.process)
+            if r.status != "运行中":
+                try:
+                    clean_run(r.n, r.project)
+                except (OSError, Refused, subprocess.TimeoutExpired):
+                    logging.exception("清理 RUN-%s 残留失败，下次启动重试", r.n)
+
+
+def _admit(s, n: int, status) -> None:
+    from .pipeline import verify
+
+    key = f"RUN-{n}"
+    if status is None:
+        kinds = [x.spec["do"] for x in s.scalars(select(Step).where(Step.run == n).order_by(Step.i))]
+        with SetWorkflowID(key):
+            DBOS.enqueue_workflow(READY, verify, n, kinds)
+    elif status.queue_name == "verify":
+        # 旧队列没有消费者。沿用原工作流及步骤日志，只有调度器能将它移入执行队列。
+        DBOS.resume_workflow(key, queue_name=READY)
+    DBOS.wake_queue(READY)
+
+
+def _fill(s, rows, workflows) -> None:
+    used = Counter(r.project for r, state in rows if state != "pending" or r.n in _starting)
+    starting = {r.project for r, _ in rows if r.n in _starting}
+    cfg = limits()
+    for r in _waiting(rows):
+        if used.total() >= cfg.total:
+            break
+        # 同项目先等前一项的第 0 步落库，避免同批工作流被并行线程逆序启动。
+        if r.project in starting or used[r.project] >= cfg.projects.get(r.project, DEFAULT_PROJECT):
+            continue
+        _admit(s, r.n, workflows.get(f"RUN-{r.n}"))
+        _starting.add(r.n)
+        starting.add(r.project)
+        used[r.project] += 1
+
+
+def _schedule() -> bool:
+    from .pipeline import _finish
+
+    # 与新增、取消、步骤落库和配置更新共用平台写锁。名额按运行计，跨步骤保留。
+    with tx() as s:
+        rows = _active(s)
+        ids = [f"RUN-{r.n}" for r, _ in rows]
+        workflows = {w.workflow_id: w for w in DBOS.list_workflows(
+            workflow_ids=ids, load_input=False, load_output=False,
+        )} if ids else {}
+        # 未入队、恢复中、挂起等均不能当作失败。仅处理 DBOS 明确终止而业务库未结算的运行。
+        ended = {}
+        reserved = set()
+        for r, state in rows:
+            wf = workflows.get(f"RUN-{r.n}")
+            if wf and wf.status in ("ERROR", "CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED", "SUCCESS"):
+                ended[r.n] = wf.status
+            elif state != "pending":
+                if not wf or wf.queue_name == "verify":
+                    _admit(s, r.n, wf)
+            elif wf and wf.queue_name == READY:
+                reserved.add(r.n)
+        _starting.clear()
+        _starting.update(reserved)
+        if not ended:
+            if rows:
+                _fill(s, rows, workflows)
+            return bool(rows)
+    # 结算可能清理 Git 工作目录，不持写锁等待。结算完成后重新计算名额。
+    for n, status in ended.items():
+        _finish(n, False, status)
+    wake()
+    return True
+
+
+def _dispatch() -> None:
+    busy = False
+    while True:
+        # 第 0 步落库前或工作流自身出错时没有 finish 唤醒，仍需核对终态。
+        _changed.wait(timeout=1 if busy else None)
+        _changed.clear()
+        if _stopping.is_set():
+            return
+        try:
+            busy = _schedule()
+        except Exception:
+            logging.exception("验证调度失败，保留排队记录并重试")
+            _stopping.wait(2)
+            wake()
+
+
+def start() -> None:
+    global _thread
+    _starting.clear()
+    _stopping.clear()
+    _thread = threading.Thread(target=_dispatch, name="verify-scheduler", daemon=True)
+    _thread.start()
+    wake()
+
+
+def stop() -> None:
+    _stopping.set()
+    wake()
+    if _thread:
+        _thread.join()

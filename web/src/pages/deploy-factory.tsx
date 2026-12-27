@@ -168,7 +168,7 @@ export function DeployFactoryCanvas({
       <div className="rf-legend">
         <span><i className="rf-dot st-ok" />运行正常/已通过</span>
         <span><i className="rf-dot st-run" />构建或滚动更新中</span>
-        <span><i className="rf-dot st-warn" />落后/漂移/待批准</span>
+        <span><i className="rf-dot st-warn" />落后/漂移/待处理</span>
         <span><i className="rf-dot st-bad" />异常/回滚</span>
         <span><i className="rf-dot st-wait" />第三方只读/待机</span>
         <span><i className="df-legend-target" />本次发布目标</span>

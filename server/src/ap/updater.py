@@ -1,0 +1,442 @@
+"""安装版的更新事务。独立进程从数据目录执行这个文件，只能依赖标准库。"""
+import contextlib
+import ctypes
+import http.client
+import json
+import os
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+
+def _lock(file) -> bool:
+    import fcntl
+    try:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def _read(data: Path) -> dict:
+    try:
+        return json.loads((data / "update.json").read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def _save(data: Path, state: dict, **changes):
+    state.update(changes, updatedAt=int(time.time() * 1000))
+    tmp = data / "update.json.tmp"
+    with tmp.open("w") as f:
+        json.dump(state, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(data / "update.json")
+
+
+def status(data: Path) -> dict:
+    state = _read(data)
+    return {k: state[k] for k in ("status", "message", "current", "target", "updatedAt", "pid", "restored", "database") if k in state}
+
+
+def frozen(data: Path) -> bool:
+    return (data / "update-active").exists() and _read(data).get("frozen", False)
+
+
+def ready(session: str) -> dict:
+    """由当前服务检查全平台，不能只检查发起会话所在的项目。"""
+    from sqlalchemy import and_, or_, select
+
+    from .config import APP_VERSION, DATA, Refused, install_mode
+    from .db import Dispatch, Integration, Lease, Release, Run, now, read
+    if install_mode() != "installed":
+        raise Refused("源码运行时不支持安装版更新")
+    with read() as s:
+        for label, query in (
+            ("Worker", select(Dispatch.task).where(Dispatch.state == "running")),
+            ("部署", select(Release.project).where(Release.status.in_(("准备中", "部署中", "退回中")))),
+            ("流水线", select(Run.project).where(Run.status == "运行中")),
+            ("集成", select(Integration.project).where(or_(
+                Integration.status.in_(("合并中", "验证中")),
+                and_(Integration.status == "待合入", Integration.merged_by.is_not(None), Integration.merged_at.is_(None)),
+            ))),
+            ("其他主会话", select(Lease.project).where(Lease.expires_at > now(), Lease.session_id != session)),
+        ):
+            if key := s.scalar(query.limit(1)):
+                raise Refused(f"{key} 有运行中的{label}，请等工作结束后再更新")
+    return {"home": str(DATA.parent), "version": APP_VERSION, "pid": os.getpid()}
+
+
+def service_guard(data: Path):
+    """在打开数据库前持锁，进程退出时释放。恢复时即使健康接口尚未就绪也能等它退出。"""
+    launch = os.environ.pop("GATEHELM_UPDATE_START", None)
+    if launch:
+        # 父进程必须先把 PID 落盘。否则一次恰好在 Popen 后的中断会留下无法辨认的子进程。
+        for _ in range(100):
+            state = _read(data)
+            if launch != state.get("launch") or state.get("started") == os.getpid():
+                break
+            time.sleep(0.05)
+    file = (data / "service.lock").open("a+")
+    if not _lock(file):
+        raise RuntimeError("已有服务正在使用数据目录")
+    file.seek(0)
+    file.truncate()
+    file.write(str(os.getpid()))
+    file.flush()
+    # 启动器被杀后迟到的子进程不能在恢复过程中打开数据库。
+    if launch or (data / "update-active").exists():
+        state = _read(data)
+        if not launch or launch != state.get("launch") or state.get("started") != os.getpid():
+            raise RuntimeError("更新中，请稍后启动")
+    return file
+
+
+def update(status: bool = False, check: bool = False):
+    """更新 macOS 安装版。--check 只查新版，--status 查看进度和上次结果。"""
+    from . import clients
+    from .cli import _session_id, out
+    from .config import APP_VERSION, DATA, PORT, Refused, install_mode, pkg_root
+    if "AP_TOKEN_FILE" in os.environ:
+        raise Refused("Worker 不能执行更新")
+    if install_mode() != "installed":
+        raise Refused("源码运行时不支持更新，请在源码仓库管理版本")
+    if sys.platform != "darwin":
+        raise Refused("仅 macOS 安装版支持更新")
+    if check and status:
+        raise Refused("--check 和 --status 不能同时使用")
+    if status:
+        out(_progress(DATA))
+    if not check and (DATA / "update-active").exists():
+        _guard(DATA, "update")
+        return
+    latest = clients.check_latest_version(force=True)
+    if latest["error"]:
+        raise Refused(latest["error"])
+    if check or not latest["hasUpdate"]:
+        out({k: latest[k] for k in ("current", "latest", "hasUpdate")} |
+            {"message": "发现新版" if latest["hasUpdate"] else "当前已是最新版本"})
+    app = pkg_root.parent.parent.parent
+    if app.name != "Gatehelm.app" or pkg_root != app / "Contents/Resources/runtime" or not (pkg_root / "VERSION").is_file():
+        raise Refused("找不到当前安装的 Gatehelm.app")
+    if os.environ.get("GATEHELM_APP_DIR") and Path(os.environ["GATEHELM_APP_DIR"]).resolve() != app.parent:
+        raise Refused("安装目录与当前运行的 App 不一致")
+    try:
+        with (DATA / "update.lock").open("a") as lock:
+            if _lock(lock) and not (DATA / "update-active").exists():
+                state = dict(current=APP_VERSION, target=latest["latest"], port=PORT, session=_session_id()[:80],
+                             app=str(app), inode=app.stat().st_ino, status="running", message="正在准备更新")
+                job = Job(DATA, state, lock.fileno())
+                job.check()
+                job.launch(pkg_root / "scripts/install.sh")
+    except (OSError, RuntimeError, ValueError, http.client.HTTPException) as e:
+        raise Refused(f"更新未开始：{e}", next="确认已安装完整版、服务已启动且目录可写") from e
+    out(_progress(DATA))
+
+
+def _progress(data: Path) -> dict:
+    return {"progress": str(data / "update.json"), **(status(data) or {"message": "暂无更新记录"})}
+
+
+def _swap(app: Path, staged: Path):
+    # macOS renamex_np(RENAME_SWAP)，两侧目录在同一文件系统。路径始终可启动。
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renamex_np(os.fsencode(app), os.fsencode(staged), 2):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+class Job:
+    def __init__(self, data: Path, state: dict, fd: int):
+        self.data, self.state, self.fd = data, state, fd
+        self.app = Path(state["app"])
+        self.home = data.parent
+        self.venv = self.home / ".venv"
+        self.previous = self.home / ".venv.before-update"
+        self.runner = data / "update-active"
+        self.db = data / "platform.sqlite"
+
+    @property
+    def tmp(self):
+        return Path(self.state["tmp"])
+
+    @property
+    def staged(self):
+        return self.tmp / "unpacked/Gatehelm.app"
+
+    def save(self, message, **changes):
+        _save(self.data, self.state, message=message, **changes)
+
+    def request(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.state["port"], timeout=2)
+        try:
+            headers = {}
+            if path == "update-ready":
+                headers = {"Authorization": "Bearer " + (self.data / "token").read_text(), "X-AP-Session": quote(self.state["session"])}
+            conn.request("GET", f"/api/{path}", headers=headers)
+            response = conn.getresponse()
+            body = json.loads(response.read())
+            if response.status != 200 or body.get("home") != str(self.home):
+                raise RuntimeError(body.get("error") or "端口被其他服务占用")
+            return body
+        finally:
+            conn.close()
+
+    def check(self):
+        info = self.request("update-ready")
+        if info["version"] != self.state["current"] or info["pid"] != self.state.setdefault("oldPid", info["pid"]):
+            raise RuntimeError("服务版本或进程已变化")
+        if self.service_pid() != info["pid"]:
+            raise RuntimeError("无法核对旧服务的进程锁")
+        if self.previous.exists() or not (self.venv / "bin/ap").is_file():
+            raise RuntimeError("请先检查旧版虚拟环境和未完成的恢复")
+        if not os.access(self.app.parent, os.W_OK | os.X_OK):
+            raise RuntimeError(f"安装目录不可写：{self.app.parent}")
+        # 给压缩包、解包、依赖和升级前副本预留空间。同卷时合并预算。
+        bundle = max(512 << 20, 2 * sum(p.stat().st_size for p in self.app.rglob("*") if p.is_file()))
+        runtime = (512 << 20) + self.db.stat().st_size * 2
+        if self.home.stat().st_dev == self.app.stat().st_dev:
+            runtime += bundle
+        for folder, need in ((self.app.parent, bundle), (self.home, runtime)):
+            if shutil.disk_usage(folder).free < need:
+                raise RuntimeError(f"{folder} 磁盘空间不足，至少需要 {need >> 20} MiB")
+
+    def launch(self, installer: Path):
+        # 保留可独立执行的恢复入口，哪怕 App 已被替换、虚拟环境只建了一半。
+        script = self.data / "update-worker.py"
+        if Path(sys.executable).resolve().is_relative_to(self.venv):
+            raise RuntimeError("无法独立于旧虚拟环境执行更新")
+        shutil.copyfile(__file__, script)
+        shutil.copyfile(installer, self.data / "update-install.sh")
+        command = [str(Path(sys.executable).resolve()), "-I", "-S", str(script)]
+        launcher = self.runner.with_suffix(".tmp")
+        launcher.write_text('#!/bin/sh\nexec ' + shlex.join(command) + ' "$@"\n')
+        launcher.chmod(0o700)
+        self.state["tmp"] = tempfile.mkdtemp(prefix=".gatehelm-", dir=self.app.parent)
+        _save(self.data, self.state)
+        launcher.replace(self.runner)
+        with (self.data / "update.log").open("wb") as log:
+            subprocess.Popen([*command, "run", str(self.fd)], cwd=self.home, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             start_new_session=True, pass_fds=(self.fd,))
+
+    def install(self, phase):
+        env = dict(os.environ, GATEHELM_APP_DIR=str(self.app.parent), GATEHELM_VERSION="v" + self.state["target"],
+                   GATEHELM_UPDATE_PHASE=phase, GATEHELM_UPDATE_DIR=str(self.tmp), GATEHELM_UPDATE_RUNNER=str(self.runner),
+                   AP_HOME=str(self.home), AP_PORT=str(self.state["port"]))
+        # bash 继承锁，父进程被杀也不会在交换或 bootstrap 还没结束时并发恢复。
+        with subprocess.Popen(["/bin/bash", str(self.data / "update-install.sh"), "--no-launch"], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=(self.fd,), start_new_session=True) as child:
+            try:
+                output = child.communicate(timeout=1200)[0].decode(errors="replace")
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                raise RuntimeError("下载安装或初始化超时") from None
+        print(output, flush=True)
+        if child.returncode:
+            problem = next((line for line in output.splitlines() if line.startswith("错误：")), "")
+            if "初始化失败" in problem:
+                problem = "新版初始化失败，请查看数据目录的 update.log"
+            raise RuntimeError((problem or output.strip())[-400:].rstrip("。") or f"安装脚本退出码 {child.returncode}")
+
+    def service_pid(self):
+        with (self.data / "service.lock").open("a+") as file:
+            if _lock(file):
+                return None
+            file.seek(0)
+            return int(file.read() or 0)
+
+    def stop(self):
+        for i in range(300):
+            pid = self.service_pid()
+            if pid is None:
+                return
+            if pid and pid not in (self.state["oldPid"], self.state.get("started")):
+                raise RuntimeError("数据目录被其他服务占用")
+            if pid and i in (0, 10, 200):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL if i == 200 else signal.SIGTERM)
+            time.sleep(0.1)
+        raise RuntimeError("服务没有停止")
+
+    def verify(self, version, pid):
+        info = self.request("health")
+        if not info.get("ok") or info.get("pid") != pid or info.get("version") != version:
+            raise RuntimeError(f"健康检查失败，应为 v{version}，实际为 {info.get('version')}")
+
+    def start(self, version):
+        self.save(f"正在启动并核对 v{version}", launch=os.urandom(16).hex(), started=None)
+        env = dict(os.environ, AP_HOME=str(self.home), AP_PORT=str(self.state["port"]),
+                   AP_WEB=str(self.app / "Contents/Resources/runtime/web"), AP_TOOLKITS=str(self.home / "toolkits"),
+                   PYTHONPYCACHEPREFIX=str(self.home / "pycache"), GATEHELM_UPDATE_START=self.state["launch"])
+        if (self.data / "path").exists():
+            env["PATH"] = (self.data / "path").read_text()
+        for key in ("TMPDIR", "TEMP", "TMP"):
+            env.pop(key, None)
+        with (self.data / "server.log").open("ab") as log:
+            child = subprocess.Popen([self.venv / "bin/ap", "serve"], env=env, cwd=self.home, stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=log, start_new_session=True)
+        _save(self.data, self.state, started=child.pid)
+        for _ in range(300):
+            if child.poll() is not None:
+                raise RuntimeError(f"v{version} 启动失败，退出码 {child.returncode}")
+            try:
+                self.verify(version, child.pid)
+            except (OSError, http.client.HTTPException):
+                time.sleep(0.1)
+                continue
+            (self.data / "server.pid").write_text(str(child.pid))
+            (self.data / "stopped").unlink(missing_ok=True)
+            return
+        raise RuntimeError(f"v{version} 启动超时")
+
+    def backups(self):
+        return {p.name for p in (self.data / "backups").glob("*.sqlite")}
+
+    def restore_database(self):
+        if "before" not in self.state:
+            return
+        revision = self.state["revision"]
+        names = [name for name in self.backups().difference(self.state["before"]) if name.startswith(revision + "-")]
+        if not names:
+            with contextlib.closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("SELECT version_num FROM alembic_version").fetchall() != [(revision,)]:
+                    raise RuntimeError("结构版本已更改但缺少本次升级前副本")
+            return
+        if len(names) != 1:
+            raise RuntimeError("无法唯一确定本次结构升级的副本")
+        backup = self.data / "backups" / names[0]
+        with contextlib.closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as src:
+            if src.execute("PRAGMA quick_check").fetchone() != ("ok",) or src.execute("SELECT version_num FROM alembic_version").fetchall() != [(revision,)]:
+                raise RuntimeError("升级前数据库副本损坏或结构版本不符")
+            with contextlib.closing(sqlite3.connect(self.db)) as dst:
+                src.backup(dst)
+        _save(self.data, self.state, database=f"已恢复 {backup.name}，新版启动后的写入已丢弃")
+
+    def finish(self, message, status, **changes):
+        self.save(message, status=status, frozen=False, launch=None, **changes)
+        self.clean()
+
+    def clean(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        if self.state["status"] == "success":
+            shutil.rmtree(self.previous, ignore_errors=True)
+        # 先落盘最终结果，最后才移除恢复入口。清理失败不能在删掉旧版后再次回退。
+        with contextlib.suppress(OSError):
+            self.runner.unlink(missing_ok=True)
+
+    def recover(self, reason):
+        version = self.state["current"]
+        try:
+            self.save("正在恢复旧版", reason=reason, launch=None, pid=os.getpid())
+            if self.state.get("stopping"):
+                self.stop()
+                if self.app.stat().st_ino != self.state["inode"]:
+                    if self.staged.stat().st_ino != self.state["inode"]:
+                        raise RuntimeError("无法确认旧版 App")
+                    _swap(self.app, self.staged)
+                if self.previous.exists():
+                    if self.venv.exists():
+                        shutil.rmtree(self.venv)
+                    self.previous.rename(self.venv)
+                tools = self.app / "Contents/Resources/runtime/toolkits"
+                if tools.is_dir():
+                    shutil.copytree(tools, self.home / "toolkits", dirs_exist_ok=True)
+                self.restore_database()
+                self.start(version)
+            else:
+                # 下载、复查阶段不触碰仍在工作的旧服务。断电重启则重新启动。
+                if self.service_pid() is None:
+                    self.start(version)
+                else:
+                    self.verify(version, self.state["oldPid"])
+            self.finish(f"{reason}。已恢复到 v{version}", "failed", restored=version)
+        except Exception as e:
+            if self.state.get("stopping"):
+                with contextlib.suppress(Exception):
+                    self.stop()
+            old = self.app if self.app.exists() and self.app.stat().st_ino == self.state["inode"] else self.staged
+            self.save(f"{reason}。恢复失败：{e}。旧版位于 {old}。请停止服务，保留现场，将旧版放回 {self.app}，"
+                      f"若存在 {self.previous} 则用它还原 {self.venv}，核对 {self.data / 'backups'} 的本次升级前副本，"
+                      f"排除故障后运行 {shlex.quote(str(self.runner))} retry 重新恢复并验版。",
+                      status="manual", frozen=True, launch=None)
+
+    def run(self):
+        try:
+            self.save("正在检查更新条件", pid=os.getpid())
+            self.check()
+            self.save("正在下载、校验并解包")
+            self.install("prepare")
+            runtime = self.staged / "Contents/Resources/runtime"
+            if not (runtime / "VERSION").is_file() or not (runtime / "server/src/ap/cli.py").is_file():
+                raise RuntimeError("安装包内容不完整，缺少运行时")
+            self.save("正在复查运行中的工作", frozen=True)
+            self.check()
+            self.save("正在停止旧版服务", stopping=True)
+            self.stop()
+            self.save("正在替换 App")
+            self.venv.rename(self.previous)
+            self.install("apply")
+            with contextlib.closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as db:
+                revision = db.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+            self.save("正在检查数据库结构", revision=revision, before=sorted(self.backups()))
+            self.start(self.state["target"])
+            self.finish(f"已更新到 v{self.state['target']}", "success")
+        except Exception as e:
+            self.recover(f"更新失败：{e}")
+
+
+def guard_start(data: Path):
+    from .config import Refused, install_mode
+    if install_mode() == "source":
+        return
+    result = subprocess.run([data / "update-active", "guard"], capture_output=True, text=True)
+    if result.returncode:
+        raise Refused("更新中或需要手工恢复，请运行 ap update --status")
+
+
+def _guard(data: Path, command: str):
+    if "AP_TOKEN_FILE" in os.environ:
+        print(json.dumps({"error": "Worker 不能执行更新"}, ensure_ascii=False))
+        sys.exit(2)
+    busy = False
+    if command != "status":
+        with (data / "update.lock").open("a") as lock:
+            busy = not _lock(lock)
+            if not busy and (data / "update-active").exists():
+                state = _read(data)
+                job = Job(data, state, lock.fileno())
+                if state["status"] == "running" or command == "retry":
+                    job.recover(state.get("reason", "更新进程中断"))
+                elif state["status"] != "manual":
+                    job.clean()
+    result = _progress(data)
+    print(json.dumps(result, ensure_ascii=False))
+    if command in ("up", "serve", "guard", "retry") and (busy or result.get("status") == "manual"):
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    data = Path(__file__).parent
+    action = sys.argv[1]
+    if action == "update" and "--check" in sys.argv and "AP_TOKEN_FILE" not in os.environ:
+        record = _read(data)
+        print(json.dumps({"current": record["current"], "latest": record["target"], "hasUpdate": True}))
+        sys.exit(0)
+    if action == "update" and "--status" in sys.argv:
+        action = "status"
+    if action == "run":
+        Job(data, _read(data), int(sys.argv[2])).run()
+    elif action == "swap":
+        _swap(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif action == "bootstrap":
+        _save(data, _read(data), message="正在初始化新版运行环境")
+    else:
+        _guard(data, action)

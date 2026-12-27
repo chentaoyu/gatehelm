@@ -1,4 +1,4 @@
-"""Agent 客户端：只读探测、经用户勾选后写入受管规则块、安装全局命令、检查新版本。"""
+"""Agent 客户端：只读探测、写入受管规则块、安装全局命令、检查新版本。"""
 import os
 import re
 import shlex
@@ -10,8 +10,8 @@ from pathlib import Path
 
 import httpx
 
-from .config import APP_VERSION, LATEST_JSON_URL, REPO_URL, ROOT, TOOLKITS, WEB, WEBSITE_URL, Refused
-from .core import Actor, command
+from .config import APP_VERSION, LATEST_JSON_URL, REPO_URL, ROOT, TOOLKITS, WEB, WEBSITE_URL, Refused, install_mode
+from .core import Actor, command, require_manager
 
 BEGIN_MARK = "<!-- gatehelm:begin -->"
 END_MARK = "<!-- gatehelm:end -->"
@@ -23,13 +23,14 @@ INSTALL_CMD = "curl -fsSL https://chentaoyu.github.io/gatehelm/install.sh | bash
 RULES = f"""{BEGIN_MARK}
 ## Gatehelm（闸舵）接入规则
 
-本机用 Gatehelm 统一管理多个项目的任务、派工、验证和发布。用户要求推进已导入的项目时，按下面的规则使用全局命令 `ap`（与 `gatehelm` 等价）。项目自己的 AGENTS.md 或 CLAUDE.md 优先。
+已导入的项目由主会话通过 `ap` 自主推进，在会话里汇报，看板只读。遵守项目的 AGENTS.md 或 CLAUDE.md。
 
-- **接班**：新会话先运行 `ap resume <项目> --claim`，读取检查点、在途任务和下一步。服务没有运行时用 `ap up`，异常时用 `ap doctor` 自检。
-- **主控不越位**：主会话只做需求对齐、拆单、派工和验收，不自己改业务代码，除非用户当轮明确要求。
-- **异构审查**：实现和审查由不同的 Worker 完成，审查者使用不同的模型家族，不能自写自审。
-- **流程**：`ap add` 建任务 → `ap dispatch <任务> --auto` 派工 → `ap test <任务> --wait` 验证 → `ap dispatch <任务> --review --auto` 审查 → `ap accept`、`ap close` 验收 → `ap release <项目> <环境>` 发布。
-- **被拒绝时**：按返回的 `missing` 和 `next` 补齐，不绕过门禁。你是被派出的 Worker 时，只用任务书里给的专用命令。
+- Worker 只用任务书里的专用命令，在指定目录和范围内交付或审查，不增加用例。
+- 主会话先运行 `ap resume 项目 --claim`，复述目标和边界，先查主题再拆单。用 `ap checkpoint 项目 --doing 进度 --next 下一步` 存盘。用户说“停”就用 `ap pause 项目`，继续时再运行一次。
+- 除用户本轮明确要求外，主会话不改业务或平台代码。只有主会话能设计和写入新增用例，交付附清单，另一家模型逐条审查。
+- 依赖完成且范围无冲突后用 `ap dispatch 任务 --auto` 派工，派出后结束本轮等唤醒，不轮询。实现与审查分开，用 `ap dispatch 任务 --review --auto` 派另一家模型。实质修订要求后旧审查和测试作废。确认信任、跳过集成验证、调低风险、跳过额度检查和回答 Worker 都须记录原因。
+- 审查通过后用 `ap test 任务 --wait` 正式验证，逐项验收、记录剩余风险后关闭。按 missing 和 next 补齐证据，核对集成结果和主线再合入。只经平台部署，未验证提交不能上生产。
+- 迁移默认不备份。只有会删除或改写数据且无法退回的迁移，才先问用户是否备份，得到答复并处理后再执行。每次交付后用 `ap report 项目` 汇报决定、命令、实测、风险、回退和下一步。
 {END_MARK}"""
 
 APPS = Path("/Applications")
@@ -155,14 +156,14 @@ def _without_block(old: bytes) -> bytes:
 
 
 def provision_clients(client_ids: list[str], enable: bool = True, home: Path | None = None) -> list[dict]:
-    """给勾选的客户端写入或移除受管规则块。全部检查通过后才开始写。"""
+    """给指定的客户端写入或移除受管规则块。全部检查通过后才开始写。"""
     if not client_ids:
-        raise Refused("请至少勾选一个要配置的客户端")
+        raise Refused("请至少指定一个要配置的客户端")
     home, known = home or Path.home(), {c["id"]: c for c in CLIENTS}
     if bad := [x for x in client_ids if x not in known]:
         raise Refused(f"不认识的客户端：{'、'.join(map(str, bad))}", next="用 ap clients 查看支持的客户端")
     if bad := [x for x in client_ids if not known[x].get("config")]:
-        raise Refused(f"不支持写入规则的客户端：{'、'.join(bad)}", next="只能勾选 supportsProvision 为 true 的客户端")
+        raise Refused(f"不支持写入规则的客户端：{'、'.join(bad)}", next="只能指定 supportsProvision 为 true 的客户端")
     plan = []
     for cid in dict.fromkeys(client_ids):
         shown = home / known[cid]["config"]
@@ -175,17 +176,34 @@ def provision_clients(client_ids: list[str], enable: bool = True, home: Path | N
     done = []
     for cid, shown, path, old, new, mode in plan:
         changed = new != (old or b"")
+        backup = path.with_name(path.name + ".gatehelm.bak") if changed and old is not None else None
         if changed:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
+                if backup:
+                    _write(backup, old, 0o600)
                 _write(path, new, mode)
             except OSError as e:
                 raise Refused(f"写入 {shown} 失败：{e.strerror}", [f"已处理：{'、'.join(x['id'] for x in done) or '无'}"]) from e
-        done.append({"id": cid, "configPath": str(shown), "changed": changed, "provisioned": enable})
+        done.append({"id": cid, "configPath": str(shown), "changed": changed, "provisioned": enable, "backup": str(backup) if backup else None})
     return done
 
 
+def client_options(enable, disable, call):
+    if enable and disable:
+        raise Refused("--enable 和 --disable 只能选一个")
+    if enable or disable:
+        return {"results": call("clients_provision", client_ids=enable or disable, enable=bool(enable))["results"]}
+    return clients_overview()
+
+
 # ---------- 全局命令 ----------
+
+def install_local(worker: bool, bin_dir: str | None) -> dict:
+    if worker:
+        raise Refused("Worker 不能安装全局命令")
+    return {"ok": True, **install_cli_shim(Path(bin_dir).expanduser().absolute() if bin_dir else None)}
+
 
 def _in_path(folder: Path) -> bool:
     return any(x and Path(x).expanduser().resolve() == folder.resolve() for x in os.environ.get("PATH", "").split(os.pathsep))
@@ -218,7 +236,10 @@ def install_cli_shim(bin_dir: Path | None = None) -> dict:
     # 字节码缓存放到数据目录，避免往已签名的 App 包里写文件
     lines.append('[ -n "${PYTHONPYCACHEPREFIX:-}" ] || PYTHONPYCACHEPREFIX="$AP_HOME/pycache"')
     # -P：不从当前目录导入模块，避免在项目里运行时加载到项目自己的同名文件
-    lines += ["export AP_HOME AP_WEB AP_TOOLKITS PYTHONPYCACHEPREFIX", f'exec {shlex.quote(sys.executable)} -P -m ap "$@"', ""]
+    lines.append("export AP_HOME AP_WEB AP_TOOLKITS PYTHONPYCACHEPREFIX")
+    if install_mode() == "installed":
+        lines.append('if [ -x "$AP_HOME/data/update-active" ]; then case "$1" in update|up|serve) exec "$AP_HOME/data/update-active" "$@" ;; esac; fi')
+    lines += [f'exec {shlex.quote(sys.executable)} -P -m ap "$@"', ""]
     try:
         folder.mkdir(parents=True, exist_ok=True)
         for x in SHIMS:
@@ -232,7 +253,7 @@ def install_cli_shim(bin_dir: Path | None = None) -> dict:
 
 SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+-]+)?")
 TTL_OK, TTL_FAILED = 3600, 300
-_latest: dict[tuple[str, str], tuple[float, dict]] = {}
+_latest: dict[tuple[str, str, str], tuple[float, dict]] = {}
 
 
 def semver(text: str) -> tuple[int, int, int]:
@@ -242,15 +263,19 @@ def semver(text: str) -> tuple[int, int, int]:
     return int(m[1]), int(m[2]), int(m[3])
 
 
-def check_latest_version(url: str = LATEST_JSON_URL, current: str = APP_VERSION, force: bool = False) -> dict:
+def check_latest_version(url: str = LATEST_JSON_URL, current: str = APP_VERSION, force: bool = False, mode: str | None = None) -> dict:
     """查询最新版本。成功的结果缓存 1 小时，失败的缓存 5 分钟；任何失败都写进 error，不抛出。"""
-    hit = _latest.get((url, current))
+    if url == LATEST_JSON_URL and (base := os.getenv("GATEHELM_BASE_URL")):
+        url = base.rstrip("/") + "/latest/download/latest.json"
+    run_mode = mode or install_mode()
+    hit = _latest.get((url, current, run_mode))
     if hit and not force and time.monotonic() < hit[0]:
         return hit[1]
-    r = {"current": current, "latest": None, "hasUpdate": False, "releaseUrl": f"{REPO_URL}/releases", "websiteUrl": WEBSITE_URL, "notes": "",
-         "installCmd": INSTALL_CMD, "checkedAt": int(time.time() * 1000), "error": None}
+    r = {"current": current, "latest": None, "hasUpdate": False, "installMode": run_mode, "releaseUrl": f"{REPO_URL}/releases", "websiteUrl": WEBSITE_URL, "notes": "",
+         "installCmd": "" if run_mode == "source" else INSTALL_CMD, "checkedAt": int(time.time() * 1000), "error": None}
     try:
-        got = httpx.get(url, timeout=5, follow_redirects=True)
+        local = url.startswith(("http://127.0.0.1:", "http://localhost:"))
+        got = httpx.get(url, timeout=5, follow_redirects=True, trust_env=not local)
         got.raise_for_status()
         data = got.json()
         if not isinstance(data, dict):
@@ -267,26 +292,21 @@ def check_latest_version(url: str = LATEST_JSON_URL, current: str = APP_VERSION,
         r["error"] = "查询超时"
     except Exception as e:
         r["error"] = f"查询失败：{str(e)[:120] or type(e).__name__}"
-    _latest[(url, current)] = (time.monotonic() + (TTL_FAILED if r["error"] else TTL_OK), r)
+    _latest[(url, current, run_mode)] = (time.monotonic() + (TTL_FAILED if r["error"] else TTL_OK), r)
     return r
 
 
-# ---------- 看板操作 ----------
-
-def _user_only(actor: Actor, what: str) -> None:
-    if actor.kind != "user":
-        raise Refused(f"只有用户能{what}", next="请用户在看板里操作")
-
+# ---------- 客户端命令 ----------
 
 @command
 def clients_provision(actor: Actor, client_ids: list[str], enable: bool = True) -> dict:
-    """按用户在看板上的勾选，写入或移除各客户端的全局规则。"""
-    _user_only(actor, "修改客户端的全局规则")
+    """写入或移除各客户端的全局规则。"""
+    require_manager(actor)
     return {"ok": True, "results": provision_clients(client_ids, enable), **clients_overview()}
 
 
 @command
 def install_cli(actor: Actor) -> dict:
     """安装全局命令。"""
-    _user_only(actor, "安装全局命令")
+    require_manager(actor)
     return {"ok": True, **install_cli_shim()}

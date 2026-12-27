@@ -2,14 +2,14 @@ import { CheckCircleFilled, ClockCircleOutlined } from '@ant-design/icons'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { Card, Collapse, Empty, Progress, Segmented } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
-import { HEALTH, RELEASE, clock, day, isClosed, milestoneState, type Milestone, type Tone } from '../model'
-import { Mark, StatusTag } from '../parts'
-import { buildTopicPipelineGraph, isMergeDelivery, mergeDelivered } from '../pipeline-graph'
+import { DEPLOY, HEALTH, clock, day, deployLabel, isClosed, milestoneState, topicStatuses, type Milestone } from '../model'
+import { Mark, StatusTag, ReleaseTag } from '../parts'
+import { buildTopicPipelineGraph } from '../pipeline-graph'
 import { PipelineInspectorBody, PipelineInspectorDrawer } from '../pipeline-inspector'
-import { useScoped, useStore } from '../store'
+import { live, useScoped, useStore } from '../store'
+import { TopicTiming } from '../topic-timing'
+import { ListFilters, useFilters } from '../workbench'
 import { TopicPipelineCanvas } from './topic-canvas'
-
-const deployTone: Record<string, Tone> = { 已上线: 'ok', 部分上线: 'accent', 未部署: 'neutral', 已回退: 'warn' }
 
 function dueText(m: Milestone, health: string) {
   if (!m.target) return '未设截止日'
@@ -21,9 +21,15 @@ function dueText(m: Milestone, health: string) {
 /** 需求主题（Topics）三栏工作台：左侧主题树 → 中央「交付画布 / 文档与任务」双视图 → 右侧保上下文节点检视 */
 export function TopicsPage() {
   const { projects, milestones } = useScoped()
-  const { tasks, releases, environments } = useStore()
+  const { tasks, releases, environments, runs } = useStore()
   const search = useSearch({ strict: false }) as { id?: string }
-  const ordered = useMemo(() => [...milestones].sort((a, b) => (b.updatedAt ?? b.target) - (a.updatedAt ?? a.target)), [milestones])
+  const { matches, history, status, risk } = useFilters()
+  const riskTopics = risk && new Set(tasks.filter((t) => t.risk === risk
+    && (history || (t.status !== 'cancelled' && t.status !== 'archived'))).map((t) => t.milestone))
+  const ordered = milestones.filter((m) => (history || m.status !== 'archived') && (!status || (m.status ?? 'active') === status)
+    && matches(m.id, m.name, m.goal, m.nonGoals) && (!riskTopics || riskTopics.has(m.id)))
+    .sort((a, b) => (b.updatedAt ?? b.target) - (a.updatedAt ?? a.target))
+  const toolbar = <div className="between" style={{ marginBottom: 14 }}><ListFilters topics /></div>
   const navigate = useNavigate()
   const [pinnedId, setPinnedId] = useState<string | undefined>(search.id)
   const [viewMode, setViewMode] = useState<'canvas' | 'doc'>('canvas')
@@ -39,15 +45,15 @@ export function TopicsPage() {
 
   // URL ?id= 优先；没有时沿用上次选中的主题，别的主题更新排序不会把页面换走
   const active = ordered.find((m) => m.id === search.id) ?? ordered.find((m) => m.id === pinnedId) ?? ordered[0]
-  // 渲染期同步：主题一变，同一帧就丢掉节点选中，检视面板和合入按钮不会指向别的主题
+  // 渲染期同步：主题一变，同一帧就丢掉节点选中，检视面板不会指向别的主题
   if (active?.id !== pinnedId) {
     setPinnedId(active?.id)
     setSelectedNodeId(undefined)
   }
   const deliveryMode = projects.find((p) => p.id === active?.project)?.deliveryMode
   const graph = useMemo(
-    () => (active ? buildTopicPipelineGraph(active, tasks, releases, environments, deliveryMode) : undefined),
-    [active, tasks, releases, environments, deliveryMode],
+    () => (active ? buildTopicPipelineGraph(active, tasks, releases, environments, deliveryMode, runs) : undefined),
+    [active, tasks, releases, environments, deliveryMode, runs],
   )
   const selectedNode = selectedNodeId ? graph?.nodes.find((n) => n.id === selectedNodeId) : undefined
 
@@ -57,24 +63,25 @@ export function TopicsPage() {
 
   if (!ordered.length || !active || !graph) {
     return (
-      <Card size="small" title="需求主题（Topics）">
-        <Empty description="还没有需求主题。在对话里和主会话说清需求后，它会立项 Topic、沉淀设计文档与计划并拆分任务。" />
-      </Card>
+      <>{toolbar}<Card size="small" title="需求主题（Topics）">
+        <Empty description="没有符合条件的主题。" />
+      </Card></>
     )
   }
 
   const s = milestoneState(active, tasks)
   const open = s.tasks.filter((t) => !isClosed(t))
   const closed = s.tasks.filter(isClosed)
+  const cancelled = tasks.filter((t) => t.milestone === active.id && t.status === 'cancelled')
   const plan = active.plan ?? []
   const planDone = plan.filter((x) => x.done).length
   const proj = projects.find((p) => p.id === active.project)
-  // 纯代码合并交付没有部署这一步：不显示「未部署」，合入完成后显示「已合入交付」
   const byMerge = graph.stageCount === 3
-  const delivered = byMerge && mergeDelivered(active, tasks)
-  const dep = byMerge ? undefined : active.deploy
+  const dep = active.deploy
 
   return (
+    <>
+    {toolbar}
     <div className={`wb-topics${selectedNode && wide ? ' has-insp' : ''}`}>
       {/* 左：需求主题清单 */}
       <aside className="wb-topic-list" aria-label="需求主题列表">
@@ -85,18 +92,16 @@ export function TopicsPage() {
             const on = m.id === active.id
             const own = projects.find((p) => p.id === m.project)
             const pName = own?.name
-            const merging = isMergeDelivery(m, tasks, releases, own?.deliveryMode)
             return (
               <li key={m.id}>
-                <button type="button" className={on ? 'on' : ''} aria-current={on || undefined} onClick={() => void navigate({ to: '/topics', search: { id: m.id } })}>
+                <button type="button" className={on ? 'on' : ''} aria-current={on || undefined} onClick={() => void navigate({ to: '/topics', search: { ...search, id: m.id } })}>
                   <div className="between">
                     <span className="mono">{m.id}</span>
-                    <span className="marks">
+                    <span className="marks ob-wrap">
+                      {m.status === 'archived' && <Mark tone="neutral">已归档</Mark>}
                       <Mark tone={HEALTH[ms.health]}>{ms.closed}/{ms.tasks.length}</Mark>
-                      {m.integration?.status === '待合入'
-                        ? <Mark tone="warn">待合入</Mark>
-                        : merging ? mergeDelivered(m, tasks) && <Mark tone="ok">已合入交付</Mark>
-                          : m.deploy && <Mark tone={deployTone[m.deploy.state] ?? 'neutral'}>{m.deploy.state}</Mark>}
+                      {m.integration?.status === '待合入' && <Mark tone="warn">待合入</Mark>}
+                      {m.deploy && <Mark tone={DEPLOY[m.deploy.state]}>{deployLabel(m.deploy)}</Mark>}
                     </span>
                   </div>
                   <div className="wb-tlist-name">{m.name}</div>
@@ -111,7 +116,7 @@ export function TopicsPage() {
       {/* 中：主题全景画布 / 文档与任务双视图 */}
       <section className="stack" aria-label={`${active.id} 需求主题详情`}>
         <Card
-          size="small"
+          size="small" className="ob-card"
           title={(
             <span className="between" style={{ justifyContent: 'flex-start' }}>
               <span className="mono">{active.id}</span>
@@ -120,16 +125,18 @@ export function TopicsPage() {
             </span>
           )}
           extra={(
-            <span className="marks">
+            <span className="marks ob-wrap">
               <Mark tone={HEALTH[s.health]}>{s.health}</Mark>
               {active.integration?.status === '待合入' && <Mark tone="warn">待合入主线</Mark>}
-              {delivered && <Mark tone="ok">已合入交付</Mark>}
-              {dep && <Mark tone={deployTone[dep.state] ?? 'neutral'}>{dep.state}{dep.state === '部分上线' ? ` ${dep.liveTasks}/${dep.totalTasks}` : ''}</Mark>}
+              {dep && <Mark tone={DEPLOY[dep.state]}>{deployLabel(dep)}</Mark>}
             </span>
           )}
         >
           <div className="stack" style={{ gap: 10 }}>
-            <div>{active.goal}</div>
+            <div className="between" style={{ justifyContent: 'start' }}>
+              <Mark tone="neutral">{topicStatuses[active.status ?? 'active']}</Mark>
+            </div>
+            <div style={{ overflowWrap: 'anywhere' }}>{active.goal}</div>
             {active.nonGoals && <div className="muted">不做：{active.nonGoals}</div>}
             <div className="between">
               <Segmented
@@ -159,19 +166,20 @@ export function TopicsPage() {
           </div>
         </Card>
 
-        {viewMode === 'canvas' ? (
-          <Card size="small" title={`${byMerge ? '三' : '五'}阶段交付流水线（点击任意节点在右侧检视与操作）`}>
+        {viewMode === 'canvas' && (
+          <Card size="small" title={`${byMerge ? '三' : '五'}阶段交付流水线（点击任意节点在右侧检视）`}>
             <TopicPipelineCanvas
               topic={active}
-              tasks={tasks}
-              releases={releases}
-              environments={environments}
-              deliveryMode={deliveryMode}
+              graph={graph}
               selectedNodeId={selectedNodeId}
               onSelect={(spec) => setSelectedNodeId((cur) => (cur === spec.id ? undefined : spec.id))}
             />
           </Card>
-        ) : (
+        )}
+
+        {live && <TopicTiming key={active.id} topic={active.id} />}
+
+        {viewMode === 'doc' && (
           <>
             {(active.designDoc || active.specPath) && (
               <Card size="small" title={`设计文档${active.specPath ? ` · ${active.specPath}` : ''}`}>
@@ -240,6 +248,17 @@ export function TopicsPage() {
               ) : <div className="empty">该主题还没有拆分子任务</div>}
             </Card>
 
+            {cancelled.length > 0 && (
+              <details>
+                <summary style={{ cursor: 'pointer' }}>已取消的任务（{cancelled.length}）</summary>
+                <ul className="rows">
+                  {cancelled.map((t) => <li key={t.id} className="between">
+                    <Link to="/task/$id" params={{ id: t.id }}>{t.id} {t.title}</Link>
+                  </li>)}
+                </ul>
+              </details>
+            )}
+
             {dep?.releases?.length ? (
               <Card size="small" title={`发布版本记录（${dep.releases.length}）`}>
                 <ul className="rows">
@@ -247,7 +266,7 @@ export function TopicsPage() {
                     <li key={r.id}>
                       <div className="between">
                         <Link to="/releases"><span className="mono">{r.id}</span> · <span className="mono">{r.version}</span></Link>
-                        <span className="marks"><Mark tone="neutral">{r.env}</Mark><Mark tone={RELEASE[r.status]}>{r.status}</Mark></span>
+                        <span className="marks"><Mark tone="neutral">{r.env}</Mark><ReleaseTag status={r.status} /></span>
                       </div>
                       <div className="muted">{day(r.updatedAt)} {clock(r.updatedAt).slice(0, 5)}</div>
                     </li>
@@ -283,5 +302,6 @@ export function TopicsPage() {
       )}
       {!wide && <PipelineInspectorDrawer topic={active} node={selectedNode} onClose={() => setSelectedNodeId(undefined)} />}
     </div>
+    </>
   )
 }

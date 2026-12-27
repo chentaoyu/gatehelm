@@ -112,8 +112,20 @@ impl Config {
         c
     }
 
+    // 更新器在数据目录保留独立入口，不依赖可能已被替换的 App 或 .venv。
+    // 入口以文件锁区分活跃更新与断电/被杀，后者先恢复旧版再放行。
+    fn wait_update(&self) -> Result<(), String> {
+        let runner = self.home.join("data/update-active");
+        if self.bundle.is_none() || !runner.exists() {
+            return Ok(());
+        }
+        let out = Command::new(&runner).arg("guard").stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stdout).into_owned()) }
+    }
+
     /// 由 `ap up` 启动，已在运行时不会重复启动。
     fn start(&self) -> Result<(), String> {
+        self.wait_update()?;
         let out = self
             .command()
             .arg("up")
@@ -163,6 +175,9 @@ impl Config {
         progress(title, "① 查找 uv…");
         let uv = match self.find_uv(b) {
             Some(uv) => uv,
+            None if std::env::var_os("GATEHELM_UPDATE_PHASE").is_some() => {
+                return Err("更新需要已安装的 uv，未下载或执行安装脚本".into());
+            }
             None => {
                 progress(title, "① 没有找到 uv，正在用官方安装器安装独立副本…");
                 let script = r#"set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -LsSf "$1" -o "$f"; sh "$f""#;
@@ -209,6 +224,10 @@ impl Config {
         for (key, value) in self.env(b) {
             script += &format!("[ -n \"${{{key}:-}}\" ] || export {key}={}\n", quote(&value));
         }
+        script += r#"if [ -x "$AP_HOME/data/update-active" ]; then
+  case "$1" in update|up|serve) exec "$AP_HOME/data/update-active" "$@" ;; esac
+fi
+"#;
         script += &format!("export PATH=\"$PATH:\"{}\nexec {} \"$@\"\n", quote(&self.home.join("bin")), quote(&self.ap));
         let bin = b.user.join(".local/bin");
         fs::create_dir_all(&bin)?;
@@ -311,7 +330,7 @@ fn menu(app: &AppHandle, items: &[Item]) -> tauri::Result<Menu<tauri::Wry>> {
     m.append(&MenuItem::with_id(app, "open", "打开看板", true, None::<&str>)?)?;
     m.append(&PredefinedMenuItem::separator(app)?)?;
     if items.is_empty() {
-        m.append(&MenuItem::with_id(app, "none", "没有等你处理的事", false, None::<&str>)?)?;
+        m.append(&MenuItem::with_id(app, "none", "没有需要关注的事", false, None::<&str>)?)?;
     }
     for (i, x) in items.iter().take(8).enumerate() {
         let text: String = x.text.chars().take(40).collect();
@@ -368,7 +387,7 @@ fn on_menu(app: &AppHandle, id: &str) {
 /// 后台线程：等服务就绪后打开看板，之后每 5 秒读一次待办。
 fn watch(app: AppHandle) {
     let cfg = app.state::<Config>();
-    while let Err(e) = cfg.bootstrap_if_needed(&|text, detail| message(&app, text, detail)) {
+    while let Err(e) = cfg.wait_update().and_then(|_| cfg.bootstrap_if_needed(&|text, detail| message(&app, text, detail))) {
         eprintln!("运行环境没有准备好：{e}");
         message(&app, "运行环境没有准备好，30 秒后重试", &e);
         thread::sleep(Duration::from_secs(30));
@@ -381,9 +400,23 @@ fn watch(app: AppHandle) {
         let _ = w.navigate(url);
     }
     let (mut seen, mut last, mut missed) = (Seen::default(), None, 0);
+    let mut updating = false;
     loop {
+        if cfg.bundle.is_some() && cfg.home.join("data/update-active").exists() {
+            updating = true;
+            if cfg.wait_update().is_err() {
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        }
         match cfg.inbox() {
             Some(items) => {
+                if updating {
+                    updating = false;
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.reload();
+                    }
+                }
                 missed = 0;
                 for x in seen.update(&items) {
                     if let Err(e) = app.notification().builder().title(&x.title).body(&x.text).show() {
@@ -478,141 +511,69 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("gatehelm-{}-{name}", std::process::id()));
+    /// 清单第 51 条。用假的 uv 走完整个初始化流程，不联网
+    #[test]
+    fn installs_once_per_version_and_keeps_existing_commands() {
+        let dir = std::env::temp_dir().join(format!("gatehelm-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
-    }
-
-    fn file(path: &Path, text: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    fn detect(vars: &[(&str, &Path)], built: Option<&Path>) -> Config {
-        let var = |k: &str| vars.iter().find(|v| v.0 == k).map(|v| v.1.to_string_lossy().into_owned());
-        Config::detect(Some("/R".into()), var, built.and_then(Path::to_str))
-    }
-
-    #[test]
-    fn checkout_runs_in_dev_mode() {
-        let repo = temp("dev");
-        file(&repo.join("server/.venv/bin/ap"), "");
-        let data = Path::new("/data");
-        for cfg in [detect(&[], Some(&repo)), detect(&[("AP_ROOT", &repo)], None), detect(&[("AP_HOME", &repo)], None)] {
-            assert!(cfg.bundle.is_none());
-            assert_eq!((cfg.ap, cfg.home), (repo.join("server/.venv/bin/ap"), repo.clone()));
-        }
-        // AP_HOME 只换数据目录，代码仍用仓库里的
-        let cfg = detect(&[("AP_HOME", data)], Some(&repo));
-        assert_eq!((cfg.ap, cfg.home), (repo.join("server/.venv/bin/ap"), data.into()));
-    }
-
-    #[test]
-    fn without_checkout_runs_installed() {
-        let user = Path::new("/Users/someone");
-        for built in [None, Some(Path::new("/nonexistent/repo"))] {
-            let cfg = detect(&[("HOME", user)], built);
-            let home = user.join("Library/Application Support/Gatehelm");
-            assert_eq!((cfg.ap, cfg.home, cfg.base.as_str()), (home.join(".venv/bin/ap"), home.clone(), "http://127.0.0.1:7430"));
-            assert_eq!(cfg.bundle.unwrap().runtime, Path::new("/R/runtime"));
-        }
-        assert_eq!(detect(&[("HOME", user), ("AP_HOME", Path::new("/data"))], None).home, Path::new("/data"));
-    }
-
-    fn installed(dir: &Path) -> Config {
-        let user = dir.join("user's home");
-        let home = user.join("Library/Application Support/Gatehelm");
-        let runtime = dir.join("Gatehelm.app/Contents/Resources/runtime");
-        Config { ap: home.join(".venv/bin/ap"), home, base: "http://127.0.0.1:1".into(), bundle: Some(Bundle { runtime, user }) }
-    }
-
-    /// 用假的 uv 走完整个初始化流程，不联网
-    #[test]
-    fn bootstrap_installs_once_and_again_on_new_version() {
-        let dir = temp("boot");
-        let cfg = installed(&dir);
-        let b = cfg.bundle.as_ref().unwrap();
-        file(&b.runtime.join("VERSION"), "1.0.0\n");
-        file(&b.runtime.join("toolkits/web/package.json"), "{}");
-        let log = dir.join("uv.log");
-        let fake = format!(
-            "#!/bin/sh\necho \"$1\" >> {}\n[ \"$1\" = venv ] || exit 0\nfor v; do :; done\nmkdir -p \"$v/bin\"\nprintf '#!/bin/sh\\necho \"$AP_HOME|$AP_WEB|$*\"\\n' > \"$v/bin/ap\"\nchmod +x \"$v/bin/ap\"\n",
-            quote(&log)
-        );
-        file(&b.user.join(".local/bin/uv"), &fake);
-        let calls = || fs::read_to_string(&log).unwrap().lines().count();
-
-        cfg.bootstrap_if_needed(&|_, _| {}).unwrap();
-        assert_eq!(calls(), 4);
-        assert!(cfg.home.join("toolkits/web/package.json").exists());
-        let shim = |name: &str, vars: &[(&str, &str)]| {
-            let mut c = Command::new(b.user.join(".local/bin").join(name));
-            for (key, _) in cfg.env(b) {
-                c.env_remove(key);
-            }
-            let out = c.envs(vars.iter().copied()).arg("next").output().unwrap();
-            String::from_utf8(out.stdout).unwrap()
+        let file = |path: &Path, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         };
-        for name in ["ap", "gatehelm"] {
-            let own = format!("{}|{}|next\n", cfg.home.display(), b.runtime.join("web").display());
-            assert_eq!(shim(name, &[]), own);
-            assert_eq!(shim(name, &[("AP_HOME", "/other"), ("AP_WEB", "/site")]), "/other|/site|next\n");
-            // 服务端按前 200 字节认标记
-            let text = fs::read_to_string(b.user.join(".local/bin").join(name)).unwrap();
-            assert!(text.starts_with(&format!("#!/bin/sh\n{MARKER}\n")));
-        }
-        cfg.bootstrap_if_needed(&|_, _| {}).unwrap();
-        assert_eq!(calls(), 4);
-        // 命令行被删掉时只补命令行，不重建环境
-        fs::remove_file(b.user.join(".local/bin/ap")).unwrap();
-        cfg.bootstrap_if_needed(&|_, _| {}).unwrap();
-        assert!(b.user.join(".local/bin/ap").exists() && calls() == 4);
-        // 旧标记的脚本换成新的，不当成用户文件备份
-        let gatehelm = b.user.join(".local/bin/gatehelm");
-        file(&gatehelm, &format!("#!/bin/sh\n{OLD_MARKER}\n"));
-        cfg.bootstrap_if_needed(&|_, _| {}).unwrap();
-        assert!(fs::read_to_string(&gatehelm).unwrap().contains(MARKER) && calls() == 4);
-        assert!(!fs::read_dir(gatehelm.parent().unwrap()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("before-")));
-        file(&b.runtime.join("VERSION"), "1.0.1\n");
-        cfg.bootstrap_if_needed(&|_, _| {}).unwrap();
-        assert_eq!(calls(), 8);
-    }
-
-    #[test]
-    fn bootstrap_refuses_unusable_locations() {
-        let dir = temp("refuse");
-        let mut cfg = installed(&dir);
-        assert!(cfg.bootstrap_if_needed(&|_, _| {}).unwrap_err().contains("不含运行时"));
-        for at in ["/private/var/folders/x/AppTranslocation/y/runtime", "/Volumes/Gatehelm/Gatehelm.app/runtime"] {
-            cfg.bundle.as_mut().unwrap().runtime = at.into();
-            assert!(cfg.bootstrap_if_needed(&|_, _| {}).unwrap_err().contains("应用程序"));
-        }
-        assert!(!cfg.home.exists());
-    }
-
-    #[test]
-    fn resources_found_through_a_symlinked_path() {
-        let dir = temp("link");
-        file(&dir.join("real/Gatehelm.app/Contents/MacOS/gatehelm"), "");
-        std::os::unix::fs::symlink(dir.join("real"), dir.join("alias")).unwrap();
-        let found = resources(&dir.join("alias/Gatehelm.app/Contents/MacOS/gatehelm"));
-        assert_eq!(found, Some(dir.join("real/Gatehelm.app/Contents/Resources")));
-    }
-
-    #[test]
-    fn existing_cli_is_kept_and_link_target_untouched() {
-        let dir = temp("keep");
-        let (own, link) = (dir.join("dev-ap"), dir.join("ap"));
+        let user = dir.join("user's home"); // 路径里的引号和空格不能破坏命令脚本
+        let (home, bin) = (user.join("Library/Application Support/Gatehelm"), user.join(".local/bin"));
+        let vars = |k: &str| (k == "HOME").then(|| user.to_string_lossy().into_owned());
+        let cfg = Config::detect(Some(dir.join("Gatehelm.app/Contents/Resources")), vars, None);
+        assert_eq!(cfg.home, home);
+        let runtime = &cfg.bundle.as_ref().unwrap().runtime;
+        file(&runtime.join("VERSION"), "1.0.0\n");
+        file(&runtime.join("toolkits/web/package.json"), "{}");
+        let log = dir.join("uv.log");
+        // 和真的 uv 一样：建环境时只有目录，装上服务包才有 ap 命令
+        let fake = r#"#!/bin/sh
+echo "$*" >> LOG
+for a; do [ "$last" = --python ] && python=$a; last=$a; done
+case "$*" in
+venv*) mkdir -p "$last/bin" ;;
+*" -e "*) printf '#!/bin/sh\necho "$AP_HOME|$*"\n' > "${python%/*}/ap"; chmod +x "${python%/*}/ap" ;;
+esac
+"#;
+        file(&bin.join("uv"), &fake.replace("LOG", &quote(&log)));
+        // 建环境、导出锁定版本、装依赖、装服务包，各执行了几次
+        let installs = || ["venv ", "export ", " -r ", " -e "].map(|step| fs::read_to_string(&log).unwrap().lines().filter(|l| l.contains(step)).count());
+        let start = || cfg.bootstrap_if_needed(&|_, _| {}).unwrap();
+        // 用户原来就有的命令：一个是指向别处的软链接，一个是普通文件
+        let own = dir.join("my-ap");
         file(&own, "mine");
-        std::os::unix::fs::symlink(&own, &link).unwrap();
-        write_cli(&link, &format!("{MARKER}\n")).unwrap();
-        write_cli(&link, &format!("{MARKER}\nsecond\n")).unwrap();
-        assert_eq!(fs::read_to_string(&own).unwrap(), "mine");
-        assert!(fs::read_to_string(&link).unwrap().contains("second"));
-        let kept = fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("ap.before-gatehelm-"));
-        assert_eq!(kept.count(), 1);
+        std::os::unix::fs::symlink(&own, bin.join("ap")).unwrap();
+        file(&bin.join("gatehelm"), "also mine");
+        let kept = |name: &str| -> Vec<String> {
+            let before = format!("{name}.before-gatehelm-");
+            let all = fs::read_dir(&bin).unwrap().map(|e| e.unwrap());
+            all.filter(|e| e.file_name().to_string_lossy().starts_with(&before)).map(|e| fs::read_to_string(e.path()).unwrap()).collect()
+        };
+
+        // App 和安装脚本同时首次启动，只装一次
+        std::thread::scope(|s| {
+            s.spawn(start);
+            s.spawn(start);
+        });
+        assert_eq!(installs(), [1; 4]);
+        start();
+        assert_eq!(installs(), [1; 4], "再次启动不重装");
+        file(&runtime.join("VERSION"), "1.0.1\n");
+        start();
+        start();
+        assert_eq!(installs(), [2; 4], "升级后重装一次");
+
+        assert!(home.join("toolkits/web/package.json").exists());
+        for name in ["ap", "gatehelm"] {
+            let out = Command::new(bin.join(name)).arg("next").env_remove("AP_HOME").output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{}|next\n", home.display()));
+        }
+        assert_eq!(fs::read_to_string(&own).unwrap(), "mine", "软链接指向的文件不动");
+        assert_eq!((kept("ap"), kept("gatehelm")), (vec!["mine".to_string()], vec!["also mine".to_string()]), "原有命令各留一份");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

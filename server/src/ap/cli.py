@@ -1,4 +1,4 @@
-"""给 Agent 用的命令行。输出一行 JSON，被拒绝时退出码为 2，并说明缺什么和下一步。"""
+"""给 Agent 用的命令行。默认输出 JSON，汇报等命令也提供正文。被拒绝时退出码为 2，并说明缺什么和下一步。"""
 import json
 import os
 import signal
@@ -10,10 +10,9 @@ from pathlib import Path
 from typing import Annotated, Optional
 from urllib.parse import quote
 
-import httpx
 import typer
 
-from . import workers
+from . import limits, updater
 from .config import APP_NAME, APP_VERSION, DATA, REPO_URL, URL, WEBSITE_URL, Refused
 
 
@@ -23,6 +22,9 @@ class Cli(typer.Typer):
     def __call__(self, *args, **kwargs):
         try:
             return super().__call__(*args, **kwargs)
+        except Refused as e:
+            print(json.dumps({"error": e.message, "missing": e.missing, "next": e.next}, ensure_ascii=False))
+            sys.exit(2)
         except Exception as e:
             DATA.mkdir(parents=True, exist_ok=True)
             with (DATA / "cli-errors.log").open("a") as f:
@@ -33,16 +35,49 @@ class Cli(typer.Typer):
 
 app = Cli(no_args_is_help=True, add_completion=False, pretty_exceptions_enable=False, rich_markup_mode=None,
           help="Gatehelm（闸舵）：AI 项目管理平台。不知道做什么时先运行 ap next。")
+app.command()(updater.update)
 WORKER = "AP_TOKEN_FILE" in os.environ
 TOKEN = Path(os.environ["AP_TOKEN_FILE"]) if WORKER else DATA / "token"
 Many = Optional[list[str]]
 Text = Optional[str]
 
 
-def out(data: dict, code: int = 0):
-    slim = {k: v for k, v in data.items() if v not in (None, [], "", {})}
+def out(data: dict, code: int = 0, *, keep_empty: bool = False):
+    slim = data if keep_empty else {k: v for k, v in data.items() if v not in (None, [], "", {})}
     print(json.dumps(slim, ensure_ascii=False, separators=(",", ":")))
     raise typer.Exit(code)
+
+
+_stdin_read = False
+
+
+def text_from(name: str, path: str) -> str:
+    """读出文件或标准输入（-）的全文，一字不改。读不出、不是 UTF-8 或为空时拒绝，不发出请求。"""
+    global _stdin_read
+    if path == "-" and _stdin_read:
+        out({"error": f"{name} 读取失败：标准输入只能用一次"}, 2)
+    _stdin_read |= path == "-"
+    try:
+        body = sys.stdin.buffer.read() if path == "-" else Path(path).expanduser().read_bytes()
+        content = body.decode()
+    except FileNotFoundError:
+        out({"error": f"{name} 指定的文件不存在：{path}"}, 2)
+    except UnicodeDecodeError:
+        out({"error": f"{name} 的内容不是 UTF-8 文本：{path}"}, 2)
+    except OSError as e:
+        out({"error": f"{name} 读取失败：{path}（{e.strerror}）"}, 2)
+    if not content.strip():
+        out({"error": f"{name} 的内容为空：{path}"}, 2)
+    return content
+
+
+def text_or_file(name: str, text: str | None, path: str | None) -> str | None:
+    """同一项的文字参数和文件参数二选一。"""
+    if path is None:
+        return text
+    if text is not None:
+        out({"error": f"--{name} 和 --{name}-file 只能给一个"}, 2)
+    return text_from(f"--{name}-file", path)
 
 
 def _session_id() -> str:
@@ -50,15 +85,16 @@ def _session_id() -> str:
 
 
 def request(method: str, path: str, **kwargs) -> dict:
+    import httpx
     try:
-        headers = {
-            "Authorization": f"Bearer {TOKEN.read_text()}",
-            "X-AP-Actor": quote(os.environ.get("AP_ACTOR", "主会话")),
-        }
+        headers = {"Authorization": f"Bearer {TOKEN.read_text()}", "X-AP-Actor": quote(os.environ.get("AP_ACTOR", "主会话"))}
         if WORKER:
             headers["X-AP-Worker"] = "1"
         else:
             headers["X-AP-Session"] = quote(_session_id())
+            from .usage import client_session
+            if client := client_session():
+                headers["X-AP-Client-Session"] = quote(client, safe="")
         r = httpx.request(method, f"{URL}{path}", timeout=310, trust_env=False, headers=headers, **kwargs)
     except (httpx.ConnectError, FileNotFoundError):
         out({"error": "平台服务没有运行", "next": "ap up"}, 3)
@@ -73,6 +109,7 @@ def call(name: str, /, **args) -> dict:
 
 
 def alive() -> bool:
+    import httpx
     try:
         return httpx.get(f"{URL}/api/health", timeout=2, trust_env=False).json().get("home") == str(DATA.parent)
     except (httpx.HTTPError, ValueError):
@@ -82,6 +119,8 @@ def alive() -> bool:
 @app.command()
 def up():
     """启动后台服务。已在运行时不重复启动。"""
+    if (DATA / "update-active").exists():
+        updater.guard_start(DATA)
     if alive():
         out({"ok": True, "url": URL, "existing": True})
     DATA.mkdir(parents=True, exist_ok=True)
@@ -112,6 +151,7 @@ def up():
 @app.command()
 def down():
     """停止后台服务，桌面 App 也不会再自动拉起。正在运行的流水线会在下次启动后继续。"""
+    import httpx
     if not alive():
         out({"ok": True, "existing": True})
     (DATA / "stopped").touch()
@@ -138,22 +178,17 @@ def version_cmd():
 
 
 @app.command("clients")
-def clients_cmd():
-    """只读探测本机的 Agent 客户端。写入全局规则须由用户在看板里勾选。"""
-    from .clients import clients_overview
-    out(clients_overview())
+def clients_cmd(enable: Many = None, disable: Many = None):
+    """默认只读。--enable 或 --disable 可重复指定客户端，修改前备份原文件。"""
+    from .clients import client_options
+    out(client_options(enable, disable, call))
 
 
 @app.command("install-cli")
 def install_cli_cmd(bin_dir: Annotated[Text, typer.Option("--bin-dir", help="安装目录，默认 ~/.local/bin")] = None):
     """安装全局命令 ap 和 gatehelm。"""
-    from .clients import install_cli_shim
-    if WORKER:
-        out({"error": "Worker 不能安装全局命令"}, 2)
-    try:
-        out({"ok": True, **install_cli_shim(Path(bin_dir).expanduser().absolute() if bin_dir else None)})
-    except Refused as e:
-        out({"error": e.message, "missing": e.missing, "next": e.next}, 2)
+    from .clients import install_local
+    out(install_local(WORKER, bin_dir))
 
 
 @app.command("next")
@@ -193,12 +228,18 @@ def project_validate_cmd(project: str):
     out(call("project_validate", project=project))
 
 
+@project_app.command("save")
+def project_save(project: str, file: str):
+    """保存配置，文件名 - 表示标准输入。变更后须重新确认信任。"""
+    out(call("project_config_save", project=project, yaml_text=text_from("file", file)))
+
+
 @project_app.command("scaffold")
 def project_scaffold_cmd(project: str,
                          agent: Annotated[Text, typer.Option(help="直接调用本机 claude、codex、opencode 或 gemini 起草")] = None,
                          mode: Mode = None,
                          notes: Annotated[str, typer.Option(help="给起草者的补充说明")] = ""):
-    """不带 --agent 时输出提示词供复制；带上时起草并落盘，仍须用户确认信任。"""
+    """不带 --agent 时输出提示词供复制；带上时起草并落盘，仍须确认信任。"""
     if agent:
         out(call("project_scaffold_run", project=project, agent=agent, delivery_mode=mode, notes=notes))
     params = {k: v for k, v in (("mode", mode), ("notes", notes)) if v}
@@ -206,33 +247,51 @@ def project_scaffold_cmd(project: str,
 
 
 @app.command()
-def trust(project: str, said: Annotated[Text, typer.Option("--quote", help="用户在对话中的原话")] = None):
+def trust(project: str, reason: Annotated[str, typer.Option("--reason", help="确认信任的原因")]):
     """确认信任项目及其测试配置。"""
-    out(call("trust", project=project, quote=said))
+    out(call("trust", project=project, reason=reason))
 
 
 @app.command()
-def add(project: str, title: str, goal: str = "", non_goals: str = "", scope: Many = None, accept: Many = None,
+def add(project: str, title: str, goal: Text = None, goal_file: Annotated[Text, typer.Option(help="从 UTF-8 文件读取目标，- 表示标准输入")] = None, non_goals: str = "", scope: Many = None, accept: Many = None,
         risk: str = "medium", depends_on: Many = None,
         topic: Annotated[Text, typer.Option(help="所属需求主题（Topic）编号，如 XY-T1")] = None,
         standalone: Annotated[bool, typer.Option("--standalone", help="仅限紧急单点小修，不归属任何 Topic")] = False):
     """新建任务。常规任务须绑定 --topic；--scope 和 --accept 可写多次。"""
-    out(call("task_add", project=project, title=title, goal=goal, non_goals=non_goals, scope=scope or [], accept=accept or [], risk=risk, depends_on=depends_on or [], topic=topic, standalone=standalone))
+    out(call("task_add", project=project, title=title, goal=text_or_file("goal", goal, goal_file), non_goals=non_goals, scope=scope or [], accept=accept or [], risk=risk, depends_on=depends_on or [], topic=topic, standalone=standalone))
 
 
 @app.command()
-def edit(task: str, goal: Text = None, non_goals: Text = None, scope: Many = None, accept: Many = None, risk: Text = None,
-         topic: Annotated[Text, typer.Option(help="归属或变更需求主题编号")] = None):
-    """补充或修改任务要求（仅传 --topic 可随时整理历史任务归属）。"""
-    out(call("task_edit", task=task, goal=goal, non_goals=non_goals, scope=scope, accept=accept, risk=risk, topic=topic))
+def edit(task: str, goal: Text = None, goal_file: Annotated[Text, typer.Option(help="从 UTF-8 文件读取目标，- 表示标准输入")] = None, non_goals: Text = None, scope: Many = None, accept: Many = None, risk: Text = None,
+         topic: Text = None, title: Text = None, depends_on: Many = None, seen: Text = None, preview: bool = False, reason: str = ""):
+    """修改任务。--depends-on 可重复，传空串清空。--preview 预览改动，派工前调低风险须写 --reason。"""
+    out(call("task_edit", task=task, goal=text_or_file("goal", goal, goal_file), non_goals=non_goals, scope=scope, accept=accept, risk=risk, topic=topic,
+             title=title, depends_on=[] if depends_on == [""] else depends_on or None, seen=seen, preview=preview, reason=reason))
 
 
 @app.command()
-def amend(task: str, reason: Annotated[str, typer.Option(help="修订原因或依据")],
-          goal: Text = None, non_goals: Text = None, scope: Many = None, accept: Many = None,
-          note: Annotated[str, typer.Option(help="对 Worker 提问的裁决或补充说明")] = ""):
-    """在执行中/待审查/待验收阶段修订口径、安全扩权或落库裁决，保留审计日志并同步给后续 QA。"""
-    out(call("task_amend", task=task, reason=reason, goal=goal, non_goals=non_goals, scope=scope, accept=accept, note=note))
+def tasks(project: Text = None, topic: Text = None, status: Text = None, risk: Text = None, keyword: Text = None,
+          all_: Annotated[bool, typer.Option("--all")] = False, page: Annotated[int, typer.Option(min=1)] = 1):
+    """按最近更新列出任务。--all 包含已取消、已归档，--page 从 1 开始。"""
+    state = request("GET", "/api/state", params={"project": project, "topic": topic})
+    from .task_admin import task_page
+    out(task_page(state, project, topic, status, risk, keyword, all_, page), keep_empty=True)
+
+
+@app.command()
+def restore(target: str, seen: Text = None):
+    """恢复已取消的任务或已归档的需求主题。"""
+    out(call("restore", target=target, seen=seen))
+
+
+@app.command()
+def amend(task: str, reason: Annotated[str, typer.Option(help=f"修订原因或依据，最多 {limits.REASON} 字")],
+          goal: Text = None, goal_file: Annotated[Text, typer.Option(help="从 UTF-8 文件读取目标，- 表示标准输入")] = None, non_goals: Text = None, scope: Many = None, accept: Many = None,
+          note: Annotated[Text, typer.Option(help=f"对 Worker 提问的裁决或补充说明，最多 {limits.RULING} 字，全文写进之后的任务书")] = None,
+          note_file: Annotated[Text, typer.Option(help=f"从 UTF-8 文件读取裁决，- 表示标准输入，最多 {limits.RULING} 字")] = None):
+    """在执行中/待审查/待验收阶段修订口径、安全扩权或落库裁决，保留审计日志并写进之后派出的任务书。"""
+    out(call("task_amend", task=task, reason=reason, goal=text_or_file("goal", goal, goal_file), non_goals=non_goals, scope=scope, accept=accept,
+             note=text_or_file("note", note, note_file)))
 
 
 @app.command()
@@ -247,23 +306,23 @@ def dispatch(task: str, agent: Annotated[Text, typer.Option(help="codex、claude
              role: Annotated[str, typer.Option(help="角色偏好：general/backend/frontend/jobs/algo/qa")] = "general",
              review: Annotated[bool, typer.Option("--review", help="派独立审查者")] = False,
              manual: Annotated[bool, typer.Option("--manual", help="只建立工作目录，由当前会话自己做")] = False,
-             skip_quota: Annotated[Text, typer.Option(help="不检查额度，须填写用户同意的原话")] = None):
+             skip_quota: Annotated[Text, typer.Option(help="不检查额度，须填写原因")] = None):
     """检查条件、建立工作目录，并通过 Orca 启动 Worker。"""
+    if skip_quota is not None and (not skip_quota.strip() or auto or manual):
+        out({"error": "--skip-quota 仅用于指定 --agent 启动 Worker，须填写原因"}, 2)
     if auto and agent:
         out({"error": "--auto 与 --agent 不能同时使用"}, 2)
     if not auto and not agent:
         out({"error": "请指定 --agent，或加 --auto 自动选池"}, 2)
     if review and manual:
         out({"error": "审查须由独立的 Worker 完成，不能用 --manual"}, 2)
+    from . import workers
     pool, route_reason = "", ""
     eff_role = "qa" if review else role
     if auto:
         rec = call("route", task=task, review=review, role=eff_role, quota_pools=workers.pools())
-        agent = rec["agent"]
-        model = model or rec["model"]
-        effort = effort or rec["effort"]
-        pool = rec["pool"]
-        route_reason = rec["reason"]
+        agent, model, effort = rec["agent"], model or rec["model"], effort or rec["effort"]
+        pool, route_reason = rec["pool"], rec["reason"]
     elif not manual and not skip_quota:
         qchk = call("check_quota_cmd", agent=agent, model=model or "", task=task, quota_pools=workers.pools())
         if not qchk.get("ok"):
@@ -275,7 +334,11 @@ def dispatch(task: str, agent: Annotated[Text, typer.Option(help="codex、claude
     r = call("dispatch_review" if review else "dispatch", task=task, **who)
     if manual or r.get("existing"):
         out(r)
-    info = call("prepare_worker", dispatch=r["dispatch"], quota_waived=skip_quota)
+    try:
+        info = call("prepare_worker", dispatch=r["dispatch"], quota_waived=skip_quota)
+    except typer.Exit:  # 还没有调用 Orca，可以确认没启动
+        call("worker_started", dispatch=r["dispatch"], result="failed", detail="没有准备好任务书")
+        raise
     result, ref, detail = workers.launch(info, agent, model, effort)
     call("worker_started", dispatch=r["dispatch"], result=result, ref=ref, detail=detail)
     if result == "failed":
@@ -290,15 +353,18 @@ pool_app = typer.Typer(no_args_is_help=True, rich_markup_mode=None, help="管理
 app.add_typer(pool_app, name="pool")
 
 
+def _try_pools() -> list[dict] | None:
+    from . import workers
+    try:
+        return workers.pools()
+    except Exception:
+        return None
+
+
 @pool_app.command("list")
 def pool_list_cmd():
     """查看全部额度池策略与实时余量。"""
-    live = None
-    try:
-        live = workers.pools()
-    except Exception:
-        live = None
-    out(call("pool_list", quota_pools=live))
+    out(call("pool_list", quota_pools=_try_pools()))
 
 
 @pool_app.command("pause")
@@ -314,8 +380,7 @@ def pool_resume_cmd(pool: str):
 
 
 @pool_app.command("config")
-def pool_config_cmd(pool: str,
-                    min_remaining: Annotated[Optional[float], typer.Option("--min-remaining", help="剩余下限百分比（0-90）")] = None,
+def pool_config_cmd(pool: str, min_remaining: Annotated[Optional[float], typer.Option("--min-remaining", help="剩余下限百分比（0-90）")] = None,
                     window_policy: Annotated[Text, typer.Option("--window-policy", help="all 或 weekly_only")] = None):
     """配置单池剩余下限与时间窗口策略。"""
     out(call("pool_config", pool=pool, min_remaining_pct=min_remaining, window_policy=window_policy))
@@ -326,8 +391,7 @@ app.add_typer(models_app, name="models")
 
 
 @models_app.command("list")
-def models_list_cmd(pool: Annotated[Text, typer.Option(help="按额度池过滤")] = None,
-                    all_: Annotated[bool, typer.Option("--all", help="包含已下线的历史模型")] = False):
+def models_list_cmd(pool: Annotated[Text, typer.Option(help="按额度池过滤")] = None, all_: Annotated[bool, typer.Option("--all", help="包含已下线的历史模型")] = False):
     """查看当前模型库及各额度池生效的主副模型。"""
     out(call("model_list", pool=pool, include_all=all_))
 
@@ -371,6 +435,7 @@ def route_cmd(task: str,
               review: Annotated[bool, typer.Option("--review", help="为独立审查试算候选")] = False,
               role: Annotated[str, typer.Option(help="角色偏好：general/backend/frontend/jobs/algo/qa")] = "general"):
     """只读试算最佳额度池与模型。"""
+    from . import workers
     out(call("route", task=task, review=review, role="qa" if review else role, quota_pools=workers.pools()))
 
 
@@ -391,12 +456,7 @@ def unclaim_cmd(project: str):
 @app.command("doctor")
 def doctor_cmd(project: Annotated[Text, typer.Argument()] = None):
     """主会话只读自检：服务、信任、租约、失联 Worker 与额度池。"""
-    live = None
-    try:
-        live = workers.pools()
-    except Exception:
-        live = None
-    out(call("doctor", project=project, quota_pools=live))
+    out(call("doctor", project=project, quota_pools=_try_pools()))
 
 
 @app.command("context")
@@ -455,34 +515,38 @@ def topic_show_cmd(topic: str):
     out(call("topic_show", topic=topic))
 
 
+@topic_app.command("time", help="汇总主题墙钟时间、各环节用时和流动效率。")
+def topic_time_cmd(topic: str):
+    out(request("GET", f"/api/topics/{quote(topic, safe='')}/timing?summary=true"), keep_empty=True)
+
+
 @topic_app.command("edit")
-def topic_edit_cmd(topic: str,
-                   name: Text = None, goal: Text = None, non_goals: Text = None, slug: Text = None,
+def topic_edit_cmd(topic: str, name: Text = None, goal: Text = None, non_goals: Text = None, slug: Text = None,
                    design: Text = None, design_file: Annotated[Text, typer.Option("--design-file")] = None,
                    spec_path: Annotated[Text, typer.Option("--spec-path")] = None,
                    plan: Many = None, exit_: Annotated[Many, typer.Option("--exit")] = None,
                    planned: Optional[int] = None, target_days: Annotated[Optional[int], typer.Option("--target-days")] = None,
-                   status: Text = None,
+                   status: Text = None, reason: Text = None, seen: Text = None,
                    auto_deploy: Annotated[Optional[bool], typer.Option("--auto-deploy/--no-auto-deploy")] = None,
                    target_env: Annotated[Text, typer.Option("--target-env")] = None):
     """更新需求主题的设计文档、实施计划、达成条件或状态。"""
     doc = Path(design_file).expanduser().read_text() if design_file else design
     out(call("topic_edit", topic=topic, name=name, goal=goal, non_goals=non_goals, slug=slug, design_doc=doc,
-             spec_path=spec_path, plan=plan, exit_criteria=exit_, planned_tasks=planned, target_days=target_days, status=status,
+             spec_path=spec_path, plan=plan, exit_criteria=exit_, planned_tasks=planned, target_days=target_days, status=status, reason=reason, seen=seen,
              auto_deploy=auto_deploy, target_env=target_env))
 
 
 @topic_app.command("integrate")
-def topic_integrate_cmd(topic: str, skip_verify: Annotated[bool, typer.Option("--skip-verify", help="仅在特殊情况下跳过集成交叉验证")] = False):
+def topic_integrate_cmd(topic: str, reason: str = "", skip_verify: Annotated[bool, typer.Option("--skip-verify", help="仅在特殊情况下跳过集成交叉验证")] = False):
     """合并 Topic 下全部已关闭任务分支并运行交叉门禁，绿灯后进入待合入主线闸门。"""
-    out(call("topic_integrate", topic=topic, skip_verify=skip_verify))
+    out(call("topic_integrate", topic=topic, skip_verify=skip_verify, reason=reason))
 
 
 @topic_app.command("merge")
 def topic_merge_cmd(topic: str,
                     no_deploy: Annotated[bool, typer.Option("--no-deploy", help="仅合入原仓库主线，暂不触发自动部署")] = False,
                     env: Annotated[Text, typer.Option(help="指定部署环境（默认自动选生产环境）")] = None):
-    """确认将已通过交叉验证的集成提交 fast-forward 合入原仓库主线，并按风险分级自动触发部署。"""
+    """将已通过交叉验证的集成提交 fast-forward 合入原仓库主线，并按风险分级自动触发部署。"""
     out(call("topic_merge", topic=topic, auto_deploy=not no_deploy, env=env))
 
 
@@ -504,12 +568,16 @@ def resume_cmd(project: str,
                takeover: Annotated[bool, typer.Option("--takeover", help="显式接管其他会话持有的主控租约")] = False,
                ttl: Annotated[int, typer.Option(help="租约有效期（秒）")] = 1800):
     """新会话/换模型一键接班：返回自检、租约、最新检查点、活跃任务/Worker、近期决策与下一步。"""
-    live = None
-    try:
-        live = workers.pools()
-    except Exception:
-        live = None
-    out(call("resume", project=project, claim=claim, takeover=takeover, ttl=ttl, quota_pools=live))
+    out(call("resume", project=project, claim=claim, takeover=takeover, ttl=ttl, quota_pools=_try_pools()))
+
+
+@app.command("report")
+def report_cmd(project: str, since: Text = None, as_json: bool = typer.Option(False, "--json")):
+    """汇报项目进展。--since CP-编号、ISO 时间或 Unix 时间只回看，不登记位置。"""
+    result = call("report", project=project, since=since, full=as_json)
+    if as_json:
+        out(result, keep_empty=True)
+    print(result["text"])
 
 
 @app.command("scorecard")
@@ -545,24 +613,60 @@ def note(task: str, text: str):
 
 
 @app.command()
-def submit(task: str, summary: Annotated[str, typer.Option()], tokens: Optional[int] = None, no_tokens: Text = None):
-    """Worker 交付。提交号和改动范围由平台检查。"""
-    out(call("submit", task=task, summary=summary, tokens=tokens, no_tokens=no_tokens))
+def submit(task: str, summary: Annotated[Text, typer.Option(help=f"改了什么，最多 {limits.SUMMARY} 字。与 --summary-file 必须给一个")] = None,
+           summary_file: Annotated[Text, typer.Option(help=f"从 UTF-8 文件读取交付说明，- 表示标准输入，最多 {limits.SUMMARY} 字")] = None,
+           tokens: Optional[int] = None, no_tokens: Text = None, cases_file: Text = None):
+    """提交号和范围由平台检查。仅主会话可用 --cases-file 附上新增用例清单（UTF-8 JSON，- 表示标准输入）。"""
+    summary = text_or_file("summary", summary, summary_file)
+    if summary is None:
+        out({"error": "请用 --summary 或 --summary-file 写明改了什么"}, 2)
+    cases = text_from("--cases-file", cases_file) if cases_file is not None else None
+    out(call("submit", task=task, summary=summary, tokens=tokens, no_tokens=no_tokens, cases=cases))
 
 
 @app.command()
-def review(task: str, verdict: Annotated[str, typer.Option(help="pass 或 changes")], tool: str = "", family: str = "", model: str = "未提供", note: str = "",
-           finding: Many = None, resolved: Optional[list[int]] = None, exempt: Text = None, tokens: Optional[int] = None, no_tokens: Text = None):
+def review(task: str, verdict: Annotated[str, typer.Option(help="pass 或 changes")], tool: str = "", family: str = "", model: str = "未提供",
+           note: Annotated[Text, typer.Option(help=f"审查说明，最多 {limits.REVIEW_NOTE} 字")] = None,
+           note_file: Annotated[Text, typer.Option(help=f"从 UTF-8 文件读取审查说明，- 表示标准输入，最多 {limits.REVIEW_NOTE} 字")] = None,
+           finding: Annotated[Many, typer.Option(help=f"需要返修的问题，可写多次，每条最多 {limits.FINDING} 字")] = None,
+           finding_file: Annotated[Many, typer.Option(help=f"从 UTF-8 文件读取一条问题，可写多次，- 表示标准输入，每条最多 {limits.FINDING} 字")] = None,
+           resolved: Optional[list[int]] = None, exempt: Text = None, tokens: Optional[int] = None, no_tokens: Text = None):
     """登记审查结果。通过后测试代码被锁定。"""
-    out(call("review", task=task, verdict=verdict, tool=tool, family=family, model=model, note=note, finding=finding or [], resolved=resolved or [],
+    if finding and finding_file:
+        out({"error": "--finding 和 --finding-file 只能给一个"}, 2)
+    findings = finding or [text_from("--finding-file", x) for x in finding_file or []]
+    out(call("review", task=task, verdict=verdict, tool=tool, family=family, model=model, note=text_or_file("note", note, note_file), finding=findings, resolved=resolved or [],
              exempt=exempt, tokens=tokens, no_tokens=no_tokens))
 
 
-def wait_for(run: str, seconds: int) -> dict:
-    end = time.monotonic() + seconds
-    while (r := call("run_status", run=run))["status"] == "运行中" and time.monotonic() < end:
+queue_app = typer.Typer(invoke_without_command=True, rich_markup_mode=None, help="查看验证队列、项目内位次和并发上限。正式与集成优先于试跑。")
+app.add_typer(queue_app, name="queue")
+
+
+@queue_app.callback()
+def queue(ctx: typer.Context):
+    if ctx.invoked_subcommand is None:
+        out(call("queue_status"), keep_empty=True)
+
+
+@queue_app.command("config")
+def queue_config_cmd(total: Annotated[int | None, typer.Option(help="全平台验证并发上限，1 到 8，默认 4")] = None,
+                     project: Annotated[Text, typer.Option(help="项目 ID，与 --limit 同用")] = None,
+                     limit: Annotated[int | None, typer.Option(help="该项目并发上限，1 到 8，默认 2")] = None):
+    """设置本机验证并发上限，立即生效。仅主会话可改，不中断执行中的运行。"""
+    out(call("queue_config", total=total, project=project, limit=limit), keep_empty=True)
+
+
+def wait_for(run: str, seconds: int, *, release=False) -> dict:
+    end, last = time.monotonic() + seconds, None
+    while True:
+        r = call("release_status", release=run) if release else call("run_status", run=run)
+        if r["status"] not in ("运行中", "准备中", "部署中", "退回中") or time.monotonic() >= end:
+            return r
+        if r.get("queue") and r["queue"] != last:
+            last = r["queue"]
+            print(run, r["step"], file=sys.stderr, flush=True)
         time.sleep(1)
-    return r
 
 
 @app.command()
@@ -570,18 +674,17 @@ def test(task: str, trial: Annotated[bool, typer.Option("--trial", help="试跑�
          rerun: Annotated[bool, typer.Option("--rerun", help="已通过也重新运行")] = False,
          profile: Annotated[Text, typer.Option(help="验证档位（default 全量或项目定义的轻档位，只升不降）")] = None,
          wait: Annotated[bool, typer.Option("--wait")] = False, seconds: int = 900):
-    """由平台运行验证流水线，只返回 1 KB 以内的回执。"""
+    """运行验证流水线。--wait 等待时提示排队位次，标准输出只返回一份回执。"""
     r = call("test", task=task, trial=trial, rerun=rerun, profile=profile)
-    if wait:
-        done = wait_for(r["run"], seconds)
-        out({**done, **({"reused": True} if r.get("reused") else {}), **({"profile": r["profile"]} if r.get("profile") else {})},
-            0 if done["status"] == "通过" else 1)
-    out(r)
+    if not wait:
+        out(r)
+    done = wait_for(r["run"], seconds)
+    out({**done, **{k: r[k] for k in ("reused", "profile") if k in r}}, 0 if done["status"] == "通过" else 1)
 
 
 @app.command()
 def run(run: str, wait: Annotated[bool, typer.Option("--wait")] = False, seconds: int = 900):
-    """查看一次运行的回执。"""
+    """查看一次运行的回执，排队中显示项目内位次。"""
     out(wait_for(run, seconds) if wait else call("run_status", run=run))
 
 
@@ -597,8 +700,8 @@ def release(project: str, env: str, commit: Text = None, service: Annotated[Many
             version: Annotated[Text, typer.Option(help="指定版本号 vX.Y.Z，不写则自动分配")] = None,
             bump: Annotated[Text, typer.Option(help="自动分配时升哪一位：major、minor、patch")] = None,
             note: str = "",
-            go: Annotated[bool, typer.Option("--deploy", help="准备好后直接部署，不用再批准一次")] = False,
-            handled: Annotated[str, typer.Option(help="不能自动部署的文件已经怎么处理。写了就改由用户批准")] = ""):
+            go: Annotated[bool, typer.Option("--deploy", help="准备好后自动核对部署条件")] = False,
+            handled: Annotated[str, typer.Option(help="写明如何处理 block_paths 命中的改动")] = ""):
     """准备部署：测试、构建、检查，并分配版本号（首次 v1.0.0，新主题升 minor，其余升 patch）。"""
     out(call("release", project=project, env=env, commit=commit, service=service or [], topic=topic, note=note, handled=handled, auto=go, version=version, bump=bump))
 
@@ -610,28 +713,26 @@ def services(project: str):
 
 
 @app.command()
-def deploy(release: str, wait: Annotated[bool, typer.Option("--wait")] = False, seconds: int = 1800):
-    """批准部署。包含数据库迁移，或项目没有授权主会话时，只能由用户批准。"""
-    r = call("deploy", release=release)
-    end = time.monotonic() + seconds
-    while wait and (r := call("release_status", release=release))["status"] in ("部署中", "退回中") and time.monotonic() < end:
-        time.sleep(1)
-    out(r, 1 if wait and r["status"] != "已上线" else 0)
+def deploy(release: str, wait: bool = False, seconds: int = 1800, migration_rollback: Text = None, backup_discussed: bool = False):
+    """核对证据后部署。迁移用 --migration-rollback yes/no/destructive，破坏性迁移先询问备份。"""
+    r = call("deploy", release=release, migration_rollback=migration_rollback, backup_discussed=backup_discussed)
+    r = wait_for(release, seconds, release=True) if wait else r
+    out(r, int(wait and r["status"] != "已上线"))
 
 
 @app.command()
-def rel(release: str, wait: Annotated[bool, typer.Option("--wait")] = False, seconds: int = 1800):
-    """查看一次部署。--wait 等到需要批准或结束。"""
-    end = time.monotonic() + seconds
-    while (r := call("release_status", release=release))["status"] in ("准备中", "部署中", "退回中") and wait and time.monotonic() < end:
-        time.sleep(1)
-    out(r, 1 if wait and "失败" in r["status"] else 0)
+def rel(release: str, wait: bool = False, seconds: int = 1800):
+    """查看一次部署。--wait 等到需要核对或结束。"""
+    r = wait_for(release, seconds, release=True) if wait else call("release_status", release=release)
+    out(r, int(wait and "失败" in r["status"]))
 
 
 @app.command()
-def cancel(release: str):
-    """取消一次等待批准的部署。"""
-    out(call("release_cancel", release=release))
+def cancel(target: str, reason: Text = None, seen: Text = None):
+    """取消任务须写 --reason。取消待部署的发布用 ap cancel REL-编号。"""
+    if target.upper().startswith("REL-") and reason is None and seen is None:
+        out(call("release_cancel", release=target))
+    out(call("task_cancel", task=target, reason=reason or "", seen=seen))
 
 
 @app.command()
@@ -647,9 +748,9 @@ def excerpt(artifact: str, grep: str = "", tail: bool = False):
 
 
 @app.command()
-def accept(task: str, item: int, run: Annotated[str, typer.Option()]):
-    """用一次通过的运行证明第几条验收标准。"""
-    out(call("accept", task=task, item=item, run=run))
+def accept(task: str, item: int, run: Text = None, note: Text = None):
+    """用 --run 证明一条验收标准，无法自动验证时用 --note 写明确认依据。"""
+    out(call("accept", task=task, item=item, run=run, note=note))
 
 
 @app.command()
@@ -665,6 +766,12 @@ def return_(task: str, reason: Annotated[str, typer.Option()]):
 
 
 @app.command()
+def pause(project: str):
+    """暂停项目的新派工、合入和部署。再次执行恢复。"""
+    out(call("pause", project=project))
+
+
+@app.command()
 def archive(task: str):
     """归档并清理工作目录。"""
     out(call("archive", task=task))
@@ -672,14 +779,14 @@ def archive(task: str):
 
 @app.command()
 def ask(task: str, question: str, option: Annotated[list[str], typer.Option()], why: str = "", recommend: str = ""):
-    """把问题交给用户决定。"""
+    """把问题交给主会话决定。"""
     out(call("ask", task=task, question=question, option=option, why=why, recommend=recommend))
 
 
 @app.command()
-def answer(question: str, answer: str, said: Annotated[str, typer.Option("--quote", help="用户在对话中的原话")]):
-    """转述用户在对话里的答复。"""
-    out(call("answer", question=question, answer=answer, quote=said))
+def answer(question: str, answer: str, reason: Annotated[str, typer.Option(help="主会话作出决定的理由")]):
+    """答复 Worker 的提问，记录决定和理由。"""
+    out(call("answer", question=question, answer=answer, reason=reason))
 
 
 @app.command()

@@ -1,6 +1,6 @@
 [project]
 name = "gatehelm"
-version = "1.1.0"
+version = "1.2.0"
 description = "Gatehelm（闸舵）：本地 AI 项目管理平台"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -20,7 +20,7 @@ ap = "ap.cli:app"
 gatehelm = "ap.cli:app"
 
 [dependency-groups]
-dev = ["pytest==9.2.0", "ruff==0.17.8"]
+dev = ["pytest==9.2.0", "pytest-xdist==3.9.0", "ruff==0.17.8"]
 
 [build-system]
 requires = ["hatchling"]
@@ -31,6 +31,10 @@ packages = ["src/ap"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# 默认按 CPU 核数并行并封顶 8 路，worksteal 均衡慢用例长尾：
+# 18 核机器上单套 8 路可将全套耗时压至 130s 左右，2 套同时运行共 16 路仍低于物理核数，
+# 避免 uvicorn/sqlite/git/docker 争抢超时；低核数机器（如 4 核 CI）自动按核数降载。
+addopts = ["-n", "auto", "--maxprocesses=8", "--dist=worksteal"]
 
 [tool.ruff]
 line-length = 120
