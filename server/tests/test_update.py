@@ -33,6 +33,7 @@ class Installed(Platform):
         self.app, self.mirror, self.shim = tmp / "my apps/Gatehelm.app", tmp / "mirror", tmp / "bin/ap"
         self.data, self.got, self.pass_download = self.home / "data", [], threading.Event()
         self.pass_download.set()
+        self.stall = 0  # 接下来几次安装包下载只给一个字节就没有动静
         self.mirror.mkdir()
         owner = self
 
@@ -41,6 +42,16 @@ class Installed(Platform):
                 owner.got.append(self.path.rsplit("/", 1)[-1])
                 if self.path.endswith(".gz"):
                     owner.pass_download.wait(30)
+                    if owner.stall:
+                        owner.stall -= 1
+                        self.send_response(200)
+                        self.send_header("Content-Length", "99999")
+                        self.end_headers()
+                        self.wfile.write(b"x")
+                        self.connection.settimeout(20)
+                        with suppress(OSError):
+                            self.connection.recv(1)  # 等下载方断开
+                        return
                 super().do_GET()
 
             def log_message(self, *_):
@@ -50,7 +61,8 @@ class Installed(Platform):
         threading.Thread(target=self.web_server.serve_forever, daemon=True).start()
         self.source_env = dict(self.env)
         self.env |= {"PYTHONPATH": str(self.app / "Contents/Resources/runtime/server/src"), "PYTHONDONTWRITEBYTECODE": "1", "TEST_PYTHON": sys.executable,
-                     "GATEHELM_APP_DIR": str(self.app.parent), "GATEHELM_BASE_URL": f"http://127.0.0.1:{self.web_server.server_port}", "AP_SESSION_ID": "main"}
+                     "GATEHELM_APP_DIR": str(self.app.parent), "GATEHELM_BASE_URL": f"http://127.0.0.1:{self.web_server.server_port}", "AP_SESSION_ID": "main",
+                     "GATEHELM_STALL_SECONDS": "1"}
         self.bundle(self.app, OLD)
         subprocess.run([self.app / "Contents/MacOS/gatehelm", "--bootstrap"], env=self.env, check=True)
         self.ap("install-cli", "--bin-dir", self.shim.parent)
@@ -147,6 +159,16 @@ def test_failed_update_restores_the_old_version_and_data(old, repo, tmp_path):
     assert x["status"] == "failed" and "校验和不一致" in x["message"]
     assert old.version() == OLD and old.pid() == pid and old.kept() == before
 
+    # 下载一直卡住：断开重试后放弃，不会一直等，旧服务也没停
+    old.publish(tmp_path / "new")
+    old.got.clear()
+    old.stall = 99
+    old.run("update")
+    x = old.ended()
+    assert x["status"] == "failed" and "下载失败" in x["message"] and old.got.count(TARBALL) > 1
+    old.stall = 0
+    assert old.version() == OLD and old.pid() == pid and old.kept() == before and not old.leftovers()
+
     # 新版启动并改写了数据，但版本不对：程序和数据一起退回
     old.publish(tmp_path / "new", version="98.0.0", migration="pass")
     old.run("update")
@@ -155,6 +177,7 @@ def test_failed_update_restores_the_old_version_and_data(old, repo, tmp_path):
     assert old.version() == OLD and old.pid() != pid and old.kept() == before and not old.leftovers()
 
     old.publish(tmp_path / "new")
+    old.stall = 1  # 只卡一次，重试后照常更新
     old.run("update")
     assert old.ended()["status"] == "success"
     assert old.version() == NEW and old.kept() == before and not old.leftovers()
@@ -198,7 +221,7 @@ def test_update_waits_for_work_and_runs_once(old, repo, tmp_path):
 
     # 下载期间照常工作；重复执行只返回进度，桌面 App 不会另起服务
     old.pass_download.clear()
-    old.run("update")
+    old.run("update", GATEHELM_STALL_SECONDS="60")  # 主动挂起的下载不算卡住，多一次请求就是重复更新
     old.until(lambda: TARBALL in old.got, 20)
     assert old.run("update")["status"] == "running"
     assert subprocess.run([old.data / "update-active", "guard"], capture_output=True).returncode == 2

@@ -6,14 +6,14 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import validate_call
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import config, limits
 from . import git as g
 from . import test_admission as admission
 from .config import DATA, PROJECTS, URL, Refused, config_path, digest, kept_config, parse_config, state_fields
-from .db import Artifact, Decision, Dispatch, Event, Project, Release, Run, Step, Task, log, now, read, tx
+from .db import Artifact, Decision, Dispatch, Event, Project, Run, Step, Task, log, now, read, tx
 from .redact import redact
 
 Risk = Literal["low", "medium", "high"]
@@ -23,7 +23,6 @@ LABEL = {"clarify": "待澄清", "ready": "就绪", "running": "执行中", "rev
          "done": "已完成", "archived": "已归档", "blocked": "阻塞", "cancelled": "已取消"}
 
 PENDING = "等待平台采集"
-DEPLOY_ATTENTION = ("部署失败", "退回失败")
 
 
 @dataclass
@@ -163,7 +162,7 @@ def missing_for_close(s: Session, t: Task, risk_left: str = "") -> list[str]:
 
 
 def review_gap(ds: list[Dispatch], t: Task) -> list[str]:
-    builders = {d.family for d in ds if d.kind != "审查"}
+    builders = admission.builder_families(ds)
     reviews = [d for d in ds if d.kind == "审查" and d.outcome == "已核收"]
     if t.risk == "high" or (t.delivery or {}).get("testCases"):
         return [] if any(d.family not in builders for d in reviews) else [("高风险任务" if t.risk == "high" else "附清单的交付") + "缺少不同模型家族的审查"]
@@ -307,43 +306,40 @@ def task_edit(actor: Actor, task: str, goal: str | None = None, non_goals: str |
 
 @command
 def dispatch(actor: Actor, task: str, tool: str, model: str = "未提供", family: str = "",
-             pool: str = "", effort: str = "", role: str = "", route_reason: str = "") -> dict:
+             pool: str = "", effort: str = "", role: str = "", route_reason: str = "", retry_of: str | None = None) -> dict:
     """检查条件并建立独立工作目录。已在执行时返回原来的派工，不会重复建立。"""
     from .routing import pool_of, validate_model_guard
-    from .workers import model_family
+    from .workers import check_retry, fetch_main, model_family, prepare_worktree
 
     with read() as s:
         t = get(s, Task, task, "任务")
-        running = next((d for d in dispatches(s, task) if d.state == "running" and d.kind != "审查"), None)
+        ds = dispatches(s, task)
+        running = next((d for d in ds if d.state == "running" and d.kind != "审查"), None)
         if t.status == "running" and running:
             return {"task": task, "dispatch": f"D-{running.n}", "path": str(g.worktree(task)), "existing": True}
         if t.status != "ready":
             raise Refused(f"任务是“{LABEL[t.status]}”，只有就绪任务可以派工")
         validate_model_guard(None if model in ("", "默认", "未提供") else model, t.risk, s)
         missing = missing_for_dispatch(s, t)
-        pid, branch, config_text = t.project, s.get(Project, t.project).branch, s.get(Project, t.project).config
-        rework = bool(dispatches(s, task))
+        pid, p = t.project, s.get(Project, t.project)
         seen = task_admin.edit_digest(t)
     if missing:
         refuse(pid, task, "派工", missing)
-    wt, repo = g.worktree(task), g.repo(pid)
-    baseline = admission.snapshot(pid, parse_config(config_text)) if not rework else None
-    if not wt.exists():
-        g.git(repo, "fetch", "--quiet", "origin", branch)
-        wt.parent.mkdir(parents=True, exist_ok=True)
-        g.git(repo, "worktree", "prune")
-        exists = g.git(repo, "branch", "--list", f"ap/{task}")
-        g.git(repo, "worktree", "add", "--quiet", str(wt), *([f"ap/{task}"] if exists else ["-b", f"ap/{task}", f"origin/{branch}"]))
-    base = g.git(wt, "merge-base", "HEAD", f"origin/{branch}")
+    baseline = admission.snapshot(pid, parse_config(p.config)) if not ds else None
+    main = fetch_main(p)
+    wt = prepare_worktree(pid, task, main)
+    base = g.git(wt, "merge-base", "HEAD", main)
     eff_pool = pool or pool_of(tool.lower(), "" if model in ("默认", "未提供") else model)
     with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
         task_admin.check_write(s, actor, t, seen)
+        if retry_of:
+            check_retry(dispatches(s, task), retry_of)
         if t.status != "ready":
             raise Refused("任务刚被其他会话派出", next=f"ap show {task}")
         if gaps := missing_for_dispatch(s, t):
             raise Refused("不能派工", gaps)
-        d = Dispatch(task=task, kind="返修" if rework else "实现", tool=tool, model=model, family=family or model_family(tool.lower(), model),
+        d = Dispatch(task=task, kind="返修" if ds else "实现", tool=tool, model=model, family=family or model_family(tool.lower(), model),
                      pool=eff_pool, effort=effort or None, role=role or None, route_reason=route_reason[:300] if route_reason else None,
                      tests_hash=baseline, state="running", action="工作目录已建立", started_at=now(), last_beat=now())
         s.add(d)
@@ -378,20 +374,22 @@ def claim(d: Dispatch, tokens: int | None, missing: str | None) -> None:
 @command
 def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_tokens: str | None = None, cases: str | list | None = None) -> dict:
     """交付。提交号、改动文件和范围由平台检查，不采用自述。"""
+    from .workers import fetch_main
     limits.check(("--summary", summary, limits.SUMMARY))
     with read() as s:
         t = get(s, Task, task, "任务")
         if t.status != "running":
             raise Refused(f"任务是“{LABEL[t.status]}”，不能交付")
-        cfg, pid, scope, base = trusted_config(s.get(Project, t.project)), t.project, t.scope, t.base
+        p = s.get(Project, t.project)
+        cfg, pid, scope, old_base = trusted_config(p), t.project, t.scope, t.base
     wt = g.worktree(task)
     commit = g.git(wt, "rev-parse", "HEAD")
-    files = g.changed(wt, base)
-    missing = []
+    # 锁外用新分叉点扫描交付和用例，锁内确认原基线未变后一起保存。
+    t.base = base = g.git(wt, "merge-base", commit, fetch_main(p))
+    files, missing = g.changed(wt, base), []
     if g.git(wt, "status", "--porcelain"):
         missing.append("工作目录还有没提交的改动")
-    outside = sorted(files - g.changed(wt, base, *scope))
-    if outside:
+    if outside := sorted(files - g.changed(wt, base, *scope)):
         missing.append(f"改动超出范围：{'、'.join(outside[:5])}{f' 等 {len(outside)} 个文件' if len(outside) > 5 else ''}")
     tests = g.tests_hash(pid, cfg, commit)
     if not tests:
@@ -408,6 +406,9 @@ def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_
         t = get(s, Task, task, "任务")
         if t.status != "running":
             raise Refused(f"任务是“{LABEL[t.status]}”，不能交付")
+        if t.base != old_base:
+            raise Refused("交付检查期间基线有变，请重新交付")
+        t.base = base
         admitted = admission.admit(s, t, actor, scan, cases)
         t.delivery = {"branch": f"ap/{task}", "commit": commit, "files": len(files), "merged": False, "summary": summary, **admitted}
         for d in dispatches(s, task):
@@ -612,31 +613,28 @@ def pending_decisions():
 @command
 def next_steps(actor: Actor, project: str | None = None) -> dict:
     """现在该做什么。最多 5 项，按紧急程度排列。"""
+    from .topics import topic_steps
+
     out = []
     with read() as s:
-        ps = [p for p in s.scalars(select(Project)) if not project or p.id == project]
-        ts = [t for t in s.scalars(select(Task).order_by(Task.updated_at)) if not project or t.project == project]
+        ps = {p.id: p for p in s.scalars(select(Project)) if not project or p.id == project}
+        ts = list(s.scalars(select(Task).where(Task.project.in_(ps)).order_by(Task.updated_at)))
         for d in s.scalars(pending_decisions()):
             if not project or d.project == project:
                 out.append({"do": f"ap answer Q-{d.n} … --reason …", "why": d.question[:60]})
-        for p in ps:
-            try:
-                trusted_config(p)
-            except Refused as e:
-                out.append({"do": f"ap trust {p.id} --reason …", "why": e.message})
-        for r in s.scalars(select(Release).where(Release.status.in_((*DEPLOY_ATTENTION, "准备失败", "待批准"))).order_by(Release.n.desc())):
-            newest = s.scalar(select(func.max(Release.n)).where(Release.project == r.project, Release.env == r.env))
-            if (r.status == "待批准" or r.n == newest) and (not project or r.project == project):
-                flag = " --migration-rollback …" if r.migrations else ""
-                out.append({"do": f"ap deploy REL-{r.n}{flag} --wait", "why": f"{r.project} {r.env} 已准备好，由主会话核对部署条件"} if r.status == "待批准"
-                           else {"do": f"ap rel REL-{r.n}", "why": f"{r.project} {r.env} {r.status}"})
+        configs, releases, actions = task_admin.project_steps(s, ps)
+        out += actions
         mine = {t.id for t in ts}
         lost = {d.task: d for d in s.scalars(select(Dispatch).where(Dispatch.state == "running", Dispatch.problem.is_not(None))) if d.task in mine}
         out += [{"do": f"ap worker D-{d.n}", "why": f"{d.task} 的 Worker {d.problem}"} for d in lost.values()]
+        closing, plans = topic_steps(s, ps, ts, releases, configs)
+        out += closing
         for t in ts:
             if t.status == "accept" and t.delivery:
                 gaps = missing_for_verify(t, current_tests(s, t))
                 if gaps:
+                    if ps[t.project].paused:
+                        continue
                     out.append({"do": f"ap dispatch {t.id} --review --agent …", "why": gaps[0]})
                 elif not t.verified:
                     r = s.scalar(select(Run).where(Run.task == t.id, Run.trial.is_(False)).order_by(Run.n.desc()))
@@ -652,12 +650,15 @@ def next_steps(actor: Actor, project: str | None = None) -> dict:
                     out.append({"do": f"关闭 {t.id}：ap close {t.id} --risk-left …"})
         for t in (t for t in ts if t.status == "review" and t.id not in lost):
             on = next((d for d in dispatches(s, t.id) if d.kind == "审查" and d.state == "running"), None)
-            out.append({"wait": f"{t.id} 审查中 D-{on.n}"} if on else {"do": f"ap dispatch {t.id} --review --agent …", "why": f"{t.id} 等待审查"})
+            if on or not ps[t.project].paused:
+                out.append({"wait": f"{t.id} 审查中 D-{on.n}"} if on else {"do": f"ap dispatch {t.id} --review --agent …", "why": f"{t.id} 等待审查"})
         out += [{"wait": f"{t.id} 执行中"} for t in ts if t.status == "running" and t.id not in lost]
         out += [{"wait": f"{t.id} 依赖已取消：{d}", "do": f"ap restore {d}"} for t in ts if t.status == "ready"
                 for d in t.depends_on if (dep := s.get(Task, d)) and dep.status == "cancelled"]
         out += [{"do": f"ap dispatch {t.id}", "why": t.title[:40]} for t in ts if t.status == "ready" and not missing_for_dispatch(s, t)]
         out += [{"do": f"ap edit {t.id}", "why": (missing_for_ready(t) or ["请确认任务要求"])[0]} for t in ts if t.status == "clarify"]
+    out += plans
+    out.sort(key=lambda item: "wait" in item)
     if not out:
         return {"next": "没有待办"}
     return {"next": out[:5], **({"more": len(out) - 5} if len(out) > 5 else {})}

@@ -332,6 +332,7 @@ def checkpoint_save(actor: Actor, project: str, doing: str, goal: str = "", agre
         log(s, project, summary, category="管理", source=actor.source, actor=actor.label)
         view = _checkpoint_view(cp)
     bump()
+    view["rules"] = "派工、确认配置信任、合入和部署由主会话自行决定并记录依据，无需用户确认，运行 ap resume 查看完整规则。"
     return view
 
 
@@ -444,6 +445,7 @@ def resume(actor: Actor, project: str, claim: bool = False, takeover: bool = Fal
            quota_pools: list[dict] | None = None) -> dict:
     """任意新会话/新模型/新 Agent 一键无缝接管项目：打包自检、租约、最新检查点、在途任务/Worker、近期决策与下一步。"""
     from . import monitor
+    from .clients import BEGIN_MARK, END_MARK, RULES
     from .config import config_path, parse_config
     from .core import LABEL, next_steps
 
@@ -510,6 +512,7 @@ def resume(actor: Actor, project: str, claim: bool = False, takeover: bool = Fal
     return {
         "project": p.id,
         "name": p.name,
+        "rules": RULES.removeprefix(BEGIN_MARK).removesuffix(END_MARK).strip(),
         "branch": p.branch,
         "trusted": bool(cfg and p.config == text),
         "paused": p.paused,

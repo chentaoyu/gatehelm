@@ -2,7 +2,7 @@
 
 本地 AI 项目管理平台。你在 Claude Code、Codex 或 Orca 里和主会话对话，Gatehelm 负责任务、派工、验证、验收和发布，主会话自主推进，在对话里汇报。看板只读，可以查看进度、证据和日志。
 
-官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.2.0` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
+官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.3.0` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
 
 ## 安装
 

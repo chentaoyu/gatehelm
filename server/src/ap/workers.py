@@ -5,9 +5,11 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Literal
 
+import typer
 from sqlalchemy import select
 
 from . import git as g
@@ -212,9 +214,37 @@ def worker_ended(actor: Actor, dispatch: str, reason: str) -> dict:
         return {"dispatch": dispatch, "task": t.id, "status": LABEL[t.status]}
 
 
+def fetch_main(p: Project) -> str:
+    """从登记的原仓库读取主线提交号并按号取回对象，不依赖副本的 origin，也不与并发同步争写共享引用。"""
+    try:
+        head = g.git(p.path, "show-ref", "--verify", "--hash", f"refs/heads/{p.branch}")
+        g.git(g.repo(p.id), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", p.path, head)
+    except (Refused, OSError, subprocess.TimeoutExpired) as e:
+        raise Refused(f"无法从原仓库获取主线 {p.branch}", [str(e)]) from e
+    return head
+
+
+def prepare_worktree(pid: str, task: str, head: str) -> Path:
+    wt, repo = g.worktree(task), g.repo(pid)
+    if not wt.exists():
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        g.git(repo, "worktree", "prune")
+        exists = g.git(repo, "branch", "--list", f"ap/{task}")
+        g.git(repo, "worktree", "add", "--quiet", str(wt), *([f"ap/{task}"] if exists else ["-b", f"ap/{task}", head]))
+    return wt
+
+
+def check_retry(ds: list[Dispatch], retry_of: str) -> None:
+    """等待重试时即使别人已派出又结束，也不能再派一次。"""
+    if not ds or f"D-{ds[-1].n}" != retry_of:
+        raise Refused(f"{retry_of} 之后已有其他派工，停止重试")
+    if ds[-1].state != "finished" or ds[-1].outcome != "未启动":
+        raise Refused(f"{retry_of} 未确认为没有启动，停止重试")
+
+
 @command
 def dispatch_review(actor: Actor, task: str, tool: str, model: str = "未提供", family: str = "",
-                    pool: str = "", effort: str = "", role: str = "qa", route_reason: str = "") -> dict:
+                    pool: str = "", effort: str = "", role: str = "qa", route_reason: str = "", retry_of: str | None = None) -> dict:
     """派出独立审查者。"""
     from .routing import pool_of, validate_model_guard
 
@@ -223,6 +253,8 @@ def dispatch_review(actor: Actor, task: str, tool: str, model: str = "未提供"
         if t.status not in ("review", "accept"):
             raise Refused(f"任务是“{LABEL[t.status]}”，交付后才能审查")
         ds = dispatches(s, task)
+        if retry_of:
+            check_retry(ds, retry_of)
         old = next((d for d in ds if d.kind == "审查" and d.state == "running"), None)
         if old:
             if old.n <= task_admin.evidence_floor(s, task)[0]:
@@ -310,7 +342,7 @@ def quota_problem(agent: str, model: str) -> tuple[str, list[str]] | None:
 
 
 def launch(info: dict, agent: str, model: str | None, effort: str | None) -> tuple[str, str | None, str]:
-    """调用 Orca 启动。返回 (结果, Orca 派工编号, 说明)。"""
+    """返回 (结果, Orca 派工编号, 说明)。仅明确未送达的失败标记为 undelivered。"""
     home = Path(info["brief"]).parent
     try:
         code, repos = orca("repo", "list")
@@ -329,9 +361,93 @@ def launch(info: dict, agent: str, model: str | None, effort: str | None) -> tup
     except subprocess.TimeoutExpired:
         return "unknown", None, "等待 Orca 超时"
     (home / "start.json").write_text(json.dumps(r, ensure_ascii=False, indent=1))
+    if not isinstance(r, dict):
+        return "unknown", None, "无法识别 Orca 启动结果"
     ref = find(r, "dispatchId", "dispatch_id")
-    if code == 0:
-        return "started", str(ref) if ref else None, ""
-    detail = str(find(r, "message", "failedStage") or "未知原因")
-    unknown = "outcome_unknown" in json.dumps(r) or (ref and not find(r, "failedStage"))
-    return ("unknown" if unknown else "failed"), str(ref) if ref else None, detail
+    ref = str(ref) if ref else None
+    result = r.get("result")
+    state = result.get("state") if isinstance(result, dict) else None
+    detail = str(find(r, "lastError", "message", "failedStage") or "未知原因")
+    if "outcome_unknown" in json.dumps(r):
+        return "unknown", ref, detail
+    if code == 0 and r.get("ok") is not False and state != "failed":
+        return "started", ref, ""
+    stage = find(r, "failedStage")
+    if stage == "dispatch_input":
+        if r.get("ok") is False and state == "failed" and result.get("failedStage") == stage:
+            return "undelivered", ref, detail
+        return "unknown", ref, detail
+    if state not in (None, "failed") or (not stage and (ref or r.get("ok") is not False)):
+        return "unknown", ref, detail
+    return "failed", ref, detail
+
+
+def _choose(task: str, agent: str | None, model: str | None, effort: str | None, auto: bool, role: str,
+            review: bool, manual: bool, skip_quota: str | None) -> tuple[str, str | None, str | None, dict]:
+    from .cli import call, out
+
+    pool, route_reason = "", ""
+    if auto:
+        rec = call("route", task=task, review=review, role=role, quota_pools=pools())
+        agent, model, effort = rec["agent"], model or rec["model"], effort or rec["effort"]
+        pool, route_reason = rec["pool"], rec["reason"]
+    elif not manual and not skip_quota:
+        qchk = call("check_quota_cmd", agent=agent, model=model or "", task=task, quota_pools=pools())
+        if not qchk.get("ok"):
+            out({"error": f"没有派工：{qchk['error']}", "available": qchk.get("available", []),
+                 "next": "换一个 --agent 或 --model，或用 ap pool list 检查额度池"}, 2)
+        pool = qchk.get("pool", "")
+    who = {"tool": {"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity"}.get(agent, agent), "model": model or "默认",
+           "family": model_family(agent, model or ""), "pool": pool, "effort": effort or "", "role": role, "route_reason": route_reason}
+    return agent, model, effort, who
+
+
+def _release(ref: str) -> None:
+    try:
+        orca("orchestration", "worker-release", "--dispatch", ref)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # 任务未送达且令牌已失效，清理残留失败不阻止重试
+
+
+def dispatch_cli(task: str, agent: str | None, model: str | None, effort: str | None, auto: bool, role: str,
+                 review: bool, manual: bool, skip_quota: str | None) -> None:
+    """仅对 Orca 确认未送达的启动重试一次。每次从原始选项重新选池、检查派工条件。"""
+    from .cli import call, out
+
+    requested = agent, model, effort
+    retry_of = None
+    for attempt in range(2):
+        agent, model, effort, who = _choose(task, *requested, auto, role, review, manual, skip_quota)
+        r = call("dispatch_review" if review else "dispatch", task=task, retry_of=retry_of, **who)
+        if manual or r.get("existing"):
+            if retry_of:
+                out({**r, "retry_of": retry_of, "state": "等待期间任务已被派出，停止重试"})
+            out(r)
+        dispatch = r["dispatch"]
+        try:
+            info = call("prepare_worker", dispatch=dispatch, quota_waived=skip_quota)
+        except typer.Exit:  # 还没有调用 Orca，可以确认没启动
+            call("worker_started", dispatch=dispatch, result="failed", detail="没有准备好任务书")
+            raise
+        result, ref, detail = launch(info, agent, model, effort)
+        undelivered = result == "undelivered"
+        if undelivered:
+            result = "failed"
+        saved = call("worker_started", dispatch=dispatch, result=result, ref=ref, detail=detail)
+        if undelivered and saved["state"] == "没有启动":
+            if ref:
+                _release(ref)
+            if attempt == 0:
+                retry_of = dispatch
+                delay = max(0, float(os.environ.get("AP_START_RETRY_SECONDS", "45")))
+                print(f"{dispatch} 任务未送达，{delay:g} 秒后重新检查条件并重试一次", file=sys.stderr)
+                time.sleep(delay)
+                continue
+        previous = {"retry_of": retry_of, "attempts": 2} if retry_of else {}
+        if result == "failed":
+            error = "Worker 尝试两次仍没有启动" if retry_of else "Worker 没有启动"
+            out({"error": error, "dispatch": dispatch, "detail": detail[:300], **previous}, 1)
+        out({"task": task, "dispatch": dispatch, "orca": ref, **previous,
+             **({"agent": agent, "model": model, "effort": effort, "pool": who["pool"], "route_reason": who["route_reason"]} if auto else {}),
+             "state": "已启动" if result == "started" else "启动结果不明，先核实，不要重派",
+             "next": f"结束本轮，完成后 Orca 会唤醒你；需要时用 ap worker {dispatch} 查看"})

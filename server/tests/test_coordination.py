@@ -104,7 +104,8 @@ def test_new_session_gets_the_whole_picture(p, repo):
     assert [{k: y[k] for k in ("id", "status", "risk", "criteriaLeft", "openFindings")} for y in x["openTasks"]] == [{"id": t, "status": "执行中", "risk": "low", "criteriaLeft": 1, "openFindings": 0}]
     assert [w["dispatch"] for w in x["runningWorkers"]] == [d] and [y["id"] for y in x["topics"]] == [tid]
     assert [q["id"] for q in x["pendingDecisions"]] == [open_] and [q["id"] for q in x["recentDecisions"]] == [done] and x["next"]
-    p.do("checkpoint_save", "", b, project="demo-app", doing="已接班")
+    assert "无需用户确认" in x["rules"] and "先问用户是否备份" in x["rules"] and "gatehelm:" not in x["rules"]  # 不靠会话自己记得规则
+    assert "无需用户确认" in p.do("checkpoint_save", "", b, project="demo-app", doing="已接班")["rules"]
     assert "租约" in p.no("checkpoint_save", "", a, project="demo-app", doing="旧会话")
 
 
@@ -203,9 +204,11 @@ def test_inbox_lists_exactly_what_needs_attention(p, repo):
 
     # 派工、回答问题、验收都由主会话做，不算需要关注，只给主会话列出下一步
     tid = topic(p, "主题", "--no-auto-deploy")
+    p.do("topic_edit", topic=tid, plan=["改代码", "补说明"])
+    assert "改代码" in steps()  # 计划没做完又没人在做，要提醒
     t, high = add(p, tid, "calc.py"), add(p, None, "deploy/run.sh", "high")
     q = p.do("ask", task=t, question="选哪个", option=["甲", "乙"])["question"]
-    assert todo() == [] and f"ap answer {q}" in steps() and high in steps()
+    assert todo() == [] and f"ap answer {q}" in steps() and high in steps() and "改代码" not in steps()
     p.do("answer", question=q, answer="甲", reason="兼容旧接口")
     assert f"ap answer {q}" not in steps()
 
@@ -232,12 +235,21 @@ def test_inbox_lists_exactly_what_needs_attention(p, repo):
     p.do("accept", task=t, item=1, run=run)
     assert todo() == []
     p.do("close", task=t, risk_left="无")
+    p.do("topic_plan_check", topic=tid, step=1)
+    assert "补说明" in steps() and "改代码" not in steps()
+    p.do("topic_plan_check", topic=tid, step=2)
+    assert f"ap topic integrate {tid}" in steps()
+    config = p.home / "projects/demo-app/project.yaml"
+    kept = config.read_text()
+    config.write_text(kept + "\n# 改过\n")
+    assert "ap trust demo-app" in steps() and tid not in steps()  # 配置没确认时不列会被拒绝的命令
+    config.write_text(kept)
     i = p.do("topic_integrate", topic=tid)["integration"]
     reach(p, tid)
-    assert todo() == [f"{i} 待合入 {tid}"]
-    p.do("topic_merge", topic=tid)
+    assert todo() == [f"{i} 待合入 {tid}"] and f"ap topic merge {tid}" in steps() and "补说明" not in steps()
+    merged = p.do("topic_merge", topic=tid)["commit"]
     left = f"{i} 已合入主线，发布未完成 {tid}"
-    assert todo() == [left]
+    assert todo() == [left] and "ap release demo-app" in steps() and tid in p.do("resume", project="demo-app")["next"][0]["why"]
 
     # 发布没做完要列出，不再重复列主题和它的验证；之后成功或取消就撤掉。生产还没上线，主题一直列着
     git(repo, "commit", "-q", "--allow-empty", "-m", "x")
@@ -246,10 +258,18 @@ def test_inbox_lists_exactly_what_needs_attention(p, repo):
     assert settled(p, r) == "准备失败" and todo() == [f"准备失败 {r['release']}"]
     bad.unlink()
     assert settled(p, p.do("release", project="demo-app", env="local")) == "已上线" and todo() == [left]
+    assert "ap release demo-app prod" in steps()
+    p.do("topic_edit", topic=tid, target_env="local")
+    assert "ap release" not in steps()  # 目标环境已经部署过
+    p.do("topic_edit", topic=tid, target_env="prod")
     r = p.do("release", project="demo-app", env="prod")
     assert settled(p, r) == "待批准" and todo() == [f"发布未完成 · 等待发布 {r['release']}"] and f"ap deploy {r['release']}" in steps()
     p.do("release_cancel", release=r["release"])
     assert todo() == [left] and r["release"] not in steps()
+    r = p.do("release", project="demo-app", env="prod", commit=merged)
+    assert settled(p, r) == "待批准" and "ap release" not in steps()
+    p.do("deploy", release=r["release"])
+    assert settled(p, r) == "已上线" and todo() == [] and tid not in steps()
 
 
 def test_usage_and_scores_are_measured_correctly(p, repo):

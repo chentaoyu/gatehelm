@@ -84,7 +84,7 @@ def _session_id() -> str:
     return os.environ.get("AP_SESSION_ID") or os.environ.get("ORCA_TERMINAL_HANDLE") or f"tty-{os.getppid()}"
 
 
-def request(method: str, path: str, **kwargs) -> dict:
+def request(method: str, path: str, *, fail=out, **kwargs) -> dict:
     import httpx
     try:
         headers = {"Authorization": f"Bearer {TOKEN.read_text()}", "X-AP-Actor": quote(os.environ.get("AP_ACTOR", "主会话"))}
@@ -97,15 +97,15 @@ def request(method: str, path: str, **kwargs) -> dict:
                 headers["X-AP-Client-Session"] = quote(client, safe="")
         r = httpx.request(method, f"{URL}{path}", timeout=310, trust_env=False, headers=headers, **kwargs)
     except (httpx.ConnectError, FileNotFoundError):
-        out({"error": "平台服务没有运行", "next": "ap up"}, 3)
+        fail({"error": "平台服务没有运行", "next": "ap up"}, 3)
     if r.status_code >= 400:
-        out(r.json() if "json" in r.headers.get("content-type", "") else {"error": f"服务出错 {r.status_code}", "next": f"看 {DATA / 'server.log'}"},
-            2 if r.status_code < 500 else 1)
+        fail(r.json() if "json" in r.headers.get("content-type", "") else {"error": f"服务出错 {r.status_code}", "next": f"看 {DATA / 'server.log'}"},
+             2 if r.status_code < 500 else 1)
     return r.json()
 
 
-def call(name: str, /, **args) -> dict:
-    return request("POST", f"/api/do/{name}", json={k: v for k, v in args.items() if v is not None})
+def call(name: str, /, *, fail=out, **args) -> dict:
+    return request("POST", f"/api/do/{name}", fail=fail, json={k: v for k, v in args.items() if v is not None})
 
 
 def alive() -> bool:
@@ -317,36 +317,7 @@ def dispatch(task: str, agent: Annotated[Text, typer.Option(help="codex、claude
     if review and manual:
         out({"error": "审查须由独立的 Worker 完成，不能用 --manual"}, 2)
     from . import workers
-    pool, route_reason = "", ""
-    eff_role = "qa" if review else role
-    if auto:
-        rec = call("route", task=task, review=review, role=eff_role, quota_pools=workers.pools())
-        agent, model, effort = rec["agent"], model or rec["model"], effort or rec["effort"]
-        pool, route_reason = rec["pool"], rec["reason"]
-    elif not manual and not skip_quota:
-        qchk = call("check_quota_cmd", agent=agent, model=model or "", task=task, quota_pools=workers.pools())
-        if not qchk.get("ok"):
-            out({"error": f"没有派工：{qchk['error']}", "available": qchk.get("available", []),
-                 "next": "换一个 --agent 或 --model，或用 ap pool list 检查额度池"}, 2)
-        pool = qchk.get("pool", "")
-    who = {"tool": {"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity"}.get(agent, agent), "model": model or "默认",
-           "family": workers.model_family(agent, model or ""), "pool": pool, "effort": effort or "", "role": eff_role, "route_reason": route_reason}
-    r = call("dispatch_review" if review else "dispatch", task=task, **who)
-    if manual or r.get("existing"):
-        out(r)
-    try:
-        info = call("prepare_worker", dispatch=r["dispatch"], quota_waived=skip_quota)
-    except typer.Exit:  # 还没有调用 Orca，可以确认没启动
-        call("worker_started", dispatch=r["dispatch"], result="failed", detail="没有准备好任务书")
-        raise
-    result, ref, detail = workers.launch(info, agent, model, effort)
-    call("worker_started", dispatch=r["dispatch"], result=result, ref=ref, detail=detail)
-    if result == "failed":
-        out({"error": "Worker 没有启动", "dispatch": r["dispatch"], "detail": detail[:300]}, 1)
-    out({"task": task, "dispatch": r["dispatch"], "orca": ref,
-         **({"agent": agent, "model": model, "effort": effort, "pool": pool, "route_reason": route_reason} if auto else {}),
-         "state": "已启动" if result == "started" else "启动结果不明，先核实，不要重派",
-         "next": f"结束本轮，完成后 Orca 会唤醒你；需要时用 ap worker {r['dispatch']} 查看"})
+    workers.dispatch_cli(task, agent, model, effort, auto, "qa" if review else role, review, manual, skip_quota)
 
 
 pool_app = typer.Typer(no_args_is_help=True, rich_markup_mode=None, help="管理模型额度池暂停、下限与窗口策略。")
@@ -657,16 +628,16 @@ def queue_config_cmd(total: Annotated[int | None, typer.Option(help="全平台�
     out(call("queue_config", total=total, project=project, limit=limit), keep_empty=True)
 
 
-def wait_for(run: str, seconds: int, *, release=False) -> dict:
+def wait_for(run: str, seconds: float, *, release=False, fail=out) -> dict:
     end, last = time.monotonic() + seconds, None
     while True:
-        r = call("release_status", release=run) if release else call("run_status", run=run)
+        r = call("release_status", release=run, fail=fail) if release else call("run_status", run=run, fail=fail)
         if r["status"] not in ("运行中", "准备中", "部署中", "退回中") or time.monotonic() >= end:
             return r
         if r.get("queue") and r["queue"] != last:
             last = r["queue"]
             print(run, r["step"], file=sys.stderr, flush=True)
-        time.sleep(1)
+        time.sleep(min(1, max(0, end - time.monotonic())))
 
 
 @app.command()
@@ -751,6 +722,19 @@ def excerpt(artifact: str, grep: str = "", tail: bool = False):
 def accept(task: str, item: int, run: Text = None, note: Text = None):
     """用 --run 证明一条验收标准，无法自动验证时用 --note 写明确认依据。"""
     out(call("accept", task=task, item=item, run=run, note=note))
+
+
+@app.command()
+def finish(task: str, risk_left: Annotated[Text, typer.Option(help="剩余风险，没有也要写明")] = None,
+           note: Annotated[Many, typer.Option(help="测试不能证明的标准逐条写 序号=依据，可重复")] = None,
+           no_deploy: Annotated[bool, typer.Option("--no-deploy", help="合入后不触发自动部署")] = False,
+           seconds: Annotated[int, typer.Option(help="正式测试和集成共用的等待秒数")] = 900):
+    """审查通过后正式测试、逐条验收、关闭、集成并合入。中断后用原命令继续。"""
+    if WORKER:
+        out({"error": "只有主会话可以使用 ap finish"}, 2)
+    from .finish import finish_task
+    result = finish_task(task, risk_left, note or [], no_deploy, seconds)
+    out(result, int("error" in result))
 
 
 @app.command()

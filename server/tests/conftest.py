@@ -110,7 +110,7 @@ class Platform:
         fake = home / "orca"
         fake.write_text(FAKE_ORCA)
         fake.chmod(0o755)
-        self.env |= {"ORCA_CLI_COMMAND": str(fake), "FAKE_LOG": str(home / "orca.log"), "AP_SESSIONS_HOME": str(home / "sessions"), "AP_CHECK_SECONDS": "1"}
+        self.env |= {"ORCA_CLI_COMMAND": str(fake), "FAKE_LOG": str(home / "orca.log"), "AP_SESSIONS_HOME": str(home / "sessions"), "AP_CHECK_SECONDS": "1", "AP_START_RETRY_SECONDS": "0"}
         self.quota()
         self.url = f"http://127.0.0.1:{self.port}"
         self.http = httpx.Client(base_url=self.url, trust_env=False, timeout=90)
@@ -247,7 +247,7 @@ case "$*" in
   *"account list"*) echo "$FAKE_QUOTA";;
   *"agent models"*) [ -n "$FAKE_MODELS" ] && echo "$FAKE_MODELS" || echo '{"ok":true,"result":[]}';;
   *"repo list"*) echo '{"ok":true,"result":{"repos":[]}}';;
-  *worker-start*) [ -n "$FAKE_FAIL" ] && { echo "$FAKE_FAIL"; exit 1; }; echo '{"ok":true,"result":{"dispatchId":"orca-1"}}';;
+  *worker-start*) [ -n "$FAKE_FAIL" ] && [ "$(grep -c worker-start "$FAKE_LOG")" -le "${FAKE_FAIL_UNTIL:-999}" ] && { echo "$FAKE_FAIL"; exit 1; }; echo '{"ok":true,"result":{"dispatchId":"orca-1"}}';;
   *worker-show*) cat "$(dirname "$FAKE_LOG")/show.json" 2>/dev/null || { echo '{"ok":false,"error":{"code":"dispatch_not_found"}}'; exit 1; };;
   *) echo '{"ok":true,"result":{}}';;
 esac

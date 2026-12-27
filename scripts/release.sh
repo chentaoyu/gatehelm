@@ -159,8 +159,9 @@ BUNDLES=app
 [ "${DMG}" = 1 ] && BUNDLES=app,dmg
 OUT_TARGET="${CARGO_TARGET_DIR:-${ROOT}/app/src-tauri/target}/${TARGET}/release"
 rm -rf "${OUT_TARGET}/bundle"
-# GATEHELM_DIST 关掉开发模式的本机路径；remap 去掉二进制里的主目录。CI=true 让 dmg 制作不弹访达窗口
-(cd app && GATEHELM_DIST=1 RUSTFLAGS="--remap-path-prefix=${HOME}=/build" CI="${CI:-true}" \
+# GATEHELM_DIST 关掉开发模式的本机路径，remap 去掉二进制里的主目录。
+# Tauri 只接受 true 或 false，固定用 CI=true 覆盖平台的 CI=1，制作 dmg 时不弹访达窗口。
+(cd app && GATEHELM_DIST=1 RUSTFLAGS="--remap-path-prefix=${HOME}=/build" CI=true \
   pnpm exec tauri build --config src-tauri/tauri.release.conf.json --target "${TARGET}" --bundles "${BUNDLES}")
 
 APP="${OUT_TARGET}/bundle/macos/Gatehelm.app"

@@ -21,8 +21,8 @@
 
 ## 验收与交付
 
-- 不自行跑全量，不读截图、录像或完整日志。需要细节用 `ap excerpt A-编号 --grep 关键字`。审查通过后用 `ap test 任务 --wait` 正式验证，试跑不能充当证据。按 `missing` 和 `next` 补缺项。
-- 用 `ap accept 任务 序号 --run RUN-编号` 逐条验收，无法自动验证的用 `--note 依据`。当前提交证据齐全、阻断清零、派工结果和用量或缺失原因齐全后，用 `ap close 任务 --risk-left 剩余风险` 关闭。取消用 `ap cancel 任务 --reason 原因`，在途或已合入的任务不能取消。
+- 不自行跑全量，不读截图、录像或完整日志。需要细节用 `ap excerpt A-编号 --grep 关键字`。审查通过后优先用 `ap finish 任务 --risk-left 剩余风险` 正式测试、逐条验收、关闭、集成并合入。测试证明不了的逐条加 `--note 序号=依据`。按 `missing` 和 `next` 补缺后用原命令继续。
+- 仍可分步用 `ap test 任务 --wait`、`ap accept 任务 序号 --run RUN-编号`（人工用 `--note 依据`）、`ap close 任务 --risk-left 剩余风险`。试跑不能作证，派工须有结果和用量或缺失原因。取消用 `ap cancel 任务 --reason 原因`，在途或已合入的任务不能取消。
 - 主题内未取消任务全部关闭且无阻断后，核对自动集成结果或用 `ap topic integrate 主题` 集成。验证通过、任务清单未变、主线未前进、原仓库干净时用 `ap topic merge 主题` 合入。例外跳过验证须给 `--skip-verify --reason 原因`，标为未验证，不能部署到生产。
 - 只通过平台[部署](docs/DEPLOY.md)，限本次涉及的服务。用 `ap release 项目 环境 --service 服务` 准备，`ap deploy REL-编号 --wait` 执行。生产或含迁移时核对集成、全量正式测试、健康检查、可回退版本和避让时段。配置预发布时同一构建须先通过。失败先停止推进，核对自动退回结果，必要时用 `ap rollback REL-编号 --reason 原因`。
 - 迁移须经另一家模型审查，声明能否退回，默认不备份。**唯一先问用户的事项**是会删除或改写数据且无法退回的迁移是否备份。得到答复并按答复处理后才用 `ap deploy REL-编号 --migration-rollback destructive --backup-discussed`。服务退回不会撤销数据库改动。

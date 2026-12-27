@@ -25,12 +25,13 @@ RULES = f"""{BEGIN_MARK}
 
 已导入的项目由主会话通过 `ap` 自主推进，在会话里汇报，看板只读。遵守项目的 AGENTS.md 或 CLAUDE.md。
 
+- 派工、确认配置信任、合入和部署由主会话按证据自行决定并记录依据，无需用户确认。旧文档要求用户在平台上授权或点按钮的说法不再适用，项目的业务、数据和安全约束仍然有效。
 - Worker 只用任务书里的专用命令，在指定目录和范围内交付或审查，不增加用例。
 - 主会话先运行 `ap resume 项目 --claim`，复述目标和边界，先查主题再拆单。用 `ap checkpoint 项目 --doing 进度 --next 下一步` 存盘。用户说“停”就用 `ap pause 项目`，继续时再运行一次。
 - 除用户本轮明确要求外，主会话不改业务或平台代码。只有主会话能设计和写入新增用例，交付附清单，另一家模型逐条审查。
 - 依赖完成且范围无冲突后用 `ap dispatch 任务 --auto` 派工，派出后结束本轮等唤醒，不轮询。实现与审查分开，用 `ap dispatch 任务 --review --auto` 派另一家模型。实质修订要求后旧审查和测试作废。确认信任、跳过集成验证、调低风险、跳过额度检查和回答 Worker 都须记录原因。
-- 审查通过后用 `ap test 任务 --wait` 正式验证，逐项验收、记录剩余风险后关闭。按 missing 和 next 补齐证据，核对集成结果和主线再合入。只经平台部署，未验证提交不能上生产。
-- 迁移默认不备份。只有会删除或改写数据且无法退回的迁移，才先问用户是否备份，得到答复并处理后再执行。每次交付后用 `ap report 项目` 汇报决定、命令、实测、风险、回退和下一步。
+- 审查通过后优先用 `ap finish 任务 --risk-left 剩余风险` 正式测试、验收、关闭、集成并合入。测试证明不了的逐条加 `--note 序号=依据`。补缺后重试，仍可分步执行。只经平台部署，未验证提交不能上生产。
+- 迁移默认不备份。唯一需征询用户意见的是迁移备份。只有会删除或改写数据且无法退回的迁移，才先问用户是否备份，得到答复并处理后再执行。每次交付后用 `ap report 项目` 汇报决定、命令、实测、风险、回退和下一步。
 {END_MARK}"""
 
 APPS = Path("/Applications")
@@ -91,11 +92,15 @@ def _marks(data: bytes) -> tuple[int, int] | None:
     return a, b + len(end)
 
 
-def _provisioned(path: Path) -> bool:
+def _rule_status(path: Path) -> tuple[bool, bool]:
+    """是否已接入，以及受管规则块是否需要更新。"""
     try:
-        return _marks(path.read_bytes()) is not None
+        data = path.read_bytes()
+        if _marks(data):
+            return True, _with_block(data) != data
     except (OSError, Refused):
-        return False
+        pass
+    return False, False
 
 
 def probe_clients(home: Path | None = None) -> list[dict]:
@@ -104,8 +109,9 @@ def probe_clients(home: Path | None = None) -> list[dict]:
     rows = []
     for c in CLIENTS:
         binary, config = _locate(c, home), home / c["config"] if c.get("config") else None
+        provisioned, needs_update = _rule_status(config) if config else (False, False)
         rows.append({"id": c["id"], "name": c["name"], "tier": c["tier"], "category": c.get("category", "agent"), "installed": bool(binary), "binaryPath": binary,
-                     "configPath": str(config or ""), "supportsProvision": bool(config), "provisioned": bool(config and _provisioned(config)),
+                     "configPath": str(config or ""), "supportsProvision": bool(config), "provisioned": provisioned, "needsUpdate": needs_update,
                      "installHint": c["hint"], "summary": c["summary"]})
     return rows
 

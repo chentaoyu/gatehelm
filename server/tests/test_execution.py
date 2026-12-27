@@ -192,3 +192,16 @@ def test_failed_or_lost_workers_are_reported_once_and_never_duplicated(p, repo):
     assert told("启动失败") == told("启动结果不明，需要核实") == 1
     assert (p.home / "orca.log").read_text().count("worker-start") == before + 1 and status() == "执行中"
     assert git(work(p, t), "status", "--porcelain") == ""
+
+    # Orca 明确说任务没有送达：清掉残留会话，自动重试一次；还不行就报错，不再继续
+    log = lambda word: (p.home / "orca.log").read_text().count(word)  # noqa: E731
+    busy = '{"ok":false,"result":{"dispatchId":"orca-9","state":"failed","failedStage":"dispatch_input","lastError":"稍后再试"}}'
+    t, starts = add(p, None, "b.txt"), log("worker-start")
+    p.env["FAKE_FAIL_UNTIL"] = str(starts + 1)
+    d = p.launch(t, fail=busy)["dispatch"]
+    ds = next(x for x in p.state()["tasks"] if x["id"] == t)["dispatches"]
+    assert status() == "执行中" and [x["id"] for x in ds if x["state"] == "running"] == [d] and len(ds) == 2
+    assert log("worker-start") == starts + 2 and log("worker-release --dispatch orca-9") == 1
+    t, starts = add(p, None, "c.txt"), log("worker-start")
+    p.env["FAKE_FAIL_UNTIL"] = "999"
+    assert "没有启动" in str(p.launch(t, code=1, fail=busy)) and status() == "就绪" and log("worker-start") == starts + 2

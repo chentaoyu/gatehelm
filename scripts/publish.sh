@@ -7,6 +7,8 @@
 # GATEHELM_BASE_URL 同 install.sh；镜像的安装脚本默认在其下的 install.sh，
 # 也可用 GATEHELM_INSTALL_URL 指定。预演输出目录可设 GATEHELM_OUTPUT_DIR。
 # 更新说明优先用 GATEHELM_NOTES，其次取发布提交中的 docs/releases/vX.Y.Z.md。
+# 推送、创建、补传和转正式版各最多尝试 3 次，失败后先核对远端，间隔 GATEHELM_RETRY_SECONDS（默认 5 秒）。
+# 用同一提交重跑时，只补齐或替换同一草稿中与本次构建不符的附件，四份校验和全部一致才公开。
 set -euo pipefail
 
 die() { echo "错误：$*" >&2; exit 1; }
@@ -51,13 +53,28 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-# 同时考虑草稿和预发布，避免在同名 Release 上覆盖附件。
+wait_retry() {
+  if [ "$1" != 3 ]; then sleep "$retry_seconds"; fi
+}
+
+# 每次读取都清空上次的输出，避免把断网时的半份响应当作远端状态。
+remote_read() {
+  local dest="$1" attempt
+  shift
+  for attempt in 1 2 3; do
+    if "$@" > "$dest"; then return 0; fi
+    [ "$mode" != --withdraw ] && [ "$attempt" != 3 ] || die "无法读取远端状态"
+    wait_retry "$attempt"
+  done
+}
+
+# 只有刚尝试创建或转正式版时，才可能是本次发布已成功但响应丢失。
 release_state() {
-  gh release list --repo "$repo" --limit 1000 --json tagName,isDraft,isPrerelease,isLatest > "$work/releases"
-  python3 -I - "$work/releases" "$mode" "$tag" <<'PY'
+  remote_read "$work/releases" gh release list --repo "$repo" --limit 1000 --json tagName,isDraft,isPrerelease,isLatest
+  python3 -I - "$work/releases" "$mode" "$tag" "${1:-}" <<'PY'
 import json, re, sys
 
-path, mode, tag = sys.argv[1:]
+path, mode, tag, attempted = sys.argv[1:]
 def version(t):
     if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', t):
         sys.exit(f"错误：不能比较版本号 {t}")
@@ -74,6 +91,9 @@ if not current:
     sys.exit("错误：未找到最新正式版")
 if mode != "--withdraw":
     if tag in releases and not releases[tag]["isDraft"]:
+        if attempted in ("create", "edit") and current == tag:
+            print("published")
+            sys.exit()
         sys.exit(f"错误：{tag} 已有 Release，禁止覆盖")
     if version(tag) <= version(current):
         sys.exit(f"错误：{tag} 必须高于最新正式版 {current}")
@@ -112,36 +132,42 @@ withdraw() {
   echo "已恢复 $previous 为最新正式版，$tag 为预发布，保留全部标签和附件"
 }
 
-# 草稿只能接着已推送的同一快照发布。只信任 GitHub 为每个附件计算的摘要，
-# 包括 latest.json 和校验和清单本身。补传后再核对一次，绝不覆盖已有附件。
-check_draft() {
-  gh release view "$tag" --repo "$repo" --json tagName,isDraft,databaseId,assets > "$work/draft"
-  python3 -I - "$work" "$tag" "$repo" "${assets[@]}" > "$work/missing" <<'PY'
+# 构建前记住草稿编号。此后每次根据 GitHub 的摘要重算待传清单，
+# 兼容替换时先删后传、部分上传成功和上传成功但响应丢失。
+check_assets() {
+  remote_read "$work/release" gh release view "$tag" --repo "$repo" --json tagName,isDraft,databaseId,assets
+  python3 -I - "$work" "$tag" "$@" > "$work/pending" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
-work, tag, repo = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-draft = json.loads((work / "draft").read_bytes())
+work, tag, state = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+release = json.loads((work / "release").read_bytes())
 identity = work / "draft-id"
-if draft["tagName"] != tag or not draft["isDraft"] or not draft["databaseId"]:
-    sys.exit(f"错误：无法确认 {tag} 仍为草稿")
-if identity.exists() and identity.read_text() != str(draft["databaseId"]):
+if release["tagName"] != tag or release["isDraft"] is not (state == "draft") or not release["databaseId"]:
+    sys.exit(f"错误：无法确认 {tag} 的发布状态")
+if identity.exists() and identity.read_text() != str(release["databaseId"]):
     sys.exit(f"错误：{tag} 草稿已被替换，停止发布")
-identity.write_text(str(draft["databaseId"]))
+identity.write_text(str(release["databaseId"]))
+if len(sys.argv) == 4:
+    sys.exit()
 pending = {p.name: p for p in map(Path, sys.argv[4:])}
-for asset in draft["assets"]:
+for asset in release["assets"]:
     name = asset["name"]
     path = pending.pop(name, None)
     if not path:
-        sys.exit(f"错误：草稿附件 {name} 多余或重复，拒绝续发")
-    if asset.get("state") != "uploaded" or not asset.get("digest"):
-        sys.exit(f"错误：无法确认草稿附件 {name} 的上传状态或校验和，拒绝续发。"
-                 f"请打开草稿核对：gh release view {tag} --repo {repo} --web")
-    if asset["digest"] != "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest():
-        sys.exit(f"错误：草稿附件 {name} 与本次产物校验和不符，拒绝覆盖")
+        sys.exit(f"错误：附件 {name} 多余或重复，拒绝续发")
+    if asset.get("state") == "starter":
+        print("替换", name)
+    elif asset.get("state") != "uploaded" or not asset.get("digest"):
+        sys.exit(f"错误：无法确认附件 {name} 的上传状态或校验和，拒绝续发")
+    elif asset["digest"] != "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest():
+        print("替换", name)
 for name in pending:
-    print(name)
+    print("补传", name)
 PY
+  if [ "$1" = published ] && [ -s "$work/pending" ]; then
+    die "已公开的附件与本次构建不符，禁止覆盖"
+  fi
 }
 
 fetch() {
@@ -246,12 +272,92 @@ check_snapshot() (
   fi
 )
 
+# 原子推送失败后只接受两种状态：两个引用都已到位，或都还没变。
+read_refs() {
+  remote_read "$work/refs" git ls-remote --refs origin "$branch" "$ref"
+  remote_head="$(awk -v name="$branch" '$2 == name {print $1}' "$work/refs")"
+  remote_tag="$(awk -v name="$ref" '$2 == name {print $1}' "$work/refs")"
+}
+
+push_snapshot() {
+  local attempt
+  for attempt in 1 2 3; do
+    echo "原子推送快照和标签（第 $attempt 次）"
+    if git push --atomic origin "$commit:$branch" "$label:$ref"; then return 0; fi
+    wait_retry "$attempt"
+    read_refs
+    if [ "$remote_head" = "$commit" ] && [ "$remote_tag" = "$label" ]; then return 0; fi
+    [ "$remote_head" = "$parent" ] && [ -z "$remote_tag" ] || die "远端分支或标签已变化，拒绝覆盖"
+  done
+  die "推送失败，请用同一提交重跑"
+}
+
+# 创建失败可能已经留下草稿。此后只允许操作这一份草稿，不能回到创建步骤。
+refresh_release() {
+  local attempted="$1" previous="$state"
+  read_refs
+  [ "$remote_head" = "$commit" ] && [ "$remote_tag" = "$label" ] || die "远端快照或标签已变化，停止发布"
+  release_state "$attempted" > "$work/state"
+  read -r state < "$work/state"
+  if [ "$attempted" = start ] && [ "$state" != "$previous" ]; then
+    die "推送期间 Release 状态发生变化，停止发布"
+  fi
+  if [ "$state" = new ]; then
+    [ "$previous" = new ] || die "草稿已消失，停止发布"
+  else
+    check_assets "$state" "${assets[@]}"
+  fi
+}
+
+publish_release() {
+  local attempt action name
+  local -a pending
+  refresh_release start
+  for attempt in 1 2 3; do
+    [ "$state" = new ] || break
+    echo "创建 GitHub Release（第 $attempt 次）"
+    if gh release create "$tag" --repo "$repo" --verify-tag --latest --title "Gatehelm $tag" \
+        --notes-file "$out/notes.md" "${assets[@]}"; then return 0; fi
+    wait_retry "$attempt"
+    refresh_release create
+  done
+  [ "$state" != new ] || die "创建 Release 失败，请用同一提交重跑"
+  if [ "$state" = published ]; then return 0; fi
+
+  for attempt in 1 2 3; do
+    [ -s "$work/pending" ] || break
+    pending=()
+    if grep -q '^替换 ' "$work/pending"; then pending+=(--clobber); fi
+    while read -r action name; do
+      pending+=("$out/$name")
+    done < "$work/pending"
+    echo "补齐草稿附件（第 $attempt 次）"
+    gh release upload "$tag" --repo "$repo" "${pending[@]}" || wait_retry "$attempt"
+    refresh_release upload
+  done
+  [ ! -s "$work/pending" ] || die "草稿附件仍不完整，请用同一提交重跑"
+
+  for attempt in 1 2 3; do
+    echo "转为正式版（第 $attempt 次）"
+    if gh release edit "$tag" --repo "$repo" --tag "$tag" --verify-tag --draft=false --prerelease=false \
+        --latest --title "Gatehelm $tag" --notes-file "$out/notes.md"; then return 0; fi
+    wait_retry "$attempt"
+    refresh_release edit
+    if [ "$state" = published ]; then return 0; fi
+    [ ! -s "$work/pending" ] || die "草稿附件发生变化，停止发布"
+  done
+  die "转为正式版失败，请用同一提交重跑"
+}
+
+retry_seconds="${GATEHELM_RETRY_SECONDS:-5}"
+[[ "$retry_seconds" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "GATEHELM_RETRY_SECONDS 应为非负秒数"
 cd "$root"
 source_commit="$(git rev-parse --verify HEAD)"
 [ "${AP_COMMIT:-$source_commit}" = "$source_commit" ] || die "HEAD 和 AP_COMMIT 不符"
 [ "${AP_VERSION:-$tag}" = "$tag" ] || die "版本和 AP_VERSION 不符"
 release_state > "$work/state"
 read -r state < "$work/state"
+if [ "$state" = draft ]; then check_assets draft; fi
 echo "克隆公开仓库，导出已提交文件"
 git clone --quiet --no-checkout -- "$remote" "$work/public"
 tree="$(git rev-parse "$source_commit^{tree}")"
@@ -308,12 +414,14 @@ release_state > "$work/state"
 [ "$(cat "$work/state")" = "$state" ] || die "构建期间 Release 状态发生变化，请重新核对后重跑"
 check_snapshot
 assets=("$out"/*.dmg "$out"/*.app.tar.gz "$out/SHA256SUMS.txt" "$out/latest.json")
-if [ "$state" = draft ]; then
-  check_draft
-  echo "草稿已有附件核对通过，只补传缺失附件"
-fi
+[ "${#assets[@]}" = 4 ] || die "构建产物数量不符"
+for asset in "${assets[@]}"; do [ -s "$asset" ] || die "构建产物缺失：$asset"; done
 
 if [ "$mode" = --dry-run ]; then
+  if [ "$state" = draft ]; then
+    check_assets draft "${assets[@]}"
+    while IFS= read -r change; do echo "续发时将$change"; done < "$work/pending"
+  fi
   mkdir -p "$output"
   if [ "$output" = "$root/dist-release" ] && [ ! -e "$output/.gitignore" ]; then echo '*' > "$output/.gitignore"; fi
   dest="$(mktemp -d "$output/$tag.XXXXXX")"
@@ -322,25 +430,6 @@ if [ "$mode" = --dry-run ]; then
   exit 0
 fi
 
-if [ "$resume" = 0 ]; then
-  echo "原子推送快照和标签"
-  git push --atomic origin "$commit:$branch" "$label:$ref"
-fi
-if [ "$state" = draft ]; then
-  if [ -s "$work/missing" ]; then
-    missing=()
-    while IFS= read -r name; do missing+=("$out/$name"); done < "$work/missing"
-    gh release upload "$tag" --repo "$repo" "${missing[@]}"
-    release_state > "$work/state"
-    [ "$(cat "$work/state")" = draft ] || die "补传期间草稿状态发生变化，停止发布"
-    check_draft
-    [ ! -s "$work/missing" ] || die "草稿附件仍不完整，停止发布"
-  fi
-  gh release edit "$tag" --repo "$repo" --tag "$tag" --verify-tag --draft=false --prerelease=false \
-    --latest --title "Gatehelm $tag" --notes-file "$out/notes.md"
-else
-  echo "创建 GitHub Release（中断可从相同提交重跑）"
-  gh release create "$tag" --repo "$repo" --verify-tag --latest --title "Gatehelm $tag" \
-    --notes-file "$out/notes.md" "${assets[@]}"
-fi
+if [ "$resume" = 0 ]; then push_snapshot; fi
+publish_release
 echo "已发布 ${tag}，请运行 bash scripts/publish.sh $tag --verify 核对线上产物"

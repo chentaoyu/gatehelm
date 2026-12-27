@@ -10,7 +10,6 @@ from conftest import (
     formal,
     git,
     one,
-    reach,
     reviewer,
     settled,
     setup,
@@ -73,7 +72,8 @@ def test_dashboard_cannot_change_anything(p, repo):
 
 
 def test_main_session_delivers_high_risk_work_and_amendments_void_old_evidence(p, repo):
-    setup(p, repo)
+    bad = p.home / "bad"
+    setup(p, repo, verify=[{"name": "单测", "cmd": ["test", "!", "-e", str(bad)]}])
     tid = topic(p, "全程", "--no-auto-deploy")
     t = p.do("task_add", project="demo-app", title="改", goal="旧目标", non_goals="旧不做", scope=["a.txt"], accept=["旧标准", "留下"], risk="medium", topic=tid)["task"]
     assert "原因" in p.no("task_edit", task=t, risk="low")
@@ -113,11 +113,30 @@ def test_main_session_delivers_high_risk_work_and_amendments_void_old_evidence(p
     p.do("send_back", task=t, reason="复核")
     assert "首次派工前" in p.no("task_edit", task=t, risk="low", reason="想省事")  # 派过工就不能降低风险来绕开审查
     deliver(p, t, {"a.txt": "2\n"})
-    prove()
-    p.do("close", task=t, risk_left="无")
-    p.do("topic_integrate", topic=tid)
-    reach(p, tid)
-    assert p.do("topic_merge", topic=tid)["status"] == "已合入" and (repo / "a.txt").read_text() == "2\n"
+
+    # 审查通过后一条命令收尾：缺审查、测试失败就停下，后面的都不做；再次运行接着做，不重复测试
+    done = lambda code=0: p.ap("finish", t, "--risk-left", "无", "--note", "2=看过实物", code=code)  # noqa: E731
+    runs = lambda: p.sql("select count(*) from run where task=? and trial=0", t)[0][0]  # noqa: E731
+    was = runs()
+    assert "审查" in str(done(1)) and row()["status"] == "review" and runs() == was
+    p.do("review", reviewer(p, t), task=t, verdict="pass")
+    bad.touch()
+    assert "失败" in str(done(1)) and row()["status"] == "accept" and {c["state"] for c in row()["criteria"]} == {"pending"}
+    bad.unlink()
+    other = add(p, tid, "b.txt")
+    assert other in str(done()) and row()["status"] == "done" and not (repo / "a.txt").exists()  # 同主题还有任务没做完，先不合入
+    assert ["RUN-" in row()["criteria"][0]["evidence"], row()["criteria"][1]["evidence"]] == [True, "主会话确认：看过实物"]
+    was = runs()
+    p.do("task_cancel", task=other, reason="不做了")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "主线前进")
+    bad.touch()
+    assert "集成" in str(done(1)) and not (repo / "a.txt").exists()
+    bad.unlink()
+    assert "已合入" in str(done()) and (repo / "a.txt").read_text() == "2\n" and runs() == was  # 集成失败过，处理后重新集成
+    p.sql("update integration set error='合入后待同步' where status='已合入'")  # 合入后中断：再次运行要接着做完
+    assert "已合入" in str(done()) and not p.sql("select 1 from integration where error is not null and status='已合入'")
+    head = git(repo, "rev-parse", "HEAD")
+    assert "已合入" in str(done()) and git(repo, "rev-parse", "HEAD") == head  # 做完了再运行也没有副作用
 
 
 def test_only_the_lease_holder_writes(p, repo):
@@ -410,6 +429,19 @@ def test_out_of_scope_changes_and_reviewer_edits_are_refused(p, repo):
     assert "没提交的改动" in p.no("submit", task=t, summary="s", tokens=1)
     write(p, t, {"deploy/run.sh": "echo 2\n"})
     assert "改动超出范围：deploy/run.sh" in p.no("submit", task=t, summary="s", tokens=1)
+    git(wt, "checkout", "-q", "HEAD~1", "--", "deploy/run.sh")
+    git(wt, "commit", "-qm", "还原")
+
+    # 执行中并入主线：别人合入的文件不算越界，自己的照样算
+    (repo / "other.txt").write_text("别人的\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "别人的")
+    git(wt, "fetch", "-q", str(repo), "main")  # 不更新 origin/main，平台要自己取最新主线
+    git(wt, "merge", "-q", "--no-edit", "FETCH_HEAD")
+    (wt / git(wt, "rev-parse", "--git-common-dir") / "refs/remotes/origin/main.lock").touch()  # 别的任务正在更新 origin/main，不能妨碍交付
+    write(p, t, {"deploy/run.sh": "echo 3\n"})
+    told = p.no("submit", task=t, summary="s", tokens=1)
+    assert "改动超出范围：deploy/run.sh" in told and "other.txt" not in told
     git(wt, "checkout", "-q", "HEAD~1", "--", "deploy/run.sh")
     git(wt, "commit", "-qm", "还原")
     p.do("submit", task=t, summary="s", tokens=1)

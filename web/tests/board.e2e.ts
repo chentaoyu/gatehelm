@@ -213,6 +213,8 @@ test('断线、请求失败和迟到的旧响应都不会显示成成功或盖�
   await page.clock.install()
   /** 拨快页面时钟，让页面里还没执行的延迟操作全部执行完 */
   const settle = async () => { await twoFrames(page); await page.clock.runFor(60_000); await twoFrames(page) }
+  let loads = 0
+  page.on('request', (r) => { if (r.isNavigationRequest()) loads++ })
   await page.goto('/#/task/DA-1')
   // 旧内容哪怕只闪一下也要记下来，不能只看某一刻的画面
   await page.evaluate((old) => {
@@ -251,8 +253,14 @@ test('断线、请求失败和迟到的旧响应都不会显示成成功或盖�
   await expect(page.getByText(/刷新失败/).first()).toBeVisible()
   expect(await page.getByText('已刷新最新状态').count()).toBe(0)
   await page.unroute('**/*', down)
+  let booting = true // 数据先恢复，首页晚一步才就绪
+  await page.route((u) => u.pathname === '/', (r) => { if (!booting) return r.fallback(); booting = false; return r.fulfill({ status: 503 }) })
+  const probed = page.waitForResponse((r) => new URL(r.url()).pathname === '/' && r.ok())
   await backend.push()
   await expect(page.getByText(/连接已断开/)).toHaveCount(0)
+  await (await probed).finished()
+  await settle()
+  expect(loads).toBe(1) // 首页没就绪、服务没换版本，都不重载
 
   // 换了 Pod，之前那个的日志晚到也不显示
   const slow = defer(), asked = defer()
@@ -277,6 +285,22 @@ test('断线、请求失败和迟到的旧响应都不会显示成成功或盖�
   await settle()
   await expect(log).toContainText('内容 pod-b')
   expect(await flashed()).toEqual([])
+
+  // 断线期间服务换了新版：恢复后自动载入新页面，仍停在原处
+  await page.route('**/*', down)
+  await backend.push()
+  await expect(page.getByText(/连接已断开/)).toBeVisible()
+  await page.unroute('**/*', down)
+  await page.route((u) => u.pathname === '/', async (r) => {
+    const x = await r.fetch()
+    await r.fulfill({ response: x, body: (await x.text()).replace(/(<script[^>]+src="[^"]+\.js)"/, '$1?new"') })
+  })
+  await backend.push()
+  await expect(page.locator('script[type="module"][src$="?new"]')).toHaveCount(1)
+  await expect(button(page, /pod-b/)).toBeVisible()
+  await expect(page.getByText(/连接已断开/)).toHaveCount(0)
+  await settle()
+  expect(loads).toBe(2) // 只重载一次
 })
 
 test('跳过验证、未知环境、失败和排队都如实显示', only, async ({ page }) => {

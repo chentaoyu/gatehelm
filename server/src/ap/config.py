@@ -10,7 +10,7 @@ from collections import deque
 from functools import lru_cache
 from pathlib import Path
 
-APP_NAME, APP_VERSION = "Gatehelm", "1.2.0"
+APP_NAME, APP_VERSION = "Gatehelm", "1.3.0"
 REPO_SLUG = "chentaoyu/gatehelm"
 REPO_URL = "https://github.com/chentaoyu/gatehelm"
 WEBSITE_URL = "https://chentaoyu.github.io/gatehelm/"

@@ -14,7 +14,8 @@ VERSIONED = ("server/pyproject.toml", "server/uv.lock", "server/src/ap/config.py
              "app/src-tauri/Cargo.toml", "app/src-tauri/Cargo.lock", "README.md")
 BUILD = """
 OUT="dist-release/${VER}"; mkdir -p "${OUT}"; echo '*' > dist-release/.gitignore
-for x in "Gatehelm_${NUM}_aarch64.dmg" "Gatehelm_${NUM}_aarch64.app.tar.gz" SHA256SUMS.txt latest.json; do echo "${x}" > "${OUT}/${x}"; done
+for x in "Gatehelm_${NUM}_aarch64.dmg" "Gatehelm_${NUM}_aarch64.app.tar.gz" SHA256SUMS.txt latest.json; do echo "${x} $$ ${RANDOM}" > "${OUT}/${x}"; done
+echo x >> "${HOME}/builds"
 printf '%s\\n' "${GATEHELM_NOTES:-自动生成}" > "${OUT}/notes.md"
 """
 GH = """#!{py}
@@ -27,7 +28,9 @@ tag = args[2] if len(args) > 2 and args[2].startswith("v") else None
 mine = next((r for r in rows if r["tagName"] == tag), None)
 files = [Path(x) for x in args if x.startswith("/") and not x.endswith("notes.md")]
 def attach(names):
-    mine["assets"] += [dict(name=f.name, state="uploaded", digest="sha256:" + hashlib.sha256(f.read_bytes()).hexdigest()) for f in names]
+    old = set(a["name"] for a in mine["assets"]) & set(f.name for f in names)
+    assert not old or (mine["isDraft"] and "--clobber" in args), "不能覆盖已公开的附件"
+    mine["assets"] = [a for a in mine["assets"] if a["name"] not in old] + [dict(name=f.name, state="uploaded", digest="sha256:" + hashlib.sha256(f.read_bytes()).hexdigest()) for f in names]
 def latest():
     for r in rows:
         r["isLatest"] = r is mine
@@ -35,6 +38,12 @@ verb = args[1]
 if verb in ("list", "view"):
     print(json.dumps(rows if verb == "list" else mine))
     sys.exit()
+blip = home / "blip"
+if blip.exists():
+    blip.unlink()
+    sys.exit("网络断开")
+if verb == "upload" and (home / "cut").exists():
+    sys.exit("网络断开")
 if verb == "create":
     assert mine is None
     mine = dict(tagName=tag, isDraft=True, isPrerelease=False, isLatest=False, databaseId=7, assets=[], notes=Path(args[args.index("--notes-file") + 1]).read_text())
@@ -93,7 +102,7 @@ def desk(tmp_path):
 
     def run(*args, ok=True):
         r = subprocess.run(["/bin/bash", str(dev / "scripts/publish.sh"), "v9.0.0", *args], capture_output=True, text=True, timeout=60,
-                           env=os.environ | SH | {"PATH": f"{home}/bin:{os.environ['PATH']}", "GATEHELM_GIT_URL": str(public), "HOME": str(home)})
+                           env=os.environ | SH | {"PATH": f"{home}/bin:{os.environ['PATH']}", "GATEHELM_GIT_URL": str(public), "GATEHELM_RETRY_SECONDS": "0", "HOME": str(home)})
         assert (r.returncode == 0) == ok, (args, r.returncode, r.stdout, r.stderr)
         return r.stdout + r.stderr
 
@@ -118,16 +127,25 @@ def test_public_release_contains_only_committed_files_and_can_be_withdrawn(desk)
     git(public, "tag", "-d", "v9.0.0")
     assert state() == before
 
-    # 上传到一半中断：最新版不变，重跑补完，只有一个新提交
+    # 上传到一半中断：最新版不变，重跑补完，只有一个新提交。推送先短暂断开一次，单独重试
+    hook = public / "hooks/pre-receive"
+    hook.write_text(f'#!/bin/sh\n[ -e "{home}/pushed" ] || {{ touch "{home}/pushed"; exit 1; }}\n')
+    hook.chmod(0o755)
     (dev / "没提交.txt").write_text("草稿\n")
     (home / "cut").touch()
+    (home / "builds").unlink()
     run(ok=False)
     rows = {x["tagName"]: x for x in state()[1]}
     assert rows["v1.0.0"]["isLatest"] and rows["v9.0.0"]["isDraft"]
     (home / "cut").unlink()
+    first = {a["name"]: a["digest"] for a in rows["v9.0.0"]["assets"]}
+    (home / "blip").touch()  # 再短暂断一次，单步重试就能过去，不用重新构建
     run()
+    assert (home / "builds").read_text() == "x\n" * 2
     rows = {x["tagName"]: x for x in state()[1]}
     assert rows["v9.0.0"]["isLatest"] and not rows["v9.0.0"]["isDraft"] and len({a["name"] for a in rows["v9.0.0"]["assets"]}) == len(rows["v9.0.0"]["assets"]) == 4
+    now = {a["name"]: a["digest"] for a in rows["v9.0.0"]["assets"]}
+    assert first and all(now[k] != v for k, v in first.items())  # 半截草稿里的旧附件换成本次构建的，不混用两次的产物
     assert git(public, "rev-list", "--count", "main") == "2" and git(public, "rev-parse", "main") == git(public, "rev-parse", "v9.0.0^{commit}")
     assert set(git(public, "-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", "main").splitlines()) == set(git(dev, "ls-files").splitlines())
     told = git(public, "log", "-1", "--format=%an %ae %cn %ce %B", "main")

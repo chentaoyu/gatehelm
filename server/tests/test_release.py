@@ -289,9 +289,15 @@ def test_versions_are_unique_and_unused_ones_return(p, repo):
     assert third["release"] in taken and "已上线" in taken
     p.do("rollback", release=third["release"], reason="有问题")
     p.until(lambda: view(p, third)["status"] == "已回退", 20)
+    again = prepare(version="v1.0.0")  # 明确指定时，同一提交可以用原来的号重发
+    assert again["version"] == "v1.0.0" and settled(p, again) == "待批准"
+    assert again["release"] in p.no("release", project="demo-app", env="prod", version="v1.0.0")
+    p.do("release_cancel", release=again["release"])
     for more, want in (({}, "v1.0.1"), ({"bump": "minor"}, "v1.1.0"), ({"bump": "major"}, "v2.0.0"), ({"version": "3.4.5"}, "v3.4.5")):
-        r = prepare(**more)  # 上过线的号，退回后也不再用
+        r = prepare(**more)  # 退回的号不会自动再用
         assert r["version"] == want and settled(p, r) == "待批准"
         p.do("release_cancel", release=r["release"])
     for more in ({"version": "v1.2"}, {"bump": "huge"}, {"version": "v3.0.0", "bump": "major"}):
         p.no("release", project="demo-app", env="prod", **more)
+    land(p, {"calc.py": "4\n"})
+    assert third["release"] in p.no("release", project="demo-app", env="prod", version="v1.0.0")  # 换了提交就不是同一个版本

@@ -74,7 +74,7 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 编号 | 类别 | 保护的行为 | 文件 |
 | --- | --- | --- | --- |
 | 1 | 身份与隔离 | 看板只读，任何写请求都被拒绝且不留下改动；会话自报的名称不能冒充用户 | [test_gates.py](../server/tests/test_gates.py) |
-| 2 | 证据真实 | 主会话独立完成高风险任务，从派工到合入主线；要求改过后，旧审查和旧测试都不能再用，重新审查能看到改动前后 | [test_gates.py](../server/tests/test_gates.py) |
+| 2 | 证据真实 | 主会话独立完成高风险任务，从派工到合入主线；一条命令收尾时缺审查或测试失败就停下，再次运行接着做、不重复测试；要求改过后，旧审查和旧测试都不能再用，重新审查能看到改动前后 | [test_gates.py](../server/tests/test_gates.py) |
 | 8 | 身份与隔离 | Worker 只能操作自己的任务和角色，不能派工、修订、取消、关闭、合入或回答问题；失效令牌、伪造来源被拒 | [test_gates.py](../server/tests/test_gates.py) |
 | 9 | 身份与隔离 | 只有持租会话能写；遍历受租约保护的项目写命令；过期和接管正确 | [test_gates.py](../server/tests/test_gates.py) |
 | 10 | 证据真实 | 从导入到关闭走完整流程，缺任何一项证据都不能关闭 | [test_gates.py](../server/tests/test_gates.py) |
@@ -83,11 +83,11 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 13 | 证据真实 | 不能自己审自己；高风险必须由另一家模型审；返修清空旧证据 | [test_gates.py](../server/tests/test_gates.py) |
 | 14 | 证据真实 | 精简检查不能冒充全套，跨环境复用结果要求内容完全一致 | [test_gates.py](../server/tests/test_gates.py) |
 | 15 | 范围与隔离 | 范围重叠的任务不能同时进行，判断与 Git 的匹配规则一致 | [test_gates.py](../server/tests/test_gates.py) |
-| 16 | 范围与隔离 | 超范围的改动不能交付，审查者不能改代码 | [test_gates.py](../server/tests/test_gates.py) |
+| 16 | 范围与隔离 | 超范围的改动不能交付，并入主线带来的别人的改动不算；审查者不能改代码 | [test_gates.py](../server/tests/test_gates.py) |
 | 17 | 执行可靠 | 执行中强杀服务后重启：继续执行，做完的不重复，不能重复的停下 | [test_execution.py](../server/tests/test_execution.py) |
 | 18 | 执行可靠 | 取消和超时会停掉全部子进程，不留残余，也不误杀别的进程 | [test_execution.py](../server/tests/test_execution.py) |
 | 19 | 执行可靠 | 排队上限、优先级、旧试跑取消正确；异常时释放名额 | [test_execution.py](../server/tests/test_execution.py) |
-| 20 | 执行可靠 | Worker 启动失败或失联只报告一次，不重复派工 | [test_execution.py](../server/tests/test_execution.py) |
+| 20 | 执行可靠 | Worker 启动失败或失联只报告一次，不重复派工；确认任务没送达时只自动重试一次 | [test_execution.py](../server/tests/test_execution.py) |
 | 21 | 合入 | 核对集成提交、任务、主线、分支和暂停状态，跳过验证须说明原因并留痕，重复合入无副作用 | [test_merge.py](../server/tests/test_merge.py) |
 | 22 | 合入 | 冲突或中途崩溃后仓库完好，不覆盖用户本地文件；同时合入多次只写入一次 | [test_merge.py](../server/tests/test_merge.py) |
 | 58 | 合入 | 合入前先构建受影响的服务，构建失败不能合入；补齐发布要求的测试，发布时直接复用；一次性标签用完即删 | [test_merge.py](../server/tests/test_merge.py) |
@@ -95,24 +95,24 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 24 | 发布 | 部署中途崩溃能继续；已完成的迁移不重复执行，显式配置的备份失败时不动现网 | [test_release.py](../server/tests/test_release.py) |
 | 25 | 发布 | 拒绝未知环境、未完成任务、未验证提交、缺少迁移审查或回退条件、暂停期间部署。默认不备份，破坏性不可逆迁移须先问备份 | [test_release.py](../server/tests/test_release.py) |
 | 26 | 发布 | Compose 与 K8s 只更新有改动的服务，不碰未登记的服务 | [test_release.py](../server/tests/test_release.py) |
-| 27 | 发布 | 版本号不重复，失败和取消的版本可回收 | [test_release.py](../server/tests/test_release.py) |
+| 27 | 发布 | 版本号不重复，失败和取消的版本可回收；已退回的版本号只能用同一提交、明确指定后重发 | [test_release.py](../server/tests/test_release.py) |
 | 28 | 数据与隐私 | 从最早的数据库逐级升级，原有数据不变；写入失败整体回滚 | [test_data.py](../server/tests/test_data.py) |
 | 29 | 数据与隐私 | 回执、日志、Pod 日志和环境变量里的密钥都被遮盖 | [test_data.py](../server/tests/test_data.py) |
 | 30 | 数据与隐私 | 写入客户端全局规则时只改指定客户端的受管区块，先备份，标记损坏时整批拒绝 | [test_data.py](../server/tests/test_data.py) |
 | 31 | 数据与隐私 | 仓库里没有私有域名、内网地址和本机路径 | [test_data.py](../server/tests/test_data.py) |
 | 54 | 发布 | 同步版本号时只改发布要提交的文件，缺一处就整体不改 | [test_data.py](../server/tests/test_data.py) |
-| 59 | 发布 | 公开发布只带已提交的文件，不带内部说明和私有内容；预演不写远端；中断后续发不重复、不覆盖；撤下后恢复上一版 | [test_publish.py](../server/tests/test_publish.py) |
+| 59 | 发布 | 公开发布只带已提交的文件，不带内部说明和私有内容；预演不写远端；短暂断网只重试当前步骤，中断后续发不重复、不混用两次构建的附件；撤下后恢复上一版 | [test_publish.py](../server/tests/test_publish.py) |
 | 32 | 协作 | 额度不足、模型停用时拒绝派工，高风险审查自动避开同一家模型 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 33 | 协作 | 任务书完整带上目标、范围和裁决，过长明确拒绝，不截断 | [test_coordination.py](../server/tests/test_coordination.py) |
-| 34 | 协作 | 换会话接班能拿到完整进度 | [test_coordination.py](../server/tests/test_coordination.py) |
+| 34 | 协作 | 换会话接班能拿到完整进度和自主交付规则 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 35 | 协作 | 配置改动后必须重新确认信任；错误配置和危险路径被拒 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 36 | 协作 | 导入常见类型的项目能得到可运行的配置，过程中不执行仓库代码 | [test_coordination.py](../server/tests/test_coordination.py) |
-| 37 | 协作 | 关注清单列出失联、连续失败和未完成发布，解决后移除，主会话待办另列 | [test_coordination.py](../server/tests/test_coordination.py) |
+| 37 | 协作 | 关注清单列出失联、连续失败和未完成发布，解决后移除；主会话待办另列，包括待集成、待部署和计划下一步 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 38 | 协作 | 用量和绩效数字正确，读不到时说明原因 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 39 | 协作 | 文件超限和文档断链只拦新增，不拦历史 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 40 | 协作 | 安装与更新失败时保留旧版本 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 53 | 协作 | 汇报不漏不重；回看不移动位置；Worker 和没有租约的会话不能登记；密钥和本机目录被遮盖，文件名保留 | [test_coordination.py](../server/tests/test_coordination.py) |
-| 55 | 更新 | 安装版更新失败时程序和数据一起退回旧版，不用以前留下的副本；成功后版本一致、数据不变 | [test_update.py](../server/tests/test_update.py) |
+| 55 | 更新 | 安装版更新失败时程序和数据一起退回旧版，不用以前留下的副本；下载卡住会断开重试，一直卡住就放弃；成功后版本一致、数据不变 | [test_update.py](../server/tests/test_update.py) |
 | 56 | 更新 | 更新进程被强杀后，下次启动恢复旧版和数据 | [test_update.py](../server/tests/test_update.py) |
 | 57 | 更新 | 有工作在进行、源码运行、看板和 Worker 都不能更新；下载后再查一次；重复执行不会更新两次 | [test_update.py](../server/tests/test_update.py) |
 | 41 | 看板 | 每个页面在桌面和手机宽度都能打开、不溢出、深浅主题可读 | [board.e2e.ts](../web/tests/board.e2e.ts) |
@@ -120,7 +120,7 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 43 | 看板 | 看板只读，点遍所有按钮也不发写请求 | [board.e2e.ts](../web/tests/board.e2e.ts) |
 | 44 | 看板 | 发布详情如实显示迁移、缺少的条件和能否退回 | [board.e2e.ts](../web/tests/board.e2e.ts) |
 | 45 | 看板 | 需要关注的事如实列出，解决后消失 | [board.e2e.ts](../web/tests/board.e2e.ts) |
-| 46 | 看板 | 断线、请求失败和迟到的旧响应，都不会显示成成功或盖住新数据 | [board.e2e.ts](../web/tests/board.e2e.ts) |
+| 46 | 看板 | 断线、请求失败和迟到的旧响应，都不会显示成成功或盖住新数据；恢复后服务换了新版才自动载入新页面 | [board.e2e.ts](../web/tests/board.e2e.ts) |
 | 47 | 看板 | 跳过验证、未知环境、失败和排队都如实显示 | [board.e2e.ts](../web/tests/board.e2e.ts) |
 | 48 | 看板 | 实时日志能看，颜色代码去掉 | [board.e2e.ts](../web/tests/board.e2e.ts) |
 | 50 | 看板 | 键盘和中文输入法操作正常 | [board.e2e.ts](../web/tests/board.e2e.ts) |

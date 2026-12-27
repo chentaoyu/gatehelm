@@ -4,6 +4,7 @@
 # 指定版本：  curl -fsSL …/install.sh | GATEHELM_VERSION=v1.0.0 bash
 # 只看会做什么：curl -fsSL …/install.sh | bash -s -- --dry-run
 # 可选环境变量：GATEHELM_APP_DIR（默认 /Applications）、GATEHELM_BASE_URL（下载源，默认 GitHub Releases）
+#   GATEHELM_STALL_SECONDS（下载速度持续低于 1 KB/s 时断开重试的秒数，默认 30，须为正整数）
 
 # 全部写在函数里、最后一行才调用：下载中断时不会执行半截脚本
 set -euo pipefail
@@ -13,10 +14,15 @@ SITE="https://chentaoyu.github.io/gatehelm/"
 die() { echo "错误：$*" >&2; exit 1; }
 step() { echo "==> $*"; }
 
-fetch() { # 地址 保存位置
-  curl -fsSL --retry 2 --connect-timeout 15 -o "$2" "$1" ||
-    die "下载失败：$1
-请检查网络或代理；如果还没有发布任何版本，请到 ${SITE} 查看。"
+fetch() { # 地址 保存位置 单次超时秒数（默认 60）
+  local limit="${3:-60}" hint=""
+  [ -z "${phase}" ] || hint="网络较慢时，可以改用官网的安装命令升级。"
+  curl -fsSL --connect-timeout 15 --max-time "${limit}" \
+    --speed-limit 1024 --speed-time "${stall_seconds}" \
+    --retry 2 --retry-connrefused --retry-max-time "${limit}" -o "$2" "$1" ||
+    die "下载失败，请检查网络或代理后重新运行。${hint}
+下载地址：$1
+如果还没有发布任何版本，请到 ${SITE} 查看。"
 }
 
 field() { # 键 JSON文件。plutil 是系统自带的，不要求装 python 或 jq
@@ -44,6 +50,8 @@ main() {
 
   repo="${GATEHELM_REPO:-chentaoyu/gatehelm}"
   base="${GATEHELM_BASE_URL:-https://github.com/${repo}/releases}"
+  stall_seconds="${GATEHELM_STALL_SECONDS-30}"
+  [[ "${stall_seconds}" =~ ^[1-9][0-9]*$ ]] || die "GATEHELM_STALL_SECONDS 必须是正整数（秒）"
   want="${GATEHELM_VERSION:-}"
   app_dir="${GATEHELM_APP_DIR:-/Applications}"
   app="${app_dir}/Gatehelm.app"
@@ -100,7 +108,10 @@ prepare_app() {
   printf '%s' "${name}" | grep -Eq '^Gatehelm_[0-9A-Za-z._-]+\.app\.tar\.gz$' || die "版本信息里的文件名不正确"
 
   step "下载 Gatehelm ${tag}"
-  fetch "${base}/download/${tag}/${name}" "${tmp}/${name}"
+  local package_timeout=3600
+  # 随包更新限时 1200 秒。最后一次重试可能用满单次时限，下载预算为 2 × (60 + 360 + 60) 秒。
+  [ -z "${phase}" ] || package_timeout=360
+  fetch "${base}/download/${tag}/${name}" "${tmp}/${name}" "${package_timeout}"
   fetch "${base}/download/${tag}/SHA256SUMS.txt" "${tmp}/SHA256SUMS.txt"
   expected="$(awk -v n="${name}" '$2 == n || $2 == "*" n {print $1}' "${tmp}/SHA256SUMS.txt")"
   [ -n "${expected}" ] || die "SHA256SUMS.txt 里没有 ${name}"

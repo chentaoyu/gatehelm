@@ -1,14 +1,16 @@
 """需求主题（Topic / 里程碑）：提炼需求、承载设计文档与实施计划、聚合任务进度与生产上线版本。"""
 import re
+import shlex
+from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, load_only
 
 from . import task_admin, timing
 from .config import Refused, infer_delivery_mode, inside
 from .core import CLOSED, LABEL, Actor, command, get, trusted_config
-from .db import Checkpoint, Project, Release, Task, Topic, bump, log, now, read, tx
+from .db import Checkpoint, Integration, Project, Release, Task, Topic, bump, log, now, read, tx
 
 DAY_MS = 86_400_000
 SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)", re.ASCII)
@@ -34,7 +36,8 @@ def resolve_release_meta(s: Session, project: str, task_ids: list[str], commit: 
                          version: str | None = None, bump: str | None = None) -> tuple[str, list[str]]:
     """根据本次发布包含的任务或显式 --topic 推导关联 Topic，并分配 SemVer 版本号 vX.Y.Z。
 
-    准备失败和已取消的发布单没有碰过现网，版本号回收给下一单；其余状态一律占号。
+    准备失败和已取消的发布单回收版本号。其余发布单都占号，只有显式指定版本号，
+    且该号的所有占用记录均已回退、提交与本次相同时，才允许重发。
     须在写入发布单的同一个事务里调用，防止并发撞号。
     """
     if version is not None and bump is not None:
@@ -57,17 +60,19 @@ def resolve_release_meta(s: Session, project: str, task_ids: list[str], commit: 
             found.append(t.topic)
 
     # 历史的日期加提交号版本不是 SemVer，这里自然忽略
-    taken: dict[tuple[int, int, int], Release] = {}
+    taken: set[tuple[int, int, int]] = set()
     released_topics: set[str] = set()
     for r in s.scalars(select(Release).where(Release.project == project, Release.status.not_in(RECYCLABLE_STATUSES)).order_by(Release.n)):
         if used := _parse_semver(r.version):
-            taken[used] = r
+            if used == wanted:
+                if r.status == "已回退" and r.commit == commit:
+                    continue
+                hint = "，只能用原提交重发或换新版本号" if r.status == "已回退" else ""
+                raise Refused(f"版本号 {r.version} 已被 REL-{r.n}（{r.status}）占用{hint}")
+            taken.add(used)
             released_topics.update(r.topics or [])
 
-    if wanted:
-        if holder := taken.get(wanted):
-            raise Refused(f"版本号 {holder.version} 已被 REL-{holder.n}（{holder.status}）占用")
-    else:
+    if not wanted:
         wanted = _next_version(max(taken, default=None), bump, bool(set(found) - released_topics))
     return "v{}.{}.{}".format(*wanted), found
 
@@ -115,7 +120,8 @@ def _normalize_exit(items: list[str] | list[dict] | None) -> list[dict]:
     return out[:20]
 
 
-def deploy_summary(tp: Topic, tasks: list[Task], releases: list[Release], cfg: dict | None, local: set[str]) -> dict:
+def deploy_summary(tp: Topic, tasks: list[Task], releases: list[Release], cfg: dict | None, local: set[str],
+                   *, release_limit: int | None = 10) -> dict:
     """生产发布优先。合入按未取消任务的交付记录判断，生效另查实际集成提交。"""
     scoped = [t for t in tasks if t.project == tp.project and t.topic == tp.id and t.status != "cancelled"]
     closed = [t for t in scoped if t.status in CLOSED]
@@ -174,9 +180,135 @@ def deploy_summary(tp: Topic, tasks: list[Task], releases: list[Release], cfg: d
                 "status": r.status,
                 "updatedAt": r.updated_at,
             }
-            for r in sorted(related, key=lambda x: -x.n)[:10]
+            for r in sorted(related, key=lambda x: -x.n)[:release_limit]
         ],
     }
+
+
+def _integration_step(tp: Topic, current: Integration | None, tasks: list[Task], paused: bool, trusted: bool) -> dict | None:
+    from .integration import _drift, _merging, _unmerged_closed_tasks
+
+    why = f"{tp.id} {tp.name}"
+    if current and current.status not in ("已取消", "已合入"):
+        why += f" · INT-{current.n} {current.status}"
+        if _merging(current):
+            if "合入结果待核实" in (current.error or ""):
+                if not trusted:
+                    return {"wait": "合入结果待核实", "why": why}
+                return {"do": f"ap topic show {tp.id}", "why": f"{why}，合入结果待核实，请核对原仓库主线"}
+            return {"wait": "正在合入", "why": why}
+        if current.status in ("合并中", "验证中"):
+            wait = f"RUN-{current.run} 验证中" if current.run else current.status
+            return {"wait": wait, "why": why}
+        if current.status == "待合入":
+            if not trusted:
+                return None
+            try:
+                todo = _unmerged_closed_tasks(tp.project, current.base_commit, tasks)
+            except Refused as exc:
+                return {"do": f"ap topic show {tp.id}", "why": f"{why}，{exc.message}"}
+            if not _drift(tp.project, current, todo):
+                return None if paused else {"do": f"ap topic merge {tp.id}", "why": why}
+            why += "，集成后任务有变化，需重新集成"
+        else:
+            why += "，处理后重新集成"
+    else:
+        why += " · 任务已全部关闭，待集成"
+    return {"do": f"ap topic integrate {tp.id}", "why": why} if trusted else None
+
+
+def _release_step(s: Session, p: Project, tp: Topic, tasks: list[Task], cfg: dict, local: set[str],
+                  deployed: dict, busy: list[Release]) -> dict | None:
+    from .deploy_gates import service_names, staging
+    from .integration import _look, _resolve_target_env
+    from .services import found
+
+    # 看板汇总所有生产环境。这里按目标环境单独判断，退回的发布不再覆盖任务。
+    tids = {t.id for t in tasks}
+    if tids <= local or any(r.project == p.id and (tp.id in (r.topics or []) or tids.intersection(r.tasks or [])) for r in busy):
+        return None
+    envs = cfg.get("environments") or {}
+    why = f"{tp.id} {tp.name} · 已合入，待部署"
+    if tp.target_env and tp.target_env not in envs:
+        return {"do": f"ap topic show {tp.id}", "why": f"{why}，目标环境 {tp.target_env} 已不在配置中"}
+    if not (env := _resolve_target_env(cfg, tp)) or tids <= deployed.get((p.id, env), set()):
+        return None
+    if not tp.target_env and len(envs) > 1:
+        why += f"（可选环境：{'、'.join(envs)}）"
+    if envs[env].get("after"):
+        why += f"，预发布与 {env} 须使用同一构建（相同提交和服务）"
+    seen, head = set(), None
+    while env not in seen:
+        seen.add(env)
+        e = envs[env]
+        active = [r for r in busy if r.project == p.id and r.env == env]
+        if active and e["use"] != "kubernetes":
+            return None
+        if not active and not e.get("after"):
+            break
+        # 只读主线和服务清单快照，查询待办不能触发同步或访问集群。
+        if not head:
+            try:
+                head = _look(Path(p.path), "rev-parse", "--verify", f"refs/heads/{p.branch}^{{commit}}")
+            except Refused as exc:
+                return {"do": f"ap topic show {tp.id}", "why": f"{why}，{exc.message}"}
+        services = service_names(cfg, e)
+        snapshot = found.get((p.id, env))
+        if services and snapshot and not snapshot.get("error") and snapshot.get("head") == head[:7]:
+            services = [x["name"] for x in snapshot["items"] if x.get("need") and x["name"] in services]
+            if not services:
+                return None
+        if active and any(set(r.services).intersection(services) for r in active):
+            return None
+        if not e.get("after") or staging(s, p.id, e, head, services):
+            break
+        env = e["after"]
+    else:
+        return {"do": f"ap topic show {tp.id}", "why": f"{why}，环境 after 配置形成循环"}
+    return {"do": f"ap release {tp.project} {env}", "why": why}
+
+
+def topic_steps(s: Session, projects: dict[str, Project], tasks: list[Task], releases: list[Release], configs: dict):
+    """只取当前集成与计划，收尾和建单分开排序。"""
+    from .deploy import BUSY
+    from .integration import _topic_gate_issues
+
+    by_topic, closing, plans = {}, [], []
+    for t in tasks:
+        if t.topic and t.status != "cancelled":
+            by_topic.setdefault(t.topic, []).append(t)
+    busy = [r for r in releases if r.status in BUSY]
+    deployed = {}
+    for r in releases:
+        if r.status in ("已上线", "观察中", "已取代"):
+            deployed.setdefault((r.project, r.env), set()).update(r.tasks or [])
+    local = timing.local_tasks(s, list(projects.values()))
+    latest = select(func.max(Integration.n)).where(Integration.project.in_(projects)).group_by(Integration.topic)
+    integrations = select(Integration).where(Integration.n.in_(latest)).options(
+        load_only(Integration.topic, Integration.status, Integration.run, Integration.merged_by, Integration.merged_at,
+                  Integration.tasks, Integration.base_commit, Integration.commit, Integration.error))
+    current = {i.topic: i for i in s.scalars(integrations)}
+    rows = select(Topic).where(Topic.project.in_(projects), Topic.status != "archived").options(
+        load_only(Topic.project, Topic.name, Topic.status, Topic.plan, Topic.target_env))
+    for tp in s.scalars(rows.order_by(Topic.updated_at.desc())):
+        scoped = by_topic.get(tp.id, [])
+        if any(t.status not in CLOSED for t in scoped):
+            continue
+        if tp.status == "active" and (step := next((x for x in tp.plan or [] if not x.get("done")), None)):
+            title = step["step"]
+            plans.append({"do": f"ap add {tp.project} {shlex.quote(title)} --topic {tp.id}", "why": f"{tp.id} 下一步：{title}"})
+        if _topic_gate_issues(scoped):
+            continue
+        paused = projects[tp.project].paused
+        if not all((t.delivery or {}).get("merged") for t in scoped):
+            action = _integration_step(tp, current.get(tp.id), scoped, paused, tp.project in configs)
+        elif not paused and tp.project in configs:
+            action = _release_step(s, projects[tp.project], tp, scoped, configs[tp.project], local, deployed, busy)
+        else:
+            continue
+        if action:
+            closing.append(action)
+    return closing, plans
 
 
 def topic_views(s: Session, parsed: dict[str, dict | None], projects: list[Project], tasks: list[Task]) -> list[dict]:

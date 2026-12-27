@@ -3,16 +3,17 @@ import json
 import re
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from . import limits
 from .config import Refused, digest
-from .core import CLOSED, LABEL, RANK, Actor, command, get, missing_for_ready, move
+from .core import CLOSED, LABEL, RANK, Actor, command, get, missing_for_ready, move, trusted_config
 from .db import (
     Dispatch,
     Event,
     Integration,
     Project,
+    Release,
     Run,
     Task,
     Topic,
@@ -262,6 +263,31 @@ def task_page(state, project, topic, status, risk, keyword, include_all, page):
     return {"tasks": rows, "total": len(tasks), "page": page, "next": f"保留筛选条件，加 --page {page + 1}"}
 
 
+def project_steps(s: Session, projects: dict[str, Project]):
+    """一次读取项目配置和发布摘要，供发布待办与主题收尾共用。"""
+    configs, actions = {}, []
+    for p in projects.values():
+        try:
+            configs[p.id] = trusted_config(p)
+        except Refused as e:
+            actions.append({"do": f"ap trust {p.id} --reason …", "why": e.message})
+
+    rows = select(Release).where(Release.project.in_(projects)).options(load_only(
+        Release.project, Release.env, Release.status, Release.migrations, Release.topics, Release.tasks,
+        Release.version, Release.commit, Release.updated_at, Release.deployed_at))
+    releases = list(s.scalars(rows.order_by(Release.n.desc())))
+    seen = set()
+    for r in releases:
+        key = r.project, r.env
+        if r.status == "待批准" and not projects[r.project].paused:
+            flag = " --migration-rollback …" if r.migrations else ""
+            actions.append({"do": f"ap deploy REL-{r.n}{flag} --wait", "why": f"{r.project} {r.env} 已准备好，由主会话核对部署条件"})
+        elif key not in seen and r.status in ("部署失败", "退回失败", "准备失败"):
+            actions.append({"do": f"ap rel REL-{r.n}", "why": f"{r.project} {r.env} {r.status}"})
+        seen.add(key)
+    return configs, releases, actions
+
+
 def _resolved(failed, releases, environments):
     """后续成功的分批发布可合并覆盖。只有准备失败能靠现网版本一致消除。"""
     from .services import found
@@ -281,6 +307,10 @@ def _resolved(failed, releases, environments):
         if got and got["at"] > failed["updatedAt"] and not got["error"]:
             covered.update(x["name"] for x in got["items"] if x.get("managed") is not False and x.get("need") is False)
     return covered.issuperset(failed["services"])
+
+
+def pending_deploy(dep: dict, active: set[str]) -> bool:
+    return dep["state"] == "已合入，待部署" and not any(r["id"] in active for r in dep["releases"])
 
 
 def attention(snapshot):
@@ -348,7 +378,7 @@ def attention(snapshot):
         if m["status"] == "archived":
             continue
         dep, current = m["deploy"], m["integration"]
-        if dep["state"] == "已合入，待部署" and not any(r["id"] in active for r in dep["releases"]):
+        if pending_deploy(dep, active):
             merged = next((i for i in [current, *m["integrations"]] if i and i["status"] == "已合入"), {})
             prefix = f"{merged['id']} " if merged else ""
             add(m, m["name"], prefix + "已合入主线，发布未完成", "/topics", merged.get("mergedAt") or merged.get("updatedAt") or m["updatedAt"])

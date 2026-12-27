@@ -122,13 +122,47 @@ function RailContent({ collapsed, path, onNav }: { collapsed: boolean; path: str
 }
 
 /** 探测服务端首页：连不上时抛错；引用了当前页面没有的脚本或样式，说明已经发布了新版 */
-async function hasNewBundle() {
-  const r = await fetch('/', { cache: 'no-store' }).catch(() => undefined)
+async function hasNewBundle(signal?: AbortSignal) {
+  const r = await fetch('/', { cache: 'no-store', signal }).catch(() => undefined)
   if (!r?.ok) throw new Error('服务暂时连不上，请稍后再试')
+  const next = new DOMParser().parseFromString(await r.text(), 'text/html')
+  if (!next.getElementById('root') || !next.querySelector('script[type="module"][src]')) throw new Error('看板页面尚未就绪')
   const assets = (doc: Document) => [...doc.querySelectorAll('script[type="module"][src], link[rel="stylesheet"][href]')]
     .map((el) => el.getAttribute('src') ?? el.getAttribute('href'))
   const current = new Set(assets(document))
-  return assets(new DOMParser().parseFromString(await r.text(), 'text/html')).some((url) => !current.has(url))
+  return assets(next).some((url) => !current.has(url))
+}
+
+/** 直接监听数据源，短暂断线即使没渲染到界面也能识别。 */
+function watchBundleOnReconnect() {
+  let connected = store.get().connected
+  let controller: AbortController | undefined
+  let retry: number | undefined
+  const cancel = () => {
+    controller?.abort()
+    clearTimeout(retry)
+  }
+  const probe = async (signal: AbortSignal, remaining: number) => {
+    try {
+      if (!await hasNewBundle(AbortSignal.any([signal, AbortSignal.timeout(3000)]))) return
+    } catch {
+      // 数据接口可能比首页先恢复。只在本次连接内重试，失败时保留当前页面。
+      if (!signal.aborted && remaining > 0) retry = window.setTimeout(() => void probe(signal, remaining - 1), 1000)
+      return
+    }
+    if (signal.aborted) return
+    unsubscribe()
+    window.location.reload()
+  }
+  window.addEventListener('pagehide', cancel)
+  const unsubscribe = store.subscribe(() => {
+    const next = store.get().connected
+    if (next === connected) return
+    connected = next
+    if (!connected) { cancel(); return }
+    controller = new AbortController()
+    void probe(controller.signal, 2)
+  })
 }
 
 function RefreshButton({ connected }: { connected: boolean }) {
@@ -374,4 +408,5 @@ const router = createRouter({
 declare module '@tanstack/react-router' { interface Register { router: typeof router } }
 
 await connect()
+if (live) watchBundleOnReconnect()
 createRoot(document.getElementById('root')!).render(<RouterProvider router={router} />)

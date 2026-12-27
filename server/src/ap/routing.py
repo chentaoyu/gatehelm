@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from .config import Refused
 from .core import Actor, command, dispatches, get
 from .db import PoolPolicy, Task, bump, log, now, read, tx
+from .test_admission import builder_families
 
 POOLS = ("claude", "codex", "antigravity:gemini", "antigravity:claude/gpt")
 DEFAULT_MIN_REMAINING = 5.0  # 默认剩余下限 5%（已用 > 95% 停派）
@@ -176,7 +177,7 @@ def recommend(s: Session, task_id: str, *, review: bool = False, role: str = "ge
 
     t = get(s, Task, task_id, "任务")
     ds = dispatches(s, task_id)
-    builders = {d.family for d in ds if d.kind != "审查"}
+    builders = builder_families(ds)
     tier = "lead" if (review or t.risk in ("medium", "high")) else "sub"
     pref_key = "qa" if review else (role if role in ROLE_PREFERENCE else "general")
     order = {p: i for i, p in enumerate(ROLE_PREFERENCE[pref_key])}
