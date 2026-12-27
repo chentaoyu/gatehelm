@@ -195,7 +195,9 @@ def test_wrong_target_and_unfinished_work_never_reach_production(p, repo):
     assert "没有可回退版本" in p.no("release", project="demo-app", env="new")
 
 
-KUBECTL = """#!{py}
+KUBECTL = """#!/bin/sh
+'''exec' '{py}' "$0" "$@"
+' '''
 import fcntl, json, sys
 if sys.argv[1:5] != ["--context", "fake", "-n", "n"]:
     sys.exit("操作了没有登记的集群或命名空间：" + " ".join(sys.argv[1:5]))

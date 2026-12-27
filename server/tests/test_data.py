@@ -86,7 +86,9 @@ jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig-part|sig-part
 -----BEGIN PRIVATE KEY-----MIIEowIBAAKCAQEA-----END PRIVATE KEY-----|MIIEowIBAAKCAQEA
 """
 PLAIN = ["GET /api/v1/tokens/123 HTTP/1.1 200 12ms", '{"token_count": 1532000, "secretName": "tls-cert"}', "fetch http://host:8080/notify?email=ops@example.com", "password authentication failed for user bob"]
-KUBECTL = """#!{py}
+KUBECTL = """#!/bin/sh
+'''exec' '{py}' "$0" "$@"
+' '''
 import json, sys
 a = sys.argv[5:]
 if a[0] == "logs":

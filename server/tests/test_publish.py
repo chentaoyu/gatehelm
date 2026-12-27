@@ -18,7 +18,9 @@ for x in "Gatehelm_${NUM}_aarch64.dmg" "Gatehelm_${NUM}_aarch64.app.tar.gz" SHA2
 echo x >> "${HOME}/builds"
 printf '%s\\n' "${GATEHELM_NOTES:-自动生成}" > "${OUT}/notes.md"
 """
-GH = """#!{py}
+GH = """#!/bin/sh
+'''exec' '{py}' "$0" "$@"
+' '''
 import hashlib, json, sys
 from pathlib import Path
 home, args = Path({home!r}), sys.argv[1:]

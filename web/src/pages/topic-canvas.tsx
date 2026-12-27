@@ -1,6 +1,6 @@
-import { Background, BackgroundVariant, Controls, Handle, MarkerType, Position, ReactFlow, type Edge, type Node, type NodeProps } from '@xyflow/react'
+import { Background, BackgroundVariant, Controls, Handle, MarkerType, Position, ReactFlow, useReactFlow, useViewportStore, type Edge, type Node, type NodeProps, type Viewport } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import type { PipelineNodeSpec, TopicPipelineGraph } from '../pipeline-graph'
 import type { Milestone } from '../model'
 
@@ -35,10 +35,39 @@ function StageNode({ data }: NodeProps<StageFlowNode>) {
 }
 
 const nodeTypes = { stage: StageNode }
-/** 只在挂载（含切换主题）和用户点复位时适配视口，之后保留手动平移与缩放 */
-const FIT = { padding: 0.12 }
+/** 卡片离画布边缘的像素，容得下选中边框和连接点 */
+const EDGE = 12
+/** 只在挂载（含切换主题）和用户点复位时适配视口，之后保留手动平移与缩放。padding 必须带单位，纯数字按像素取整，0.12 等于没有留白 */
+const FIT = { padding: `${EDGE}px` } as const
 /** 三阶段内容少，限制放大倍数 */
-const FIT_SHORT = { padding: 0.12, maxZoom: 1.1 }
+const FIT_SHORT = { ...FIT, maxZoom: 1.1 } as const
+
+/** 打开右侧检视会让画布变窄。选中的卡片露不全时只左右平移，不改缩放；取消选中后回到原来的位置，用户自己动过视口就不还原 */
+function KeepSelectedVisible({ id }: { id?: string }) {
+  const { getInternalNode, getViewport, setViewport } = useReactFlow()
+  const width = useViewportStore((s) => s.width)
+  const moved = useRef<{ from: Viewport; to: Viewport }>(undefined)
+  useEffect(() => {
+    const now = getViewport()
+    const last = moved.current
+    const untouched = last && now.x === last.to.x && now.y === last.to.y && now.zoom === last.to.zoom
+    if (!id) {
+      moved.current = undefined
+      if (untouched) void setViewport(last.from)
+      return
+    }
+    const node = getInternalNode(id)
+    if (!width || !node?.measured.width) return
+    const left = node.internals.positionAbsolute.x * now.zoom + now.x
+    const right = left + node.measured.width * now.zoom
+    const dx = left < EDGE ? EDGE - left : Math.min(width - EDGE - right, 0)
+    if (!dx) return
+    const to = { ...now, x: now.x + dx }
+    moved.current = { from: untouched ? last.from : now, to }
+    void setViewport(to)
+  }, [id, width, getInternalNode, getViewport, setViewport])
+  return null
+}
 
 /** Topic 交付画布（五阶段，纯代码合并交付为三阶段） */
 export function TopicPipelineCanvas({
@@ -98,6 +127,7 @@ export function TopicPipelineCanvas({
           proOptions={{ hideAttribution: true }}
         >
           <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="var(--line)" />
+          <KeepSelectedVisible id={selectedNodeId} />
           <Controls showInteractive={false} fitViewOptions={fit} />
         </ReactFlow>
       </div>
