@@ -12,16 +12,37 @@ use std::{
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
+const CHECK_INTERVAL: Duration = Duration::from_secs(600);
+
+fn next_check(output: &[u8], misses: &mut u32) -> Duration {
+    let result = serde_json::from_slice::<serde_json::Value>(output).unwrap_or_default();
+    if matches!(result["status"].as_str(), Some("latest" | "waiting" | "skipped" | "running")) {
+        *misses = 0;
+        return CHECK_INTERVAL;
+    }
+    // 查询失败、命令没有输出或结果无法识别，依次等 1、2、4、8、10 分钟。
+    let retry = Duration::from_secs(60 << (*misses).min(4));
+    *misses = misses.saturating_add(1);
+    retry.min(CHECK_INTERVAL)
+}
+
 pub fn schedule(app: AppHandle) {
     let cfg = app.state::<Config>();
-    thread::sleep(Duration::from_secs(60));
+    let mut misses = 0;
+    let mut wait = Duration::from_secs(60);
     loop {
-        if !cfg.stopped() && !cfg.home.join("data/update-active").exists() {
-            if let Err(e) = cfg.command().args(["update", "--auto"]).stdin(Stdio::null()).output() {
-                eprintln!("无法检查更新：{e}");
-            }
+        thread::sleep(wait);
+        if cfg.stopped() || cfg.home.join("data/update-active").exists() {
+            wait = CHECK_INTERVAL;
+            continue;
         }
-        thread::sleep(Duration::from_secs(600));
+        wait = match cfg.command().args(["update", "--auto"]).stdin(Stdio::null()).output() {
+            Ok(output) => next_check(&output.stdout, &mut misses),
+            Err(e) => {
+                eprintln!("无法检查更新：{e}");
+                next_check(&[], &mut misses)
+            }
+        };
     }
 }
 
@@ -141,4 +162,22 @@ pub fn take_over() -> io::Result<()> {
     connection.write_all(&[1])?;
     io::copy(&mut connection, &mut io::sink())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_checks_retry_soon_then_back_off() {
+        let mut misses = 0;
+        let mut wait = |output: &str| next_check(output.as_bytes(), &mut misses).as_secs();
+        let failed = r#"{"status":"unavailable","message":"查询超时"}"#;
+        let waits: Vec<u64> = (0..8).map(|_| wait(failed)).collect();
+        assert!(waits[0] <= 90 && waits.is_sorted() && waits[7] == 600, "{waits:?}");
+        for quiet in ["latest", "waiting", "skipped", "running"] {
+            assert_eq!(wait(&format!(r#"{{"status":"{quiet}"}}"#)), 600, "{quiet}");
+        }
+        assert!(wait("") <= 90, "命令没有结果也算失败，并从头计数");
+    }
 }

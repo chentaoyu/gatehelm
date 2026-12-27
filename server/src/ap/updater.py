@@ -144,8 +144,22 @@ def service_guard(data: Path):
 
 def update(status: bool = False, check: bool = False, auto: bool = False):
     """更新 macOS 安装版。--auto 供 App 空闲时自动更新，--check 只查新版，--status 查看进度和上次结果。"""
+    from .cli import out
+    from .config import DATA, Refused
+    try:
+        result = _update(status, check, auto)
+    except Refused as e:
+        if auto:
+            _record_check(DATA, {"status": "error", "message": e.message})
+        raise
+    if auto:
+        _record_check(DATA, result)
+    out(result)
+
+
+def _update(status: bool, check: bool, auto: bool) -> dict:
     from . import clients
-    from .cli import _session_id, out
+    from .cli import _session_id
     from .config import APP_VERSION, DATA, PORT, Refused, install_mode, pkg_root
     if "AP_TOKEN_FILE" in os.environ:
         raise Refused("Worker 不能执行更新")
@@ -158,20 +172,19 @@ def update(status: bool = False, check: bool = False, auto: bool = False):
     if check and status:
         raise Refused("--check 和 --status 不能同时使用")
     if status:
-        out(_progress(DATA))
+        return _progress(DATA, include_check=True)
     if not check and (DATA / "update-active").exists():
-        _guard(DATA, "update")
-        return
-    latest = clients.check_latest_version(force=True)
+        return _guard(DATA, "update")
+    latest = clients.check_latest_version(force=True, auto=auto)
     if latest["error"]:
         if auto:
-            out({"status": "unavailable", "message": latest["error"]})
+            return {"status": "unavailable", "message": latest["error"]}
         raise Refused(latest["error"])
     if auto and not latest["hasUpdate"]:
-        out({"status": "latest", "current": APP_VERSION})
+        return {"status": "latest", "current": APP_VERSION, "message": "当前已是最新版本"}
     if check or not latest["hasUpdate"]:
-        out({k: latest[k] for k in ("current", "latest", "hasUpdate")} |
-            {"message": "发现新版" if latest["hasUpdate"] else "当前已是最新版本"})
+        return {k: latest[k] for k in ("current", "latest", "hasUpdate")} | {
+            "message": "发现新版" if latest["hasUpdate"] else "当前已是最新版本"}
     app = pkg_root.parent.parent.parent
     if app.name != "Gatehelm.app" or pkg_root != app / "Contents/Resources/runtime" or not (pkg_root / "VERSION").is_file():
         raise Refused("找不到当前安装的 Gatehelm.app")
@@ -193,14 +206,34 @@ def update(status: bool = False, check: bool = False, auto: bool = False):
             elif auto and not (DATA / "update-active").exists():
                 result = {"status": "waiting", "message": "其他更新正在准备中"}
     except Busy as e:
-        out({"status": "waiting", "message": str(e)})
+        return {"status": "waiting", "message": str(e)}
     except (OSError, RuntimeError, ValueError, http.client.HTTPException) as e:
         raise Refused(f"更新未开始：{e}", next="确认已安装完整版、服务已启动且目录可写") from e
-    out(result or _progress(DATA))
+    return result or _progress(DATA)
 
 
-def _progress(data: Path) -> dict:
-    return {"progress": str(data / "update.json"), **(status(data) or {"message": "暂无更新记录"})}
+def _record_check(data: Path, result: dict):
+    # 检查记录独立于更新事务。写入失败也要让 App 拿到本次结果。
+    record = {"at": int(time.time() * 1000), "status": result.get("status", "error"), "message": result["message"]}
+    with contextlib.suppress(OSError):
+        data.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=data, prefix=".update-check.")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(record, f, ensure_ascii=False)
+            os.replace(tmp, data / "update-check.json")
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+
+def _progress(data: Path, *, include_check: bool = False) -> dict:
+    result = {"progress": str(data / "update.json"), **(status(data) or {"message": "暂无更新记录"})}
+    if include_check:
+        with contextlib.suppress(OSError, ValueError):
+            record = json.loads((data / "update-check.json").read_text())
+            if isinstance(record, dict) and {"at", "status", "message"} <= record.keys():
+                result["lastCheck"] = record
+    return result
 
 
 def _swap(app: Path, staged: Path):
@@ -467,7 +500,7 @@ def guard_start(data: Path):
         raise Refused("更新中或需要手工恢复，请运行 ap update --status")
 
 
-def _guard(data: Path, command: str):
+def _guard(data: Path, command: str) -> dict:
     if "AP_TOKEN_FILE" in os.environ:
         print(json.dumps({"error": "Worker 不能执行更新"}, ensure_ascii=False))
         sys.exit(2)
@@ -482,10 +515,11 @@ def _guard(data: Path, command: str):
                     job.recover(state.get("reason", "更新进程中断"))
                 elif state["status"] != "manual":
                     job.clean()
-    result = _progress(data)
-    print(json.dumps(result, ensure_ascii=False))
+    result = _progress(data, include_check=command == "status")
     if command in ("up", "serve", "guard", "retry") and (busy or result.get("status") == "manual"):
+        print(json.dumps(result, ensure_ascii=False))
         sys.exit(2)
+    return result
 
 
 if __name__ == "__main__":
@@ -510,4 +544,7 @@ if __name__ == "__main__":
     elif action == "bootstrap":
         _save(data, _read(data), message="正在初始化新版运行环境")
     else:
-        _guard(data, action)
+        result = _guard(data, action)
+        if action == "update" and "--auto" in sys.argv:
+            _record_check(data, result)
+        print(json.dumps(result, ensure_ascii=False))

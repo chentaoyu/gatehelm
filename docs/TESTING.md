@@ -1,7 +1,7 @@
 # 测试清单与准入规则
 
 主会话自主交付，平台核对任务、审查、测试和发布证据。看板只读。
-测试只保护这个承诺，不逐个验证函数，不为覆盖率写用例。文末清单共 57 条，保留原编号，参数组不单独计数。
+测试只保护这个承诺，不逐个验证函数，不为覆盖率写用例。文末清单共 59 条，保留原编号，参数组不单独计数。
 
 ## 准入规则
 
@@ -119,6 +119,7 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 56 | 更新 | 更新进程被强杀后，下次启动恢复旧版和数据 | [test_update.py](../server/tests/test_update.py) |
 | 57 | 更新 | 有工作在进行、源码运行、看板和 Worker 都不能更新；下载后再查一次；重复执行不会更新两次 | [test_update.py](../server/tests/test_update.py) |
 | 62 | 更新 | App 空闲时自己更新：流水线、集成、部署在跑就等，Worker 和其他主会话不用停，它们的命令在更新期间等待后成功；坏版本退回后不反复重试 | [test_update.py](../server/tests/test_update.py) |
+| 64 | 更新 | 查询新版很慢时仍能查到，连不上时不影响当前服务；每次自动检查的时间、结果和原因都能查到 | [test_update.py](../server/tests/test_update.py) |
 | 41 | 看板 | 每个页面在 App 默认和最小窗口都能打开、不溢出、深浅主题可读 | [board.e2e.ts](../web/tests/board.e2e.ts) |
 | 42 | 看板 | 证据不齐时如实列出缺项，齐了不再提示 | [gate.test.ts](../web/tests/gate.test.ts) |
 | 43 | 看板 | 看板只读，点遍所有按钮也不发写请求 | [board.e2e.ts](../web/tests/board.e2e.ts) |
@@ -130,3 +131,4 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 50 | 看板 | 键盘和中文输入法操作正常 | [board.e2e.ts](../web/tests/board.e2e.ts) |
 | 51 | 桌面 App | 首次启动和升级只安装一次，不覆盖已有命令 | [main.rs](../app/src-tauri/src/main.rs) |
 | 52 | 桌面 App | 只通知新事项，只能打开看板内的页面 | [inbox.rs](../app/src-tauri/src/inbox.rs) |
+| 65 | 桌面 App | 查询新版失败后很快重试，连续失败逐步拉长到 10 分钟，查到后恢复正常间隔 | [update.rs](../app/src-tauri/src/update.rs) |

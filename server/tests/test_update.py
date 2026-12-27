@@ -34,6 +34,7 @@ class Installed(Platform):
         self.app, self.mirror, self.shim = tmp / "my apps/Gatehelm.app", tmp / "mirror", tmp / "bin/ap"
         self.data, self.got, self.pass_download = self.home / "data", [], threading.Event()
         self.pass_download.set()
+        self.slow = 0  # 查询新版时先等几秒再返回
         self.stall = 0  # 接下来几次安装包下载只给一个字节就没有动静
         self.mirror.mkdir()
         owner = self
@@ -41,6 +42,8 @@ class Installed(Platform):
         class Mirror(SimpleHTTPRequestHandler):
             def do_GET(self):
                 owner.got.append(self.path.rsplit("/", 1)[-1])
+                if self.path.endswith("/latest.json"):
+                    time.sleep(owner.slow)
                 if self.path.endswith(".gz"):
                     owner.pass_download.wait(30)
                     if owner.stall:
@@ -258,6 +261,7 @@ def test_app_updates_itself_when_idle_and_workers_carry_on(old, repo, tmp_path):
     run = old.worker(d, "test", task, "--trial")["run"]
     x = auto()
     assert x["status"] == "waiting" and "流水线" in x["message"] and TARBALL not in old.got and not old.progress()
+    assert old.run("update", "--status")["lastCheck"]["status"] == "waiting"
     gate.touch()
     old.until(lambda: old.do("run_status", run=run)["status"] == "通过", 20)
     assert "运行中的Worker" in old.run("update", code=2)["error"]
@@ -285,3 +289,17 @@ def test_app_updates_itself_when_idle_and_workers_carry_on(old, repo, tmp_path):
     assert "更新时写的进展" in json.dumps(old.do("history", task=task), ensure_ascii=False)
     old.worker(d, "submit", task, "--summary", "s")
     assert auto()["status"] == "latest"
+
+
+def test_slow_or_failed_check_for_updates_leaves_a_record(old, tmp_path):
+    old.publish(tmp_path / "new", tag=OLD)
+    last = lambda: old.run("update", "--status")["lastCheck"]  # noqa: E731
+    began, old.slow = time.time() * 1000, 8
+    assert old.run("update", "--auto")["status"] == "latest"  # 慢，但查得到
+    first = last()
+    assert first["status"] == "latest" and first["at"] >= began
+
+    x = old.run("update", "--auto", GATEHELM_BASE_URL="http://127.0.0.1:9")  # 连不上
+    then = last()
+    assert x["status"] == then["status"] == "unavailable" and x["message"] and then["message"] == x["message"] and then["at"] > first["at"]
+    assert old.version() == OLD and not old.progress()

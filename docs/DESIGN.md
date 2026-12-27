@@ -376,7 +376,9 @@ Worker ─ 完成 ─> Orca 唤醒主会话 ─ ap next ─> 下一步
 
 ## macOS 安装版更新
 
-安装版 App 在服务就绪约 1 分钟后首次调用 `ap update --auto`，之后每 10 分钟调用一次。独立线程检查新版，下载期间继续读取待办。没有新版返回 `latest`，查询失败返回 `unavailable`，都不改变上次更新记录。源码合入后还要发布安装包，等本机 App 完成更新并重启到新版，才算在本机上线。
+安装版 App 在服务就绪约 1 分钟后首次调用 `ap update --auto`。独立线程查询新版，最多等 30 秒，看板和手动查询仍为 5 秒。查询失败（`unavailable`）、命令报错或输出无法识别时，依次等 1、2、4、8、10 分钟重试，最多等 10 分钟。已是最新（`latest`）、忙碌（`waiting`）、跳过（`skipped`）或开始更新（`running`）时清零失败次数，恢复每 10 分钟检查一次。下载期间继续读取待办。
+
+每次自动检查原子替换 `data/update-check.json`，独立于更新事务记录 `data/update.json`。有检查记录时，`ap update --status` 的 `lastCheck` 返回时间 `at`（毫秒时间戳）、结果 `status` 和原因 `message`。源码合入后还要发布安装包，等本机 App 完成更新并重启到新版，才算在本机上线。
 
 主会话手动运行 `ap update`，`--check` 只检查版本，`--status` 只读进度和上次结果。源码版和 Worker 拒绝执行。看板使用 GET 读取版本与 `/api/update-status`，没有触发更新的 HTTP 操作。服务断开时保留最近进度，重连后再读结果。
 

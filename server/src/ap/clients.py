@@ -1,4 +1,5 @@
 """Agent 客户端：只读探测、写入受管规则块、安装全局命令、检查新版本。"""
+import asyncio
 import os
 import re
 import shlex
@@ -297,7 +298,14 @@ def semver(text: str) -> tuple[int, int, int]:
     return int(m[1]), int(m[2]), int(m[3])
 
 
-def check_latest_version(url: str = LATEST_JSON_URL, current: str = APP_VERSION, force: bool = False, mode: str | None = None) -> dict:
+async def _auto_latest(url: str, trust_env: bool) -> httpx.Response:
+    # HTTPX 的超时按连接和每次读写分别计算，另限制包括重定向在内的总等待时间。
+    async with asyncio.timeout(30), httpx.AsyncClient(timeout=30, follow_redirects=True, trust_env=trust_env) as client:
+        return await client.get(url)
+
+
+def check_latest_version(url: str = LATEST_JSON_URL, current: str = APP_VERSION, force: bool = False,
+                         mode: str | None = None, *, auto: bool = False) -> dict:
     """查询最新版本。成功的结果缓存 1 小时，失败的缓存 5 分钟；任何失败都写进 error，不抛出。"""
     if url == LATEST_JSON_URL and (base := os.getenv("GATEHELM_BASE_URL")):
         url = base.rstrip("/") + "/latest/download/latest.json"
@@ -309,7 +317,10 @@ def check_latest_version(url: str = LATEST_JSON_URL, current: str = APP_VERSION,
          "installCmd": "" if run_mode == "source" else INSTALL_CMD, "checkedAt": int(time.time() * 1000), "error": None}
     try:
         local = url.startswith(("http://127.0.0.1:", "http://localhost:"))
-        got = httpx.get(url, timeout=5, follow_redirects=True, trust_env=not local)
+        if auto:
+            got = asyncio.run(_auto_latest(url, trust_env=not local))
+        else:
+            got = httpx.get(url, timeout=5, follow_redirects=True, trust_env=not local)
         got.raise_for_status()
         data = got.json()
         if not isinstance(data, dict):
@@ -322,7 +333,7 @@ def check_latest_version(url: str = LATEST_JSON_URL, current: str = APP_VERSION,
               "releaseUrl": link if link.startswith(f"{REPO_URL}/") else f"{REPO_URL}/releases/tag/v{latest}"}
     except httpx.HTTPStatusError as e:
         r["error"] = "还没有发布版本" if e.response.status_code == 404 else f"查询失败：HTTP {e.response.status_code}"
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, TimeoutError):
         r["error"] = "查询超时"
     except Exception as e:
         r["error"] = f"查询失败：{str(e)[:120] or type(e).__name__}"
