@@ -32,7 +32,7 @@ MIN_TTL, MAX_TTL = 60, 86400
 # 需要受主控租约保护的写操作，以及如何解析其目标项目
 PROJECT_ARG_WRITES = {"task_add", "pause", "release", "checkpoint_save", "topic_add", "trust", "project_config_save"}
 TASK_ARG_WRITES = {"task_edit", "task_cancel", "task_amend", "dispatch", "dispatch_review", "submit", "review", "accept", "close", "send_back", "archive", "test", "ask", "progress"}
-TOPIC_ARG_WRITES = {"topic_edit", "topic_plan_check", "topic_exit_check", "topic_integrate", "topic_merge"}
+TOPIC_ARG_WRITES = {"topic_edit", "topic_plan_check", "topic_exit_check", "topic_recheck", "topic_integrate", "topic_merge"}
 DISPATCH_ARG_WRITES = {"prepare_worker", "worker_started", "worker_ended"}
 RELEASE_ARG_WRITES = {"deploy", "rollback", "release_cancel"}
 RUN_ARG_WRITES = {"run_cancel"}
@@ -96,7 +96,7 @@ def resolve_project(s: Session, name: str, args: dict) -> str | None:
 
 # 这些命令在业务写事务内核对并续租，拒绝时一并回滚续租。
 ADMIN_WRITES = {"project_config_save", "trust", "task_add", "task_edit", "task_cancel", "restore", "task_amend",
-                "topic_add", "topic_edit", "topic_plan_check", "topic_exit_check"}
+                "topic_add", "topic_edit", "topic_plan_check", "topic_exit_check", "topic_recheck"}
 
 
 def check_writer(s: Session, actor: Actor, project: str) -> None:

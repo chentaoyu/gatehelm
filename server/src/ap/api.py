@@ -25,6 +25,7 @@ from . import (  # noqa: F401
     onboarding,
     pipeline,
     pod_logs,
+    recheck,
     report,
     routing,
     scorecard,
@@ -63,6 +64,7 @@ app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None, l
 
 
 _posts = 0
+_reads = 0
 
 
 @app.middleware("http")
@@ -84,24 +86,26 @@ async def local_only(request: Request, call_next):
             return refused(e)
         at = now()
     # 事件循环内登记正在处理的命令。下载结束后先关入口，再复查进行中的工作。
-    global _posts
-    if request.method == "POST":
-        if updater.frozen(DATA):
-            return JSONResponse({"error": "更新中，暂不接受新操作"}, 409)
-        _posts += 1
+    global _posts, _reads
+    post = request.method == "POST"
+    read_command = request.method == "GET" and request.url.path != "/api/update-ready" and "authorization" in request.headers
+    if (post or read_command) and updater.frozen(DATA):
+        return JSONResponse({"error": updater.FROZEN_ERROR}, 409)
+    _posts += int(post)
+    _reads += int(read_command)
     try:
         response = await call_next(request)
+        if actor and actor.kind == "agent" and response.status_code == 200:
+            params = request.path_params
+            if request.url.path == "/api/state":
+                params = {k: request.query_params.get(k) for k in ("project", "topic")}
+            elif request.url.path.startswith("/api/topics/"):
+                params = {"topic": params.get("id")}
+            if params.get("project") or params.get("topic"):
+                await asyncio.to_thread(coordinator_usage.record, actor.session, client, "", params, at)
     finally:
-        if request.method == "POST":
-            _posts -= 1
-    if actor and actor.kind == "agent" and response.status_code == 200:
-        params = request.path_params
-        if request.url.path == "/api/state":
-            params = {k: request.query_params.get(k) for k in ("project", "topic")}
-        elif request.url.path.startswith("/api/topics/"):
-            params = {"topic": params.get("id")}
-        if params.get("project") or params.get("topic"):
-            await asyncio.to_thread(coordinator_usage.record, actor.session, client, "", params, at)
+        _posts -= int(post)
+        _reads -= int(read_command)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     return response
@@ -221,16 +225,16 @@ def update_status():
 
 
 @app.get("/api/update-ready")
-def update_ready(request: Request):
+def update_ready(request: Request, auto: bool = False):
     actor = who(request)
     if not actor or actor.kind != "agent" or not actor.session:
         return JSONResponse({"error": "只有主会话能检查更新条件"}, 403)
-    if _posts:
-        return JSONResponse({"error": "其他命令正在执行，请稍后更新"}, 409)
     try:
-        return updater.ready(actor.session)
+        if _posts or (auto and _reads):
+            raise Refused("其他命令正在执行，请稍后更新")
+        return updater.ready(actor.session, auto)
     except Refused as e:
-        return refused(e)
+        return JSONResponse({"error": e.message, "busy": True}, 409) if auto else refused(e)
 
 
 @app.get("/api/update-check")

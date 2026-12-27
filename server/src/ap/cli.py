@@ -12,7 +12,8 @@ from urllib.parse import quote
 
 import typer
 
-from . import limits, updater
+from . import limits, proofs, updater
+from .cli_text import out, text_from, text_or_file
 from .config import APP_NAME, APP_VERSION, DATA, REPO_URL, URL, WEBSITE_URL, Refused
 
 
@@ -42,46 +43,17 @@ Many = Optional[list[str]]
 Text = Optional[str]
 
 
-def out(data: dict, code: int = 0, *, keep_empty: bool = False):
-    slim = data if keep_empty else {k: v for k, v in data.items() if v not in (None, [], "", {})}
-    print(json.dumps(slim, ensure_ascii=False, separators=(",", ":")))
-    raise typer.Exit(code)
-
-
-_stdin_read = False
-
-
-def text_from(name: str, path: str) -> str:
-    """读出文件或标准输入（-）的全文，一字不改。读不出、不是 UTF-8 或为空时拒绝，不发出请求。"""
-    global _stdin_read
-    if path == "-" and _stdin_read:
-        out({"error": f"{name} 读取失败：标准输入只能用一次"}, 2)
-    _stdin_read |= path == "-"
-    try:
-        body = sys.stdin.buffer.read() if path == "-" else Path(path).expanduser().read_bytes()
-        content = body.decode()
-    except FileNotFoundError:
-        out({"error": f"{name} 指定的文件不存在：{path}"}, 2)
-    except UnicodeDecodeError:
-        out({"error": f"{name} 的内容不是 UTF-8 文本：{path}"}, 2)
-    except OSError as e:
-        out({"error": f"{name} 读取失败：{path}（{e.strerror}）"}, 2)
-    if not content.strip():
-        out({"error": f"{name} 的内容为空：{path}"}, 2)
-    return content
-
-
-def text_or_file(name: str, text: str | None, path: str | None) -> str | None:
-    """同一项的文字参数和文件参数二选一。"""
-    if path is None:
-        return text
-    if text is not None:
-        out({"error": f"--{name} 和 --{name}-file 只能给一个"}, 2)
-    return text_from(f"--{name}-file", path)
-
-
 def _session_id() -> str:
     return os.environ.get("AP_SESSION_ID") or os.environ.get("ORCA_TERMINAL_HANDLE") or f"tty-{os.getppid()}"
+
+
+def _connection_refused(error: BaseException) -> bool:
+    # httpx 包装了 httpcore 和 socket 的异常。只在建连被拒时重试。
+    while error:
+        if isinstance(error, ConnectionRefusedError):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def request(method: str, path: str, *, fail=out, **kwargs) -> dict:
@@ -95,7 +67,17 @@ def request(method: str, path: str, *, fail=out, **kwargs) -> dict:
             from .usage import client_session
             if client := client_session():
                 headers["X-AP-Client-Session"] = quote(client, safe="")
-        r = httpx.request(method, f"{URL}{path}", timeout=310, trust_env=False, headers=headers, **kwargs)
+        for attempt in range(2):
+            started = time.time_ns()
+            try:
+                r = httpx.request(method, f"{URL}{path}", timeout=310, trust_env=False, headers=headers, **kwargs)
+            except httpx.ConnectError as e:
+                if attempt or not _connection_refused(e) or not updater.wait_for_retry(DATA, started):
+                    raise
+                continue
+            frozen = r.status_code == 409 and "json" in r.headers.get("content-type", "") and r.json().get("error") == updater.FROZEN_ERROR
+            if attempt or not frozen or not updater.wait_for_retry(DATA, started):
+                break
     except (httpx.ConnectError, FileNotFoundError):
         fail({"error": "平台服务没有运行", "next": "ap up"}, 3)
     if r.status_code >= 400:
@@ -185,8 +167,8 @@ def clients_cmd(enable: Many = None, disable: Many = None):
 
 
 @app.command("install-cli")
-def install_cli_cmd(bin_dir: Annotated[Text, typer.Option("--bin-dir", help="安装目录，默认 ~/.local/bin")] = None):
-    """安装全局命令 ap 和 gatehelm。"""
+def install_cli_cmd(bin_dir: Annotated[Text, typer.Option("--bin-dir", help="安装版默认 ~/.local/bin，源码调试须指定独立目录")] = None):
+    """安装命令 ap 和 gatehelm。"""
     from .clients import install_local
     out(install_local(WORKER, bin_dir))
 
@@ -461,6 +443,7 @@ def topic_add_cmd(project: str, name: str,
                   design_file: Annotated[Text, typer.Option("--design-file", help="从本地 Markdown 文件读取设计文档正文")] = None,
                   spec_path: Annotated[Text, typer.Option("--spec-path", help="关联仓库内相对文档路径")] = None,
                   plan: Annotated[Many, typer.Option(help="实施计划步骤（可写多次，支持 '步骤：说明'）")] = None,
+                  problem: Annotated[Text, typer.Option(help="用户原问题，写明位置、操作和现象，最多 500 字")] = None,
                   exit_: Annotated[Many, typer.Option("--exit", help="达成条件（可写多次）")] = None,
                   planned: Annotated[int, typer.Option(help="原计划任务数")] = 0,
                   target_days: Annotated[int, typer.Option("--target-days", help="距离目标完成的天数（0 表示不设截止日）")] = 0,
@@ -470,7 +453,7 @@ def topic_add_cmd(project: str, name: str,
     doc = Path(design_file).expanduser().read_text() if design_file else design
     out(call("topic_add", project=project, name=name, goal=goal, non_goals=non_goals, slug=slug, design_doc=doc,
              spec_path=spec_path, plan=plan or [], exit_criteria=exit_ or [], planned_tasks=planned, target_days=target_days,
-             auto_deploy=auto_deploy, target_env=target_env))
+             auto_deploy=auto_deploy, target_env=target_env, problem=problem))
 
 
 @topic_app.command("list")
@@ -495,6 +478,7 @@ def topic_time_cmd(topic: str):
 def topic_edit_cmd(topic: str, name: Text = None, goal: Text = None, non_goals: Text = None, slug: Text = None,
                    design: Text = None, design_file: Annotated[Text, typer.Option("--design-file")] = None,
                    spec_path: Annotated[Text, typer.Option("--spec-path")] = None,
+                   problem: Annotated[Text, typer.Option(help="登记或修改原问题，最多 500 字，修改后须重新复验")] = None,
                    plan: Many = None, exit_: Annotated[Many, typer.Option("--exit")] = None,
                    planned: Optional[int] = None, target_days: Annotated[Optional[int], typer.Option("--target-days")] = None,
                    status: Text = None, reason: Text = None, seen: Text = None,
@@ -504,7 +488,7 @@ def topic_edit_cmd(topic: str, name: Text = None, goal: Text = None, non_goals: 
     doc = Path(design_file).expanduser().read_text() if design_file else design
     out(call("topic_edit", topic=topic, name=name, goal=goal, non_goals=non_goals, slug=slug, design_doc=doc,
              spec_path=spec_path, plan=plan, exit_criteria=exit_, planned_tasks=planned, target_days=target_days, status=status, reason=reason, seen=seen,
-             auto_deploy=auto_deploy, target_env=target_env))
+             auto_deploy=auto_deploy, target_env=target_env, problem=problem))
 
 
 @topic_app.command("integrate")
@@ -531,6 +515,15 @@ def topic_plan_cmd(topic: str, step: int, undone: Annotated[bool, typer.Option("
 def topic_exit_cmd(topic: str, item: int, unmet: Annotated[bool, typer.Option("--unmet", help="取消达成标记")] = False):
     """标记需求主题的第 N 条达成条件已满足或未满足。"""
     out(call("topic_exit_check", topic=topic, item=item, met=not unmet))
+
+
+@topic_app.command("recheck")
+def topic_recheck_cmd(topic: str, passed: Annotated[int, typer.Option(help="按原操作首次通过的次数")],
+                      total: Annotated[int, typer.Option(help="复验总次数，至少 3 次")],
+                      note: Annotated[str, typer.Option(help="原操作和逐次结果，最多 500 字")],
+                      seen: Annotated[Text, typer.Option(help="主题详情摘要，防止并发覆盖")] = None):
+    """上线后登记原问题复验结果，全部通过才算解决。"""
+    out(call("topic_recheck", topic=topic, passed=passed, total=total, note=note, seen=seen))
 
 
 @app.command("resume")
@@ -586,13 +579,15 @@ def note(task: str, text: str):
 @app.command()
 def submit(task: str, summary: Annotated[Text, typer.Option(help=f"改了什么，最多 {limits.SUMMARY} 字。与 --summary-file 必须给一个")] = None,
            summary_file: Annotated[Text, typer.Option(help=f"从 UTF-8 文件读取交付说明，- 表示标准输入，最多 {limits.SUMMARY} 字")] = None,
-           tokens: Optional[int] = None, no_tokens: Text = None, cases_file: Text = None):
+           tokens: Optional[int] = None, no_tokens: Text = None, cases_file: Text = None,
+           proof: Annotated[Many, typer.Option(help="验收附件，写作 序号=文件，可重复")] = None):
     """提交号和范围由平台检查。仅主会话可用 --cases-file 附上新增用例清单（UTF-8 JSON，- 表示标准输入）。"""
     summary = text_or_file("summary", summary, summary_file)
     if summary is None:
         out({"error": "请用 --summary 或 --summary-file 写明改了什么"}, 2)
     cases = text_from("--cases-file", cases_file) if cases_file is not None else None
-    out(call("submit", task=task, summary=summary, tokens=tokens, no_tokens=no_tokens, cases=cases))
+    out(call("submit", task=task, summary=summary, tokens=tokens, no_tokens=no_tokens, cases=cases,
+             proofs=[proofs.absolute(value) for value in proof] if proof else None))
 
 
 @app.command()

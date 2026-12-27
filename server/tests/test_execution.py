@@ -197,6 +197,7 @@ def test_failed_or_lost_workers_are_reported_once_and_never_duplicated(p, repo):
     log = lambda word: (p.home / "orca.log").read_text().count(word)  # noqa: E731
     busy = '{"ok":false,"result":{"dispatchId":"orca-9","state":"failed","failedStage":"dispatch_input","lastError":"稍后再试"}}'
     t, starts = add(p, None, "b.txt"), log("worker-start")
+    p.show(liveness="live", state="running")  # 上面留下的“已退出”会让监控把新的 Worker 也报成失联
     p.env["FAKE_FAIL_UNTIL"] = str(starts + 1)
     d = p.launch(t, fail=busy)["dispatch"]
     ds = next(x for x in p.state()["tasks"] if x["id"] == t)["dispatches"]

@@ -98,12 +98,11 @@ export function ServiceTable({ env }: { env: Environment }) {
         </div>
         {env.servicesError && <Alert type="warning" showIcon title="没有读到最新状态，下面可能是旧数据" description={env.servicesError} />}
         {!trusted && <Alert type="warning" showIcon title="项目配置未确认，由主会话处理" />}
-        {!env.services ? trusted && <Skeleton active paragraph={{ rows: 3 }} /> : <Table<Service> rowKey="name" size="small" pagination={false} dataSource={list} className="services" columns={[
-          { title: '服务', render: (_, s) => <><div style={{ fontWeight: 500 }}>{s.managed ? <Link to="/service/$project/$env/$name" params={link(env, s)}>{s.name}</Link> : s.name}</div>
-            <div className="narrow"><div className="mono muted">{s.version || '—'}</div><Behind s={s} /></div></> },
-          { title: '现网版本', responsive: ['md'], render: (_, s) => <span className="mono" title={s.image}>{s.version || '—'}</span> },
+        {!env.services ? trusted && <Skeleton active paragraph={{ rows: 3 }} /> : <Table<Service> rowKey="name" size="small" pagination={false} dataSource={list} columns={[
+          { title: '服务', render: (_, s) => <div style={{ fontWeight: 500 }}>{s.managed ? <Link to="/service/$project/$env/$name" params={link(env, s)}>{s.name}</Link> : s.name}</div> },
+          { title: '现网版本', render: (_, s) => <span className="mono" title={s.image}>{s.version || '—'}</span> },
           { title: '状态', width: 116, render: (_, s) => <State s={s} env={env} /> },
-          { title: '和主线相比', responsive: ['md'], render: (_, s) => <Behind s={s} /> },
+          { title: '和主线相比', render: (_, s) => <Behind s={s} /> },
           { title: '最近部署', responsive: ['lg'], render: (_, s) => s.managed && <Last r={history(releases, env.id, s).find((r) => r.status !== '已取消')} /> },
           { title: '日志', width: 92, render: (_, s) => s.managed && <Link to="/service/$project/$env/$name" params={link(env, s)} aria-label={`${s.name} 的部署日志`}>部署日志</Link> },
         ]} />}
@@ -225,10 +224,10 @@ export function Records({ list }: { list: Release[] }) {
       <Table<Release> rowKey="id" size="small" pagination={{ pageSize: 10, hideOnSinglePage: true }} dataSource={list} columns={[
         { title: '编号', width: 80, render: (_, r) => <Link to="/release/$id" params={{ id: r.id }}>{r.id}</Link> },
         { title: '服务', render: (_, r) => <>{r.services?.join('、') || environments.find((e) => e.id === r.env)?.name}{r.note && <div className="muted">{r.note}</div>}</> },
-        { title: '版本', responsive: ['md'], width: 90, render: (_, r) => <span className="mono">{r.commit}</span> },
+        { title: '版本', width: 90, render: (_, r) => <span className="mono">{r.commit}</span> },
         { title: '状态', width: 90, render: (_, r) => <ReleaseTag status={r.status} /> },
-        { title: '由谁启动', responsive: ['md'], width: 130, render: (_, r) => r.by },
-        { title: '时间', responsive: ['md'], width: 130, render: (_, r) => <span className="mono">{day(r.updatedAt)} {clock(r.updatedAt)}</span> },
+        { title: '由谁启动', width: 130, render: (_, r) => r.by },
+        { title: '时间', width: 130, render: (_, r) => <span className="mono">{day(r.updatedAt)} {clock(r.updatedAt)}</span> },
       ]} />
     </Card>
   )

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defineConfig, devices } from '@playwright/test'
+import { defineConfig } from '@playwright/test'
 
 function pickPort() {
   const code = "const s=require('net').createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})"
@@ -19,15 +19,12 @@ if (profile !== undefined && profile !== 'full' && profile !== 'critical') {
   throw new Error(`Invalid E2E_PROFILE: ${JSON.stringify(profile)}. Use e2e:full or e2e:critical.`)
 }
 
-const sizes = { wide: [1440, 900], beside: [760, 900], phone: [390, 844] } as const
-const browsers = { chromium: devices['Desktop Chrome'], webkit: devices['Desktop Safari'] }
-const allProjects = Object.entries(browsers).flatMap(([b, device]) => Object.entries(sizes).map(([s, [width, height]]) => ({
-  name: `${b}-${s}`, use: { ...device, viewport: { width, height } },
-})))
-
 export default defineConfig({
   testDir: 'tests', testMatch: '*.e2e.ts', outputDir, reporter: 'line', retries: 0,
-  use: { baseURL },
+  use: { baseURL, browserName: 'webkit' },
   webServer: { command: `pnpm exec vite preview --host 127.0.0.1 --port ${port} --strictPort`, url: baseURL, reuseExistingServer: false },
-  projects: allProjects,
+  projects: [
+    { name: 'webkit-default', use: { viewport: { width: 1360, height: 880 } } },
+    { name: 'webkit-min', use: { viewport: { width: 768, height: 560 } } },
+  ],
 })

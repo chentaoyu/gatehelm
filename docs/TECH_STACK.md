@@ -12,7 +12,7 @@
 | 语言与构建 | TypeScript、Vite | 7.1.2、8.4.6 | Apache-2.0、MIT | Vite 8.5 万星 |
 | 组件库 | **Ant Design** | 6.7.4 | MIT | 10.1 万星。自带表格、时间线、步骤条、中文语言包和深浅主题，适合管理后台 |
 | 路由 | TanStack Router | 1.172.1 | MIT | 1.5 万星，类型安全 |
-| 测试 | Vitest、Playwright | 5.1.2、1.65.1 | MIT、Apache-2.0 | 单元与浏览器测试。Playwright 与本机已缓存的浏览器版本对应 |
+| 测试 | Vitest、Playwright | 5.1.2、1.65.1 | MIT、Apache-2.0 | Vitest 跑单元测试。看板界面测试只用 Playwright 的 WebKit，日常使用默认窗口，发布前加测最小窗口 |
 
 ## 后端
 
@@ -32,7 +32,7 @@
 | 命令行 | Typer | 0.29.5 | MIT | 2.1 万星 |
 | 日志 | structlog | 26.1.0 | MIT 或 Apache-2.0 | 结构化日志 |
 | 密钥 | keyring | 25.7.0 | MIT | 使用系统钥匙串 |
-| 桌面外壳 | **Tauri** | 2.13.1 | Apache-2.0 或 MIT | 11.4 万星，直接使用现有网页。需要 Rust（1.100.1 已验证） |
+| 桌面外壳 | **Tauri** | 2.13.1 | Apache-2.0 或 MIT | 11.4 万星。只支持 macOS 桌面 App，使用系统 WebKit 加载本机看板。需要 Rust（1.100.1 已验证） |
 | 测试与检查 | pytest、Ruff | 9.2.0、0.17.8 | MIT | |
 
 工具链使用 uv 与 pnpm，依赖由锁文件固定。后端依赖已一起安装并通过测试。未用到的库先不安装：python-statemachine、APScheduler、pluggy、structlog、keyring 和 MCP SDK。

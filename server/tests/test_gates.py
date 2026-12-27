@@ -1,5 +1,6 @@
-"""身份、证据和范围：清单第 1、2、8 至 16 条。增减用例的规则见 docs/TESTING.md。"""
+"""身份、证据和范围：清单第 1、2、8 至 16、61 条。增减用例的规则见 docs/TESTING.md。"""
 import itertools
+from pathlib import Path
 
 from conftest import (
     GOOD,
@@ -329,6 +330,96 @@ def test_review_is_independent_and_rework_clears_old_evidence(p, repo):
     p.do("accept", task=high, item=1, run=formal(p, high)["run"])
     p.sql("update dispatch set family='gpt' where n=?", int(d[2:]))
     assert p.no("close", task=high, risk_left="无").split("；")[1:] == ["高风险任务缺少不同模型家族的审查"]
+
+
+def test_typed_criteria_need_attachments_from_the_delivered_commit(p, repo):
+    setup(p, repo)
+    out = p.home / "made"
+    out.mkdir()
+    image = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
+    (out / "页面.png").write_bytes(image)
+    (out / "返回.md").write_text("GET /total 200\nAuthorization: Bearer should-not-leak-1234\n{\"total\": 3}\n")
+    (out / "对账.sql").write_text("select sum(x) from t; -- 3\n")
+    (out / "空.png").touch()
+    (out / "录像.webm").write_bytes(b"\x1aE\xdf\xa3" + bytes(64))
+    png, api, sql = (str(out / x) for x in ("页面.png", "返回.md", "对账.sql"))
+    hint = lambda *accept: p.ap("add", "demo-app", f"提示 {accept}", "--goal", "g", "--non-goals", "n", "--scope", "web/src/x.css", "--standalone", *accept).get("proofHint", "")  # noqa: E731
+    assert "[界面]" in hint("--accept", "好看") and not hint("--accept", "[界面] 好看")
+
+    t = p.do("task_add", project="demo-app", title="合计", goal="g", non_goals="n", scope=["a.txt"], risk="medium", standalone=True,
+             accept=["能跑", "[界面] 首页显示合计", "【接口] 查询返回合计"])["task"]
+    row = lambda: next(x for x in p.state()["tasks"] if x["id"] == t)  # noqa: E731
+    text = lambda d: (p.home / "data/workers" / d / "brief.md").read_text()  # noqa: E731
+
+    def build(body=None):
+        d = p.do("dispatch", task=t, tool="Codex", model="gpt-6.3-astra", family="gpt")["dispatch"]
+        p.do("prepare_worker", dispatch=d)
+        if body:
+            write(p, t, {"a.txt": body})
+        return d
+
+    # 缺哪条说哪条，文件不对也不收，拒绝后没有留下交付
+    d = build("1\n")
+    assert "--proof" in text(d)
+    why = p.no("submit", d, task=t, summary="s")
+    assert "首页显示合计" in why and "查询返回合计" in why and "能跑" not in why
+    good = [f"2={png}", f"3={api}"]
+    for bad in ([good[0]], [f"2={api}", good[1]], [good[0], f"3={png}"], [f"2={out / '空.png'}", good[1]], [f"2={out / '没有.png'}", good[1]], [f"2={out / '录像.webm'}", good[1]],
+                [*good, f"1={api}"], [*good, f"9={png}"], [*good, png]):
+        p.no("submit", d, task=t, summary="s", proofs=bad)
+    assert row()["status"] == "running" and not row().get("delivery")
+    assert not [x for x in (p.home / "data/proofs").rglob("*") if x.is_file()]
+
+    # 存的是副本，文本里的密钥已遮盖，审查者能从任务书里打开
+    p.worker(d, "submit", t, "--summary", "s", "--proof", good[0], "--proof", good[1])
+    keep = [(x["item"], x["kind"], x["path"]) for x in p.do("show", task=t)["proofs"]]
+    assert [x[:2] for x in keep] == [(2, "界面"), (3, "接口")]
+    (out / "页面.png").rename(out / "新.png")
+    r = reviewer(p, t)
+    assert all(path in text(r) for *_, path in keep)
+    assert open(keep[0][2], "rb").read() == image
+    assert "should-not-leak" not in open(keep[1][2]).read() and '"total": 3' in open(keep[1][2]).read()
+
+    # 改了代码，旧附件作废。主会话可以先交付，但缺附件不能通过审查
+    p.do("review", r, task=t, verdict="changes", finding=["合计错了"])
+    d, good = build("2\n"), [f"2={out / '新.png'}", f"3={api}"]
+    assert "首页显示合计" in p.no("submit", d, task=t, summary="s")
+    assert len(p.do("submit", task=t, summary="s", tokens=1, proofs=good[1:])["proofMissing"]) == 1
+    assert "首页显示合计" in p.no("review", reviewer(p, t), task=t, verdict="pass", resolved=[1])
+
+    # 提交没变，只补缺的那份。审查后新增带类型的标准，也要补齐
+    p.do("send_back", task=t, reason="补截图")
+    p.do("submit", build(), task=t, summary="s", proofs=good[:1])
+    assert [x["item"] for x in p.do("show", task=t)["proofs"]] == [2, 3]
+    p.do("review", reviewer(p, t), task=t, verdict="pass", resolved=[1])
+    p.do("task_amend", task=t, reason="要对账", accept=["[数据] 合计对得上", *(c["text"] for c in row()["criteria"])])
+    assert "合计对得上" in p.no("review", reviewer(p, t), task=t, verdict="pass")
+    p.do("send_back", task=t, reason="补对账")
+    p.do("submit", build(), task=t, summary="s", proofs=[f"1={sql}"])
+    assert [(x["item"], x["kind"]) for x in p.do("show", task=t)["proofs"]] == [(1, "数据"), (3, "界面"), (4, "接口")]  # 跟着标准走，不跟序号走
+    p.do("review", reviewer(p, t), task=t, verdict="pass")
+
+    # 附件文件丢了不能关闭，找回来才行
+    run = formal(p, t)["run"]
+    for i in range(1, 5):
+        p.do("accept", task=t, item=i, run=run)
+    shot = Path(p.do("show", task=t)["proofs"][1]["path"])
+    shot.rename(out / "丢失")
+    assert "首页显示合计" in p.no("close", task=t, risk_left="无")
+    (out / "丢失").rename(shot)
+    p.do("close", task=t, risk_left="无")
+    line = next(x for x in p.do("report", project="demo-app", since="0", full=False)["text"].splitlines() if "附件" in x)
+    assert t in line and all(x in line for x in ("界面 1", "接口 1", "数据 1"))
+
+    # 两条标准文字相同也要各交各的
+    t = p.do("task_add", project="demo-app", title="两条", goal="g", non_goals="n", scope=["b.txt"], standalone=True, accept=["[数据] 对得上"] * 2)["task"]
+    p.do("dispatch", task=t, tool="Codex", family="gpt")
+    write(p, t, {"b.txt": "1\n"})
+    assert ["第 2 条" in x for x in p.do("submit", task=t, summary="s", tokens=1, proofs=[f"1={sql}"])["proofMissing"]] == [True]
+    p.do("send_back", task=t, reason="补第二份")
+    p.do("dispatch", task=t, tool="Codex", family="gpt")
+    assert "proofMissing" not in p.do("submit", task=t, summary="s", tokens=1, proofs=[f"2={api}"])
+    assert [(x["item"], x["name"]) for x in p.do("show", task=t)["proofs"]] == [(1, "对账.sql"), (2, "返回.md")]
 
 
 def test_reduced_checks_never_stand_in_for_the_full_suite(p, repo):

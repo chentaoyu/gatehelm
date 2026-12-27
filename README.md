@@ -1,8 +1,8 @@
 # Gatehelm（闸舵）
 
-本地 AI 项目管理平台。你在 Claude Code、Codex 或 Orca 里和主会话对话，Gatehelm 负责任务、派工、验证、验收和发布，主会话自主推进，在对话里汇报。看板只读，可以查看进度、证据和日志。
+Gatehelm 是本地 AI 项目管理平台，只支持 macOS 桌面 App。你在 Claude Code、Codex 或 Orca 里和主会话对话，Gatehelm 负责任务、派工、验证、验收和发布，主会话自主推进，在对话里汇报。看板只读，可以查看进度、证据和日志。
 
-官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.3.0` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
+官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.4.0` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
 
 ## 安装
 
@@ -12,28 +12,32 @@
 curl -fsSL https://chentaoyu.github.io/gatehelm/install.sh | bash
 ```
 
-macOS 也可以在 [Releases](https://github.com/chentaoyu/gatehelm/releases/latest) 下载 `.dmg`，把 Gatehelm 拖进“应用程序”。
+也可以在 [Releases](https://github.com/chentaoyu/gatehelm/releases/latest) 下载 `.dmg`，把 Gatehelm 拖进“应用程序”。
 
-安装后：
+打开 Gatehelm 后，App 自动启动本机服务并在窗口中加载看板。窗口默认 1360×880，最小 768×560。也可以在终端管理服务。
 
 ```sh
-ap up        # 启动后台，看板在 http://127.0.0.1:7430
+ap up        # 启动后台服务
 ap clients   # 查看本机有哪些 Agent 客户端
 ap doctor    # 自检：服务、信任、租约、Worker、额度池
 ap next      # 现在该做什么
 ```
 
-`ap` 和 `gatehelm` 是同一个命令。终端里找不到时，从源码目录运行 `server/.venv/bin/ap install-cli`，会装到 `~/.local/bin`。停止服务用 `ap down`。
+本机常驻安装版，全局命令 `ap` 和 `gatehelm` 都指向安装版。终端里找不到时，检查 `~/.local/bin` 是否在 `PATH` 里，必要时重装安装版。停止服务用 `ap down`。
 
-数据保存在 `~/Library/Application Support/Gatehelm`（Linux 为 `~/.local/share/gatehelm`）。
+数据保存在 `~/Library/Application Support/Gatehelm`。
 
 ## 更新 macOS 安装版
 
-在会话里说更新，主会话运行 `ap update`。请先启动服务，等各项目的流水线、Worker、部署和其他主会话结束。下载时可以继续查看看板，替换时服务会短暂断开。看板的“版本与更新”显示进度和上次结果。
+安装版 App 启动约 1 分钟后检查新版，之后每 10 分钟检查一次。各项目都没有运行中的流水线、集成、部署或正在处理的命令时，App 会自动更新。Worker 和其他主会话不用退出。下载时可以继续工作，停服替换时普通 `ap` 命令会等待，最多约 15 分钟。更新成功后 App 自动重启，原来隐藏的窗口仍然隐藏。
+
+看板的“版本与更新”显示进度和上次结果。源码合入后，须发布安装包，等本机 App 更新并重启到新版，才算在本机上线。
+
+- 需要手动更新时，主会话仍可运行 `ap update`。服务须已启动，除上述工作外，还要等 Worker 和其他主会话结束。
 
 - `ap update --check` 只检查新版。没有新版时不用处理。
 - `ap update --status` 查看进度、失败原因和恢复结果。更新意外中断后，重新打开 App 或运行 `ap up` 会尝试恢复旧版。
-- 更新失败时自动还原旧版。数据库结构升级后退回使用升级前副本，新版启动后的写入会丢弃。自动恢复失败时请按状态里的路径和步骤处理。
+- 更新失败时自动还原旧版。自动更新失败时 App 提醒一次，等发布更高版本后再自动尝试。查询新版时断网不会记作更新失败。数据库结构升级后退回使用升级前副本，新版启动后的写入会丢弃。自动恢复失败时请按状态里的路径和步骤处理。
 
 更新使用随包脚本和 SHA-256 校验。安装包目前只有 ad-hoc 签名，校验能发现下载损坏，不能证明发布者身份。源码运行不支持此命令。
 
@@ -85,31 +89,32 @@ cd server && uv sync && cd ../web && pnpm install && pnpm build && cd ..
 server/.venv/bin/ap up
 ```
 
-在源码仓库里运行时，数据保存在仓库目录下的 `data/`、`repos/` 和 `projects/`。可以用环境变量改位置：
+源码只用于调试。`server/.venv/bin/ap` 默认连接调试实例（端口 `7431`），不能用来管理真实项目。调试数据存放在仓库的 `.debug/` 下（`data/`、`repos/`、`projects/`），不会迁移旧数据。源码不会自动安装全局命令，需要调试命令时可用 `install-cli --bin-dir` 指定独立目录。
 
 | 变量 | 作用 |
 | --- | --- |
-| `AP_HOME` | 数据目录 |
+| `AP_HOME` | 数据目录。仅指定此项时沿用端口 `7430`，与安装版并行时请同时指定独立端口 |
 | `AP_WEB` | 看板静态文件目录 |
 | `AP_TOOLKITS` | 测试工具包目录 |
-| `AP_PORT` | 端口，默认 `7430` |
+| `AP_PORT` | 服务端口，安装版默认 `7430`，源码调试默认 `7431` |
 
 构建桌面 App：
 
 ```sh
 brew install rustup && rustup default stable   # 只需一次
-sh app/install.sh                              # 构建并安装到“应用程序”
+sh app/install.sh                              # 构建并打印调试版路径
+open "app/src-tauri/target/release/bundle/macos/Gatehelm Dev.app"
 ```
 
-App 会自动启动后台服务，在菜单栏显示关注事项数并发送系统通知。关闭窗口后继续在菜单栏运行。
+Gatehelm Dev 连接调试实例，不写入“应用程序”，可与安装版同时运行。调试结束后从菜单栏退出，再用 `server/.venv/bin/ap down` 停止调试服务。
 
 运行测试：
 
 ```sh
-cd server && uv run pytest    # 真实服务进程 + 临时仓库，Docker 运行时包含真实部署
-AP_TEST_K8S=1 uv run pytest   # 另加 docker-desktop 集群里的临时命名空间
-cd app/src-tauri && cargo test
-cd web && pnpm test && pnpm e2e && pnpm live
+(cd server && uv run pytest)    # 真实服务进程 + 临时仓库，Docker 运行时包含真实部署
+(cd server && AP_TEST_K8S=1 uv run pytest)   # 另加 docker-desktop 集群里的临时命名空间
+cargo test --manifest-path app/src-tauri/Cargo.toml
+pnpm --dir web run verify
+pnpm --dir web run e2e:critical    # WebKit，默认窗口
+pnpm --dir web run e2e:full        # 发布前，默认和最小窗口
 ```
-
-看板原型（全部为示例数据，刷新后恢复初始状态）：`cd web && pnpm dev`，打开 <http://127.0.0.1:7420>。

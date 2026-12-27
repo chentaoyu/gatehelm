@@ -54,7 +54,7 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 }
 
 .wb-content { min-width: 0; display: flex; flex-direction: column; }
-.wb-mobile-only { display: none; }
+.wb-drawer-toggle { display: none; }
 .wb-desktop-only { display: inline-flex; }
 
 .page { width: 100%; max-width: 1520px; margin: 0 auto; padding: 16px; }
@@ -195,8 +195,6 @@ a.card-title:hover { color: var(--accent); }
 .react-flow__controls-button { background: var(--panel) !important; color: var(--text) !important; border-bottom-color: var(--line) !important; }
 .react-flow__controls-button:hover { background: var(--column) !important; }
 .react-flow__controls-button svg { fill: currentColor !important; }
-.wb-stage-mobile { display: flex; flex-direction: column; gap: 12px; }
-.wb-stage-group { display: flex; flex-direction: column; gap: 4px; }
 
 /* 部署产线画布（Railway 式 2D 自动化工厂 + 右侧固定实时控制台） */
 .df-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
@@ -254,25 +252,7 @@ a.card-title:hover { color: var(--accent); }
 @media (max-width: 1023px) {
   .wb-frame, .wb-shell.collapsed .wb-frame { grid-template-columns: minmax(0, 1fr); }
   .wb-rail, .wb-desktop-only, .wb-crumb { display: none; }
-  .wb-mobile-only { display: inline-flex; }
-}
-@media (max-width: 720px) {
-  .wb-tele, .wb-cmd-txt, .wb-update-txt { display: none; }
-}
-@media (max-width: 640px) {
-  .wb-refresh-txt { display: none; }
-}
-/* 手机宽度放不下一整行品牌名：收起它（总览仍在导航抽屉里），项目选择器吃剩余宽度 */
-@media (max-width: 480px) {
-  .wb-top .brand { display: none; }
-  .wb-top-left { flex: 1 1 0; }
-  .wb-top-left .ant-select { flex: 1 1 0; min-width: 80px; max-width: 168px; width: auto !important; }
-}
-@media (max-width: 600px) {
-  .wb-top { padding: 8px 10px; gap: 6px; }
-  .page { padding: 12px; }
-  .board { grid-auto-columns: 78%; scroll-snap-type: x proximity; }
-  .col { scroll-snap-align: start; }
+  .wb-drawer-toggle { display: inline-flex; }
 }
 
 /* 标签：默认只是安静的文字，有含义的才上色 */
@@ -289,8 +269,6 @@ a.card-title:hover { color: var(--accent); }
 .log { max-height: 360px; margin: 0; padding: 12px; overflow: auto; border-radius: 6px; background: var(--column); font: 12px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* 部署：服务清单与日志 */
-.narrow { display: none; }
-@media (max-width: 767px) { .narrow { display: block; } .services .ant-table-cell { vertical-align: top; } }
 .commits { margin: 6px 0 0; padding-left: 18px; max-height: 220px; overflow: auto; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
 .logs { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 @media (min-width: 900px) { .logs { grid-template-columns: 300px minmax(0, 1fr); } }

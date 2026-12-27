@@ -10,7 +10,7 @@ from collections import deque
 from functools import lru_cache
 from pathlib import Path
 
-APP_NAME, APP_VERSION = "Gatehelm", "1.3.0"
+APP_NAME, APP_VERSION = "Gatehelm", "1.4.0"
 REPO_SLUG = "chentaoyu/gatehelm"
 REPO_URL = "https://github.com/chentaoyu/gatehelm"
 WEBSITE_URL = "https://chentaoyu.github.io/gatehelm/"
@@ -31,9 +31,9 @@ def install_mode(root: Path | None = None) -> str:
 
 
 def default_home(pkg_root: Path) -> Path:
-    """没有设置 AP_HOME 时数据放在哪里：源码仓库里运行就用仓库目录，安装后用系统的应用数据目录。"""
+    """源码调试数据与仓库根目录的存量数据隔离，安装版用系统的应用数据目录。"""
     if is_source_checkout(pkg_root):
-        return pkg_root
+        return pkg_root / ".debug"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / APP_NAME
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "gatehelm"
@@ -44,7 +44,8 @@ ROOT = Path(os.environ.get("AP_HOME") or default_home(pkg_root))
 TOOLKITS = Path(os.environ.get("AP_TOOLKITS") or (pkg_root / "toolkits"))
 WEB = Path(os.environ.get("AP_WEB") or (pkg_root / "web" / "dist"))
 DATA, REPOS, PROJECTS = ROOT / "data", ROOT / "repos", ROOT / "projects"
-PORT = int(os.environ.get("AP_PORT", "7430"))
+# 旧命令只指定 AP_HOME，仍须连 7430。与桌面 App 的 Config::detect 一致。
+PORT = int(os.environ.get("AP_PORT") or (7431 if not os.environ.get("AP_HOME") and is_source_checkout() else 7430))
 URL = f"http://127.0.0.1:{PORT}"
 USES = {"pytest", "playwright", "hygiene"}
 DELIVERY_MODES = ("merge_only", "local_service", "docker_compose", "kubernetes", "package_release", "custom_command")

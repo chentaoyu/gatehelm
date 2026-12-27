@@ -5,7 +5,7 @@ import re
 from sqlalchemy import select
 from sqlalchemy.orm import Session, load_only
 
-from . import limits
+from . import limits, proofs
 from .config import Refused, digest
 from .core import CLOSED, LABEL, RANK, Actor, command, get, missing_for_ready, move, trusted_config
 from .db import (
@@ -133,7 +133,8 @@ def edit(s: Session, actor: Actor, t: Task, title, goal, non_goals, scope, accep
         if new_topic != t.topic or t.standalone != (not new_topic):
             changes.update(topic=new_topic, standalone=not new_topic)
     if preview:
-        return {"task": t.id, "preview": True, "digest": edit_digest(t), "changed": list(changes)}
+        return {"task": t.id, "preview": True, "digest": edit_digest(t), "changed": list(changes),
+                **proofs.hint(changes.get("scope", t.scope), changes.get("criteria", t.criteria))}
     if changes:
         for k, v in changes.items():
             setattr(t, k, v)
@@ -142,7 +143,7 @@ def edit(s: Session, actor: Actor, t: Task, title, goal, non_goals, scope, accep
     if changes or status != t.status:
         why = f"，调低风险等级依据：{reason}" if lowering else ""
         _move(s, t, status, actor, f"修改任务要求（{'、'.join(changes)}）{why}")
-    return {"task": t.id, "status": LABEL[t.status], "topic": t.topic, "missing": missing, "digest": edit_digest(t)}
+    return {"task": t.id, "status": LABEL[t.status], "topic": t.topic, "missing": missing, "digest": edit_digest(t), **proofs.hint(t.scope, t.criteria)}
 
 
 def _reason(reason: str) -> str:

@@ -1,4 +1,4 @@
-"""协作可靠：清单第 32 至 40、53 条。增减用例的规则见 docs/TESTING.md。"""
+"""协作可靠：清单第 32 至 40、53、60 条。增减用例的规则见 docs/TESTING.md。"""
 import json
 import os
 import shlex
@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import yaml
-from conftest import add, deliver, ended, finish, formal, git, reach, reviewer, settled, setup, topic, work, write
+from conftest import add, deliver, ended, finish, formal, git, one, reach, reviewer, settled, setup, topic, work, write
 
 from ap import clients, hygiene, onboarding
 from ap.config import Refused, checked_config
@@ -270,6 +270,121 @@ def test_inbox_lists_exactly_what_needs_attention(p, repo):
     assert settled(p, r) == "待批准" and "ap release" not in steps()
     p.do("deploy", release=r["release"])
     assert settled(p, r) == "已上线" and todo() == [] and tid not in steps()
+
+
+def test_reported_problem_is_solved_only_when_rechecked_after_going_live(p, repo):
+    setup(p, repo)
+    problem = "打开公司页，显示行情暂不可用"
+    steps = lambda: json.dumps(p.do("next_steps"), ensure_ascii=False)  # noqa: E731
+    rate = lambda: next((x for x in p.do("report", project="demo-app", since="0", full=False)["text"].splitlines() if "一次解决率" in x), "")  # noqa: E731
+    first = lambda t: p.do("topic_show", topic=t)["exit"][0]  # noqa: E731
+
+    def check(tid, passed=3, total=3, note="原页面刷新，逐次核对股价", go=p.do):
+        return go("topic_recheck", topic=tid, passed=passed, total=total, note=note)
+
+    def merge(tid, name):
+        one(p, tid, name)
+        p.do("topic_integrate", topic=tid)
+        reach(p, tid)
+        p.do("topic_merge", topic=tid)
+
+    def ship(env="prod"):
+        r = p.do("release", project="demo-app", env=env)
+        if settled(p, r) == "待批准":
+            p.do("deploy", release=r["release"])
+        assert settled(p, r) == "已上线"
+        return r["release"]
+
+    plain = topic(p, "普通需求", "--no-auto-deploy")
+    assert "没有登记原问题" in check(plain, go=p.no) and rate() == ""
+    tid = p.ap("topic", "add", "demo-app", "行情", "--goal", "g", "--problem", problem, "--exit", "补说明", "--no-auto-deploy")["topic"]
+    p.do("topic_edit", topic=tid, exit_criteria=["改过的说明"])  # 改普通达成条件不能顺手删掉原问题
+    assert (first(tid)["text"], first(tid)["met"]) == (problem, False) and len(p.do("topic_show", topic=tid)["exit"]) == 2
+
+    # 合入不等于上线，上线不等于解决
+    merge(tid, "a.txt")
+    assert "还没有上线" in check(tid, go=p.no) and "topic recheck" not in steps()
+    ship()
+    assert f"ap topic recheck {tid}" in steps() and problem in steps() and f"ap topic recheck {tid}" in json.dumps(p.do("resume", project="demo-app")["next"])
+    assert "ap topic recheck" in p.no("topic_exit_check", topic=tid, item=1)
+    assert "复验" in p.no("topic_edit", topic=tid, status="done")
+    p.do("claim_lease", "", "s1", project="demo-app")
+    assert "主控租约" in p.no("topic_recheck", "", "s2", topic=tid, passed=3, total=3, note="x")
+    p.do("release_lease", "", "s1", project="demo-app")
+    for bad in ({"passed": 2, "total": 2}, {"passed": 4}, {"passed": -1}, {"note": " "}):
+        check(tid, **bad, go=p.no)
+    assert f"待复验 {tid}" in rate() and not first(tid)["met"]
+
+    # 偶尔还会出现就是没解决：继续提醒修复，修好后要按新的发布重新复验
+    check(tid, passed=2)
+    assert "复验未通过" in steps() and f"--topic {tid}" in steps() and "复验" in p.no("topic_edit", topic=tid, status="done")
+    assert "0/1" in rate() and f"未解决 {tid}" in rate()
+    merge(tid, "b.txt")
+    ship()
+    assert f"ap topic recheck {tid}" in steps()
+    p.ap("topic", "recheck", tid, "--passed", "3", "--total", "3", "--note", "原页面刷新 3 次")
+    assert first(tid)["met"] and tid not in steps() and "0/1" in rate() and "未解决" not in rate()  # 修了两轮，不算一次解决
+    p.do("topic_edit", topic=tid, status="done")
+
+    # 一次解决的计入；之后用户又遇到，重新打开并从一次解决里去掉
+    other = p.do("topic_add", project="demo-app", name="新闻", goal="g", problem="新闻源超时", auto_deploy=False)["topic"]
+    merge(other, "c.txt")
+    last = ship()
+    check(other)
+    p.do("topic_edit", topic=other, status="done")
+    assert "1/2" in rate() and other not in steps()
+    check(other, passed=0)
+    assert p.do("topic_show", topic=other)["status"] == "active" and "0/2" in rate() and "复验未通过" in steps()
+    check(other)
+    assert first(other)["met"]
+    # 退回、重新发布或又加任务后，旧结论不再有效
+    p.do("rollback", release=last, reason="有问题")
+    p.until(lambda: p.do("release_status", release=last)["status"] == "已回退", 40)
+    assert not first(other)["met"] and "还没有上线" in check(other, go=p.no)
+    assert first(tid)["met"]
+    ship()
+    assert not first(other)["met"] and f"ap topic recheck {other}" in steps()
+    merge(tid, "d.txt")
+    assert not first(tid)["met"]
+
+    # 立项时已有同名主题，不能把原问题悄悄丢掉
+    assert plain in p.no("topic_add", project="demo-app", name="普通需求", goal="g", problem="换了个问题")
+    assert p.do("topic_add", project="demo-app", name="普通需求", goal="g")["topic"] == plain
+
+    # 指定了环境就只看那个环境：发到别处不算上线，别处再发布也不影响结论
+    setup(p, repo, extra={"local": {}, "eu": {"production": True}})
+    new = lambda name, **x: p.do("topic_add", project="demo-app", name=name, goal="g", problem=f"{name}打不开", auto_deploy=False, **x)["topic"]  # noqa: E731
+    near, home = new("预览", target_env="local"), new("国内", target_env="prod")
+    merge(near, "e.txt")
+    merge(home, "f.txt")
+    ship("eu")
+    assert all("还没有上线" in check(x, go=p.no) and f"recheck {x}" not in steps() for x in (near, home))
+    ship("local")
+    ship()
+    assert all(f"ap topic recheck {x}" in steps() and check(x) and first(x)["met"] for x in (near, home))
+    ship("eu")
+    assert first(near)["met"] and first(home)["met"]
+
+    # 没有生产环境的项目看默认环境；只合入不部署的项目合入后就能复验，以前发布过也一样
+    p.config("demo-app", environments={"local": yaml.safe_load((p.home / "projects/demo-app/project.yaml").read_text())["environments"]["local"]})
+    p.do("trust", project="demo-app", reason="可以")
+    small = new("本地")
+    merge(small, "g.txt")
+    assert "还没有上线" in check(small, go=p.no)
+    ship("local")
+    assert f"ap topic recheck {small}" in steps() and check(small) and first(small)["met"]
+    p.config("demo-app", environments={}, delivery_mode="merge_only")
+    p.do("trust", project="demo-app", reason="可以")
+    assert check(tid) and first(tid)["met"]
+    code = new("只合入")
+    one(p, code, "h.txt")
+    assert "还没有上线" in check(code, go=p.no)
+    p.do("topic_integrate", topic=code)
+    reach(p, code)
+    p.do("topic_merge", topic=code)
+    assert f"ap topic recheck {code}" in steps() and check(code) and first(code)["met"]
+    merge(code, "i.txt")
+    assert not first(code)["met"] and f"ap topic recheck {code}" in steps()  # 没有发布记录可比，只能靠任务清单看出又改过
 
 
 def test_usage_and_scores_are_measured_correctly(p, repo):

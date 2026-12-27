@@ -68,6 +68,13 @@ else:
     sys.exit("没有模拟的命令")
 store.write_text(json.dumps(rows))
 """
+# 归档末尾的补齐晚一点写出，相当于机器很忙，解包程序可能已经读完退出
+GIT = """#!/bin/bash
+[ "$1" = archive ] || exec {git} "$@"
+{git} "$@" > "{home}/tar" || exit
+[ -s "{home}/tar" ] || exit 0
+cat "{home}/tar" && sleep 0.3 && head -c 10240 /dev/zero
+"""
 
 
 @pytest.fixture
@@ -97,7 +104,9 @@ def desk(tmp_path):
     home.mkdir()
     (home / "bin").mkdir()
     (home / "bin/gh").write_text(GH.format(py=sys.executable, home=str(home)))
-    (home / "bin/gh").chmod(0o755)
+    (home / "bin/git").write_text(GIT.format(git=shutil.which("git"), home=home))
+    for x in ("gh", "git"):
+        (home / "bin" / x).chmod(0o755)
     (home / "releases.json").write_text(json.dumps([dict(tagName="v1.0.0", isDraft=False, isPrerelease=False, isLatest=True, databaseId=1, assets=[])]))
 
     def run(*args, ok=True):

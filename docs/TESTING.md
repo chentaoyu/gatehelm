@@ -1,7 +1,7 @@
 # 测试清单与准入规则
 
 主会话自主交付，平台核对任务、审查、测试和发布证据。看板只读。
-测试只保护这个承诺，不逐个验证函数，不为覆盖率写用例。文末清单共 53 条，保留原编号，参数组不单独计数。
+测试只保护这个承诺，不逐个验证函数，不为覆盖率写用例。文末清单共 57 条，保留原编号，参数组不单独计数。
 
 ## 准入规则
 
@@ -40,8 +40,8 @@
 | --- | --- |
 | 写代码时定位问题 | 只跑相关文件或单条用例 |
 | 提交后试跑 | `ap test 任务 --trial --wait` |
-| 正式测试、集成验证 | 全套。看板用例在桌面宽度的 Chromium 里跑 |
-| 发布前 | 全套，加上看板用例在 Chromium 和 WebKit 的三种宽度下各跑一遍：`pnpm --dir web run e2e:full` |
+| 正式测试、集成验证 | 全套。看板用例在 WebKit（App 同款内核）的默认窗口尺寸下跑 |
+| 发布前 | 全套，加上看板用例在 WebKit 的默认和最小窗口尺寸下各跑一遍：`pnpm --dir web run e2e:full` |
 
 实际跑哪些步骤由项目配置决定，试跑不算正式证据。全套由平台执行，下面的命令只用于定位问题：
 
@@ -101,6 +101,7 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 30 | 数据与隐私 | 写入客户端全局规则时只改指定客户端的受管区块，先备份，标记损坏时整批拒绝 | [test_data.py](../server/tests/test_data.py) |
 | 31 | 数据与隐私 | 仓库里没有私有域名、内网地址和本机路径 | [test_data.py](../server/tests/test_data.py) |
 | 54 | 发布 | 同步版本号时只改发布要提交的文件，缺一处就整体不改 | [test_data.py](../server/tests/test_data.py) |
+| 63 | 身份与隔离 | 源码默认用独立的调试数据和端口，与安装版互不影响，不覆盖全局命令；明确指定目录和端口时照办 | [test_data.py](../server/tests/test_data.py) |
 | 59 | 发布 | 公开发布只带已提交的文件，不带内部说明和私有内容；预演不写远端；短暂断网只重试当前步骤，中断后续发不重复、不混用两次构建的附件；撤下后恢复上一版 | [test_publish.py](../server/tests/test_publish.py) |
 | 32 | 协作 | 额度不足、模型停用时拒绝派工，高风险审查自动避开同一家模型 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 33 | 协作 | 任务书完整带上目标、范围和裁决，过长明确拒绝，不截断 | [test_coordination.py](../server/tests/test_coordination.py) |
@@ -108,6 +109,8 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 35 | 协作 | 配置改动后必须重新确认信任；错误配置和危险路径被拒 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 36 | 协作 | 导入常见类型的项目能得到可运行的配置，过程中不执行仓库代码 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 37 | 协作 | 关注清单列出失联、连续失败和未完成发布，解决后移除；主会话待办另列，包括待集成、待部署和计划下一步 | [test_coordination.py](../server/tests/test_coordination.py) |
+| 60 | 协作 | 用户报告的问题，上线后按原操作复验通过才算解决；复验失败会重新打开主题并计入一次解决率，新任务、退回使旧结论失效 | [test_coordination.py](../server/tests/test_coordination.py) |
+| 61 | 证据真实 | 标了界面、接口、数据的标准，缺当前提交的对应附件就不能交付、通过审查或关闭；提交变了旧附件作废，附件跟着标准走，文本密钥已遮盖 | [test_gates.py](../server/tests/test_gates.py) |
 | 38 | 协作 | 用量和绩效数字正确，读不到时说明原因 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 39 | 协作 | 文件超限和文档断链只拦新增，不拦历史 | [test_coordination.py](../server/tests/test_coordination.py) |
 | 40 | 协作 | 安装与更新失败时保留旧版本 | [test_coordination.py](../server/tests/test_coordination.py) |
@@ -115,7 +118,8 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 55 | 更新 | 安装版更新失败时程序和数据一起退回旧版，不用以前留下的副本；下载卡住会断开重试，一直卡住就放弃；成功后版本一致、数据不变 | [test_update.py](../server/tests/test_update.py) |
 | 56 | 更新 | 更新进程被强杀后，下次启动恢复旧版和数据 | [test_update.py](../server/tests/test_update.py) |
 | 57 | 更新 | 有工作在进行、源码运行、看板和 Worker 都不能更新；下载后再查一次；重复执行不会更新两次 | [test_update.py](../server/tests/test_update.py) |
-| 41 | 看板 | 每个页面在桌面和手机宽度都能打开、不溢出、深浅主题可读 | [board.e2e.ts](../web/tests/board.e2e.ts) |
+| 62 | 更新 | App 空闲时自己更新：流水线、集成、部署在跑就等，Worker 和其他主会话不用停，它们的命令在更新期间等待后成功；坏版本退回后不反复重试 | [test_update.py](../server/tests/test_update.py) |
+| 41 | 看板 | 每个页面在 App 默认和最小窗口都能打开、不溢出、深浅主题可读 | [board.e2e.ts](../web/tests/board.e2e.ts) |
 | 42 | 看板 | 证据不齐时如实列出缺项，齐了不再提示 | [gate.test.ts](../web/tests/gate.test.ts) |
 | 43 | 看板 | 看板只读，点遍所有按钮也不发写请求 | [board.e2e.ts](../web/tests/board.e2e.ts) |
 | 44 | 看板 | 发布详情如实显示迁移、缺少的条件和能否退回 | [board.e2e.ts](../web/tests/board.e2e.ts) |

@@ -188,7 +188,7 @@ function RefreshButton({ connected }: { connected: boolean }) {
   }
   return (
     <Button size="small" icon={<ReloadOutlined />} loading={refreshing} aria-label="刷新页面与数据" title="刷新最新状态（检测到新版本前端或按住 Shift 点击时整页重载）" onClick={onClick}>
-      <span className="wb-refresh-txt">刷新</span>
+      <span>刷新</span>
     </Button>
   )
 }
@@ -252,7 +252,7 @@ function UpdateModal() {
         {!isSource && <UpdateProgressView open={open} />}
         {checking ? <div className="muted">正在检查更新…</div>
           : problem ? <Alert type="warning" showIcon title={problem} />
-          : update?.hasUpdate ? <Alert type="info" showIcon title={`发现新版 ${update.latest ? vtag(update.latest) : ''}`} description={`当前版本 ${vtag(version)}${isSource ? '' : '。在会话里说更新，由主会话执行。'}`} />
+          : update?.hasUpdate ? <Alert type="info" showIcon title={`发现新版 ${update.latest ? vtag(update.latest) : ''}`} description={`当前版本 ${vtag(version)}${isSource ? '' : '。App 空闲时自动更新并重启。'}`} />
           : <Alert type="success" showIcon title={`当前已是最新版本 ${vtag(version)}`} />}
         {!checking && update?.notes && <pre className="log" tabIndex={0} aria-label="更新日志">{update.notes}</pre>}
       </div>
@@ -309,7 +309,7 @@ function Shell({ dark, toggle }: { dark: boolean; toggle: () => void }) {
     <div className={`wb-shell${collapsed ? ' collapsed' : ''}`}>
       <header className="wb-top">
         <div className="wb-top-left">
-          <Button className="wb-mobile-only" size="small" type="text" icon={<MenuOutlined />} aria-label="打开导航菜单" onClick={() => setNavOpen(true)} />
+          <Button className="wb-drawer-toggle" size="small" type="text" icon={<MenuOutlined />} aria-label="打开导航菜单" onClick={() => setNavOpen(true)} />
           <Button className="wb-desktop-only" size="small" type="text" icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />} aria-label={collapsed ? '展开侧栏' : '折叠侧栏'} onClick={() => setCollapsed((v) => !v)} />
           <Link to="/" className="brand">Gatehelm</Link>
           {!live && <Mark tone="neutral">原型 · 示例数据</Mark>}
@@ -319,7 +319,7 @@ function Shell({ dark, toggle }: { dark: boolean; toggle: () => void }) {
         </div>
         <div className="wb-top-right">
           <Button className="wb-cmd-btn" size="small" icon={<SearchOutlined />} aria-label="打开命令面板" onClick={() => setCmdOpen(true)}>
-            <span className="wb-cmd-txt">搜索 / 跳转</span><span className="wb-cmd-txt mono muted">⌘K</span>
+            <span>搜索 / 跳转</span><span className="mono muted">⌘K</span>
           </Button>
           <span className="wb-tele">
             <Link to="/workers" className="wb-tele-pill">
@@ -334,7 +334,7 @@ function Shell({ dark, toggle }: { dark: boolean; toggle: () => void }) {
           <Button size="small" type={count ? 'primary' : 'default'} onClick={() => setInboxOpen(true)}>最近进展与需要关注 {count}</Button>
           {newVersion && (
             <Button size="small" className="gh-update" icon={<ArrowUpOutlined />} aria-label={newVersion} title={newVersion} onClick={openUpdate}>
-              <span className="wb-update-txt">{newVersion}</span>
+              <span>{newVersion}</span>
             </Button>
           )}
           <RefreshButton connected={connected} />

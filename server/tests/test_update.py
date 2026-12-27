@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from contextlib import suppress
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from conftest import Platform, start
+from conftest import Platform, add, setup, start, write
 
 from ap.config import APP_VERSION as OLD
 
@@ -105,17 +106,18 @@ class Installed(Platform):
                         f'chmod +x "$AP_HOME/.venv/bin/ap"\n{boot}\n')
         main.chmod(0o755)
 
-    def publish(self, tmp, *, version=NEW, checksum="", **fault):
-        """发布标为 NEW 的安装包。version 是包里程序实际自报的版本。"""
+    def publish(self, tmp, *, version="", checksum="", tag=NEW, **fault):
+        """发布标为 tag 的安装包。version 是包里程序实际自报的版本。"""
+        tarball = TARBALL.replace(NEW, tag)
         shutil.rmtree(tmp, ignore_errors=True)
-        self.bundle(tmp / "Gatehelm.app", version, **fault)
-        for folder in (f"download/v{NEW}", "latest/download"):
+        self.bundle(tmp / "Gatehelm.app", version or tag, **fault)
+        for folder in (f"download/v{tag}", "latest/download"):
             (self.mirror / folder).mkdir(parents=True, exist_ok=True)
-            (self.mirror / folder / "latest.json").write_text(json.dumps({"version": NEW, "tag": f"v{NEW}", "arch": "universal", "assets": {"tarball": TARBALL}}))
-        package = self.mirror / f"download/v{NEW}" / TARBALL
+            (self.mirror / folder / "latest.json").write_text(json.dumps({"version": tag, "tag": f"v{tag}", "arch": "universal", "assets": {"tarball": tarball}}))
+        package = self.mirror / f"download/v{tag}" / tarball
         with tarfile.open(package, "w:gz") as t:
             t.add(tmp / "Gatehelm.app", arcname="Gatehelm.app")
-        (self.mirror / f"download/v{NEW}/SHA256SUMS.txt").write_text(f"{checksum or hashlib.sha256(package.read_bytes()).hexdigest()}  {TARBALL}\n")
+        (self.mirror / f"download/v{tag}/SHA256SUMS.txt").write_text(f"{checksum or hashlib.sha256(package.read_bytes()).hexdigest()}  {tarball}\n")
 
     def progress(self):
         with suppress(FileNotFoundError):
@@ -238,3 +240,48 @@ def test_update_waits_for_work_and_runs_once(old, repo, tmp_path):
     assert old.post("pause", project="demo-app").status_code == 409
     (old.data / "update-active").unlink()
     assert old.post("pause", project="demo-app").status_code == 200
+
+
+def test_app_updates_itself_when_idle_and_workers_carry_on(old, repo, tmp_path):
+    gate, go = tmp_path / "gate", tmp_path / "go"
+    setup(old, repo, verify=[{"name": "单测", "cmd": ["sh", "-c", f"while [ ! -e '{gate}' ]; do sleep 0.1; done"]}])
+    task = add(old, None, "a.txt")
+    d = old.launch(task)["dispatch"]
+    write(old, task, {"a.txt": "1\n"})
+    old.do("claim_lease", "", "other", project="demo-app")  # 别的主会话正在用
+    auto = lambda: old.run("update", "--auto")  # noqa: E731
+    old.publish(tmp_path / "new", tag=OLD)
+    assert auto()["status"] == "latest"
+
+    # 流水线在跑就等，不下载；空了再更新。手动更新仍然要求全部停下
+    old.publish(tmp_path / "new", version="98.0.0")
+    run = old.worker(d, "test", task, "--trial")["run"]
+    x = auto()
+    assert x["status"] == "waiting" and "流水线" in x["message"] and TARBALL not in old.got and not old.progress()
+    gate.touch()
+    old.until(lambda: old.do("run_status", run=run)["status"] == "通过", 20)
+    assert "运行中的Worker" in old.run("update", code=2)["error"]
+
+    # 坏版本退回后不再反复下载，出了更新的版本才再试
+    assert auto()["status"] == "running"
+    assert old.ended()["status"] == "failed" and old.version() == OLD
+    seen = old.got.count(TARBALL)
+    assert auto()["status"] == "skipped" and old.got.count(TARBALL) == seen and old.version() == OLD
+
+    # 停服期间 Worker 和主会话的命令等着，更新完接着成功
+    old.publish(tmp_path / "new", tag="99.0.1", boot=f"for i in $(seq 600); do [ ! -e '{go}' ] || break; sleep 0.1; done")
+    assert auto()["status"] == "running"
+    old.until(lambda: "正在初始化" in old.progress()["message"], 30)
+    script = old.data / "workers" / d / "ap"
+    calls = [subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=e) for c, e in (
+        ([script, "note", task, "更新时写的进展"], {"PATH": os.environ["PATH"]}), ([old.shim, "show", task], old.env))]
+    time.sleep(1.5)  # 证明没有立刻报错退出
+    assert [c.poll() for c in calls] == [None, None]
+    go.touch()
+    assert old.ended()["status"] == "success" and old.version() == "99.0.1"
+    for c in calls:
+        out = c.communicate(timeout=30)[0]
+        assert c.returncode == 0, out
+    assert "更新时写的进展" in json.dumps(old.do("history", task=task), ensure_ascii=False)
+    old.worker(d, "submit", task, "--summary", "s")
+    assert auto()["status"] == "latest"

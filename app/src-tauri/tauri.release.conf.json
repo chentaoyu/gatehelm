@@ -1,4 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Gatehelm",
+  "identifier": "io.github.chentaoyu.gatehelm",
   "bundle": { "resources": { "../dist-bundle/runtime/": "runtime/" } }
 }

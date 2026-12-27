@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod inbox;
+mod update;
 
 use inbox::{Item, List, Seen, board_url};
 use std::{
@@ -60,19 +61,17 @@ impl Config {
         Self::detect(resource_dir, |k| std::env::var(k).ok().filter(|v| !v.is_empty()), BUILT_ROOT)
     }
 
-    /// 有可用的仓库环境就按开发模式运行，否则按安装版运行。AP_ROOT 供测试使用。
+    /// 源码构建缺少虚拟环境时仍按开发模式运行，不能回落到安装版。AP_ROOT 供测试使用。
     fn detect(resource_dir: Option<PathBuf>, var: impl Fn(&str) -> Option<String>, built: Option<&str>) -> Self {
-        let base = format!("http://127.0.0.1:{}", var("AP_PORT").unwrap_or("7430".into()));
         let ap_home = var("AP_HOME").map(PathBuf::from);
-        let checkout = |p: &PathBuf| p.join("server/.venv/bin/ap").exists();
-        let root = var("AP_ROOT")
-            .map(PathBuf::from)
-            .or_else(|| built.map(PathBuf::from).filter(checkout))
-            .or_else(|| ap_home.clone().filter(checkout));
+        let root = var("AP_ROOT").map(PathBuf::from).or_else(|| built.map(PathBuf::from));
+        // 旧命令只指定 AP_HOME，仍须连 7430。与 ap.config 一致。
+        let default_port = if root.is_some() && ap_home.is_none() { "7431" } else { "7430" };
+        let base = format!("http://127.0.0.1:{}", var("AP_PORT").unwrap_or_else(|| default_port.into()));
         if let Some(root) = root {
             let root = root.canonicalize().unwrap_or(root);
             let ap = root.join("server/.venv/bin/ap");
-            return Config { home: ap_home.unwrap_or(root), ap, base, bundle: None };
+            return Config { home: ap_home.unwrap_or_else(|| root.join(".debug")), ap, base, bundle: None };
         }
         let user = PathBuf::from(var("HOME").unwrap_or_default());
         let home = ap_home.unwrap_or_else(|| user.join("Library/Application Support/Gatehelm"));
@@ -226,6 +225,7 @@ impl Config {
         }
         script += r#"if [ -x "$AP_HOME/data/update-active" ]; then
   case "$1" in update|up|serve) exec "$AP_HOME/data/update-active" "$@" ;; esac
+  "$AP_HOME/data/update-active" wait || [ ! -e "$AP_HOME/data/update-active" ] || exit 2
 fi
 "#;
         script += &format!("export PATH=\"$PATH:\"{}\nexec {} \"$@\"\n", quote(&self.home.join("bin")), quote(&self.ap));
@@ -340,8 +340,10 @@ fn menu(app: &AppHandle, items: &[Item]) -> tauri::Result<Menu<tauri::Wry>> {
         m.append(&MenuItem::with_id(app, "open", format!("还有 {} 项…", items.len() - 8), true, None::<&str>)?)?;
     }
     m.append(&PredefinedMenuItem::separator(app)?)?;
-    let on = app.autolaunch().is_enabled().unwrap_or(false);
-    m.append(&CheckMenuItem::with_id(app, "autostart", "开机时启动", true, on, None::<&str>)?)?;
+    if app.state::<Config>().bundle.is_some() {
+        let on = app.autolaunch().is_enabled().unwrap_or(false);
+        m.append(&CheckMenuItem::with_id(app, "autostart", "开机时启动", true, on, None::<&str>)?)?;
+    }
     m.append(&MenuItem::with_id(app, "website", "访问官网", true, None::<&str>)?)?;
     m.append(&MenuItem::with_id(app, "quit", "退出（后台服务继续运行）", true, None::<&str>)?)?;
     Ok(m)
@@ -366,7 +368,7 @@ fn on_menu(app: &AppHandle, id: &str) {
                 eprintln!("打开官网失败：{e}");
             }
         }
-        "autostart" => {
+        "autostart" if app.state::<Config>().bundle.is_some() => {
             let auto = app.autolaunch();
             let done = if auto.is_enabled().unwrap_or(false) { auto.disable() } else { auto.enable() };
             if let Err(e) = done {
@@ -399,15 +401,18 @@ fn watch(app: AppHandle) {
     if let (Some(w), Ok(url)) = (app.get_webview_window("main"), cfg.base.parse()) {
         let _ = w.navigate(url);
     }
+    if cfg.bundle.is_some() {
+        let handle = app.clone();
+        thread::spawn(move || update::schedule(handle));
+    }
+    let mut updates = update::Watch::new(&cfg);
     let (mut seen, mut last, mut missed) = (Seen::default(), None, 0);
     let mut updating = false;
     loop {
-        if cfg.bundle.is_some() && cfg.home.join("data/update-active").exists() {
+        if updates.paused(&app, &cfg) {
             updating = true;
-            if cfg.wait_update().is_err() {
-                thread::sleep(Duration::from_secs(2));
-                continue;
-            }
+            thread::sleep(Duration::from_secs(2));
+            continue;
         }
         match cfg.inbox() {
             Some(items) => {
@@ -448,8 +453,15 @@ fn main() {
     if std::env::args().any(|a| a == "--bootstrap") {
         std::process::exit(bootstrap_cli());
     }
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, None)))
+    let hidden = std::env::args().any(|a| a == "--hidden");
+    let focus = !hidden && !std::env::args().any(|a| a == "--background");
+    let restarting = std::env::args().any(|a| a == "--update-restart");
+    let single_instance = || tauri_plugin_single_instance::init(|app, _, _| show(app, None));
+    let mut builder = tauri::Builder::default().activate_ignoring_other_apps(focus);
+    if !restarting {
+        builder = builder.plugin(single_instance());
+    }
+    let app = builder
         .plugin(tauri_plugin_autostart::Builder::new().args(["--hidden"]).build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -463,15 +475,16 @@ fn main() {
                 let _ = w.hide();
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             app.manage(Config::load(std::env::current_exe().ok().and_then(|p| resources(&p))));
             let base = app.state::<Config>().base.clone();
             let (inside, handle, outer) = (format!("{base}/"), app.handle().clone(), app.handle().clone());
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("Gatehelm")
+                .title(&app.package_info().name)
                 .inner_size(1360.0, 880.0)
-                .min_inner_size(390.0, 560.0)
-                .visible(!std::env::args().any(|a| a == "--hidden"))
+                .min_inner_size(768.0, 560.0)
+                .visible(!hidden)
+                .focused(focus)
                 .on_navigation(move |url| {
                     let ok = url.as_str().starts_with(&inside) || url.scheme() == "tauri";
                     if !ok {
@@ -489,10 +502,14 @@ fn main() {
                 .build()?;
             TrayIconBuilder::with_id("main")
                 .icon_templated(Image::from_bytes(include_bytes!("../icons/tray.png"))?)
-                .tooltip("Gatehelm")
+                .tooltip(&app.package_info().name)
                 .menu(&menu(app.handle(), &[])?)
                 .show_menu_on_left_click(true)
                 .build(app)?;
+            if restarting {
+                update::take_over()?;
+                app.handle().plugin(single_instance())?;
+            }
             let handle = app.handle().clone();
             thread::spawn(move || watch(handle));
             Ok(())

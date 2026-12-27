@@ -1,5 +1,6 @@
 repos/
 data/
+/.debug/
 .env
 .env.*
 __pycache__/

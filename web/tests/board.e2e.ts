@@ -32,7 +32,7 @@ const PAGES = [
 ] as const
 const DETAIL = /^\/(release|service)\//
 
-test('每个页面在桌面和手机宽度都能打开、不溢出、深浅主题可读', only, async ({ page }) => {
+test('每个页面在默认和最小窗口都能打开、不溢出、深浅主题可读', only, async ({ page }) => {
   test.setTimeout(90_000)
   const wrong: unknown[] = []
   // 以后新增页面没有加进 PAGES 时，这里会失败
@@ -40,7 +40,7 @@ test('每个页面在桌面和手机宽度都能打开、不溢出、深浅主�
   expect(routes.length).toBeGreaterThan(10)
   expect(routes.filter((r) => !PAGES.some(([path]) => new RegExp(`^${r.replace(/\$\w+/g, '[^/]+')}$`).test(path)))).toEqual([])
   const visit = async (pages: readonly (readonly [string, string])[]) => {
-    for (const [width, height] of [[1440, 900], [390, 844]]) for (const scheme of ['light', 'dark'] as const) {
+    for (const [width, height] of [[1360, 880], [768, 560]]) for (const scheme of ['light', 'dark'] as const) {
       await page.setViewportSize({ width, height })
       await page.emulateMedia({ colorScheme: scheme })
       await page.goto('about:blank') // 主题只在打开时读一次

@@ -361,7 +361,10 @@ if [ "$state" = draft ]; then check_assets draft; fi
 echo "克隆公开仓库，导出已提交文件"
 git clone --quiet --no-checkout -- "$remote" "$work/public"
 tree="$(git rev-parse "$source_commit^{tree}")"
-git archive --format=tar "$tree" | tar -xf - -C "$work/public"
+# tar 读到结束标记就可能退出，先写完归档，避免 git 写末尾填充时收到 SIGPIPE。
+git archive --format=tar "$tree" > "$work/source.tar"
+tar -xf "$work/source.tar" -C "$work/public"
+rm "$work/source.tar"
 cd "$work/public"
 branch="$(git symbolic-ref HEAD)"
 parent="$(git rev-parse --verify HEAD)"

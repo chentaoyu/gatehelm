@@ -1,6 +1,6 @@
 import { Background, BackgroundVariant, Controls, Handle, MarkerType, Position, ReactFlow, type Edge, type Node, type NodeProps } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import type { PipelineNodeSpec, TopicPipelineGraph } from '../pipeline-graph'
 import type { Milestone } from '../model'
 
@@ -11,10 +11,6 @@ const STAGE_HEADERS = [
   { num: 4, title: '4. 构建与闸门', en: 'Gate' },
   { num: 5, title: '5. 生产与自愈', en: 'Prod' },
 ] as const
-
-const STATE_WORD: Record<PipelineNodeSpec['state'], string> = {
-  ok: '已通过', run: '进行中', warn: '待确认', bad: '异常', wait: '等待前置', undo: '自愈支路',
-}
 
 type StageFlowNode = Node<{ spec: PipelineNodeSpec; selected: boolean; onPick: (s: PipelineNodeSpec) => void }, 'stage'>
 
@@ -44,7 +40,7 @@ const FIT = { padding: 0.12 }
 /** 三阶段内容少，限制放大倍数 */
 const FIT_SHORT = { padding: 0.12, maxZoom: 1.1 }
 
-/** Topic 交付画布（五阶段，纯代码合并交付为三阶段）：宽屏渲染 @xyflow/react 交互式 DAG，窄屏（< 768px）自动降级为纵向阶段卡确保 390px 零溢出 */
+/** Topic 交付画布（五阶段，纯代码合并交付为三阶段） */
 export function TopicPipelineCanvas({
   topic, graph, selectedNodeId, onSelect,
 }: {
@@ -53,14 +49,6 @@ export function TopicPipelineCanvas({
   selectedNodeId?: string
   onSelect: (spec: PipelineNodeSpec) => void
 }) {
-  const [desktop, setDesktop] = useState(() => matchMedia('(min-width: 768px)').matches)
-  useEffect(() => {
-    const mq = matchMedia('(min-width: 768px)')
-    const on = () => setDesktop(mq.matches)
-    mq.addEventListener('change', on)
-    return () => mq.removeEventListener('change', on)
-  }, [])
-
   const short = graph.stageCount === 3
   const headers = short ? [STAGE_HEADERS[0], STAGE_HEADERS[1], { num: 3, title: '3. 集成合入交付', en: 'Merge' }] : STAGE_HEADERS
   const fit = short ? FIT_SHORT : FIT
@@ -85,34 +73,6 @@ export function TopicPipelineCanvas({
       markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 14, height: 14 },
     }
   }), [graph.edges, graph.nodes])
-
-  if (!desktop) {
-    return (
-      <div className="wb-stage-mobile" aria-label={`${topic.id} ${short ? '三' : '五'}阶段交付流`}>
-        {headers.map((st) => {
-          const items = graph.nodes.filter((n) => n.stage === st.num)
-          if (!items.length) return null
-          return (
-            <div key={st.num} className="wb-stage-group">
-              <div className="wb-subhead">{st.title}</div>
-              <ul className="wb-task-rows">
-                {items.map((spec) => (
-                  <li key={spec.id} className={selectedNodeId === spec.id ? 'on' : ''}>
-                    <button type="button" className="wb-task-btn" onClick={() => onSelect(spec)}>
-                      <span className={`rf-dot st-${spec.state}`} aria-hidden="true" />
-                      <span className="mono">{spec.tag}</span>
-                      <span className="wb-task-title">{spec.title}</span>
-                      <span className="muted" style={{ fontSize: 11 }}>{STATE_WORD[spec.state]}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )
-        })}
-      </div>
-    )
-  }
 
   return (
     <div className="rf-wrap" aria-label={`${topic.id} 交付流水线画布`}>

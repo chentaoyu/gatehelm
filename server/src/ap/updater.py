@@ -51,7 +51,47 @@ def frozen(data: Path) -> bool:
     return (data / "update-active").exists() and _read(data).get("frozen", False)
 
 
-def ready(session: str) -> dict:
+class Busy(RuntimeError):
+    """工作尚未结束，稍后可重试同一个版本。"""
+
+
+FROZEN_ERROR = "更新中，暂不接受新操作"
+
+
+def wait_unfrozen(data: Path) -> bool:
+    """由独立入口和已启动的 CLI 共用。下载时仍可执行命令。"""
+    deadline = time.monotonic() + 900
+    waited = False
+    while (data / "update-active").exists():
+        state = _read(data)
+        if state.get("status") == "manual":
+            raise RuntimeError("更新需要手工恢复，请运行 ap update --status")
+        if not state.get("frozen"):
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("等待更新超时，请运行 ap update --status")
+        waited = True
+        time.sleep(0.25)
+    return waited
+
+
+def wait_for_retry(data: Path, started: int) -> bool:
+    from .config import Refused, install_mode
+    if install_mode() != "installed":
+        return False
+    try:
+        if wait_unfrozen(data):
+            return True
+        # 在收到拒绝和读取标记之间也可能恰好解冻。
+        with contextlib.suppress(FileNotFoundError):
+            if (data / "update.json").stat().st_mtime_ns >= started:
+                return _read(data).get("status") in ("success", "failed", "waiting")
+        return False
+    except RuntimeError as e:
+        raise Refused(str(e)) from e
+
+
+def ready(session: str, auto: bool = False) -> dict:
     """由当前服务检查全平台，不能只检查发起会话所在的项目。"""
     from sqlalchemy import and_, or_, select
 
@@ -60,16 +100,18 @@ def ready(session: str) -> dict:
     if install_mode() != "installed":
         raise Refused("源码运行时不支持安装版更新")
     with read() as s:
-        for label, query in (
-            ("Worker", select(Dispatch.task).where(Dispatch.state == "running")),
+        checks = [
             ("部署", select(Release.project).where(Release.status.in_(("准备中", "部署中", "退回中")))),
             ("流水线", select(Run.project).where(Run.status == "运行中")),
             ("集成", select(Integration.project).where(or_(
                 Integration.status.in_(("合并中", "验证中")),
                 and_(Integration.status == "待合入", Integration.merged_by.is_not(None), Integration.merged_at.is_(None)),
             ))),
-            ("其他主会话", select(Lease.project).where(Lease.expires_at > now(), Lease.session_id != session)),
-        ):
+        ]
+        if not auto:
+            checks.insert(0, ("Worker", select(Dispatch.task).where(Dispatch.state == "running")))
+            checks.append(("其他主会话", select(Lease.project).where(Lease.expires_at > now(), Lease.session_id != session)))
+        for label, query in checks:
             if key := s.scalar(query.limit(1)):
                 raise Refused(f"{key} 有运行中的{label}，请等工作结束后再更新")
     return {"home": str(DATA.parent), "version": APP_VERSION, "pid": os.getpid()}
@@ -100,8 +142,8 @@ def service_guard(data: Path):
     return file
 
 
-def update(status: bool = False, check: bool = False):
-    """更新 macOS 安装版。--check 只查新版，--status 查看进度和上次结果。"""
+def update(status: bool = False, check: bool = False, auto: bool = False):
+    """更新 macOS 安装版。--auto 供 App 空闲时自动更新，--check 只查新版，--status 查看进度和上次结果。"""
     from . import clients
     from .cli import _session_id, out
     from .config import APP_VERSION, DATA, PORT, Refused, install_mode, pkg_root
@@ -111,6 +153,8 @@ def update(status: bool = False, check: bool = False):
         raise Refused("源码运行时不支持更新，请在源码仓库管理版本")
     if sys.platform != "darwin":
         raise Refused("仅 macOS 安装版支持更新")
+    if auto and (check or status):
+        raise Refused("--auto 不能与 --check 或 --status 同时使用")
     if check and status:
         raise Refused("--check 和 --status 不能同时使用")
     if status:
@@ -120,7 +164,11 @@ def update(status: bool = False, check: bool = False):
         return
     latest = clients.check_latest_version(force=True)
     if latest["error"]:
+        if auto:
+            out({"status": "unavailable", "message": latest["error"]})
         raise Refused(latest["error"])
+    if auto and not latest["hasUpdate"]:
+        out({"status": "latest", "current": APP_VERSION})
     if check or not latest["hasUpdate"]:
         out({k: latest[k] for k in ("current", "latest", "hasUpdate")} |
             {"message": "发现新版" if latest["hasUpdate"] else "当前已是最新版本"})
@@ -129,17 +177,26 @@ def update(status: bool = False, check: bool = False):
         raise Refused("找不到当前安装的 Gatehelm.app")
     if os.environ.get("GATEHELM_APP_DIR") and Path(os.environ["GATEHELM_APP_DIR"]).resolve() != app.parent:
         raise Refused("安装目录与当前运行的 App 不一致")
+    result = None
     try:
         with (DATA / "update.lock").open("a") as lock:
             if _lock(lock) and not (DATA / "update-active").exists():
-                state = dict(current=APP_VERSION, target=latest["latest"], port=PORT, session=_session_id()[:80],
-                             app=str(app), inode=app.stat().st_ino, status="running", message="正在准备更新")
-                job = Job(DATA, state, lock.fileno())
-                job.check()
-                job.launch(pkg_root / "scripts/install.sh")
+                previous = _read(DATA) if auto else {}
+                if previous.get("status") == "failed" and clients.semver(previous["target"]) >= clients.semver(latest["latest"]):
+                    result = {"status": "skipped", "target": previous["target"], "message": "上次更新失败，等待更新的版本"}
+                else:
+                    state = dict(auto=auto, current=APP_VERSION, target=latest["latest"], port=PORT, session=_session_id()[:80],
+                                 app=str(app), inode=app.stat().st_ino, status="running", message="正在准备更新")
+                    job = Job(DATA, state, lock.fileno())
+                    job.check()
+                    job.launch(pkg_root / "scripts/install.sh")
+            elif auto and not (DATA / "update-active").exists():
+                result = {"status": "waiting", "message": "其他更新正在准备中"}
+    except Busy as e:
+        out({"status": "waiting", "message": str(e)})
     except (OSError, RuntimeError, ValueError, http.client.HTTPException) as e:
         raise Refused(f"更新未开始：{e}", next="确认已安装完整版、服务已启动且目录可写") from e
-    out(_progress(DATA))
+    out(result or _progress(DATA))
 
 
 def _progress(data: Path) -> dict:
@@ -179,11 +236,16 @@ class Job:
         conn = http.client.HTTPConnection("127.0.0.1", self.state["port"], timeout=2)
         try:
             headers = {}
+            auto_check = path == "update-ready" and self.state.get("auto")
             if path == "update-ready":
                 headers = {"Authorization": "Bearer " + (self.data / "token").read_text(), "X-AP-Session": quote(self.state["session"])}
+                if auto_check:
+                    path += "?auto=true"
             conn.request("GET", f"/api/{path}", headers=headers)
             response = conn.getresponse()
             body = json.loads(response.read())
+            if auto_check and response.status == 409 and body.get("busy"):
+                raise Busy(body["error"])
             if response.status != 200 or body.get("home") != str(self.home):
                 raise RuntimeError(body.get("error") or "端口被其他服务占用")
             return body
@@ -389,6 +451,9 @@ class Job:
             self.save("正在检查数据库结构", revision=revision, before=sorted(self.backups()))
             self.start(self.state["target"])
             self.finish(f"已更新到 v{self.state['target']}", "success")
+        except Busy as e:
+            # 只可能在停服前发生。旧服务仍在工作，解除冻结后下次继续。
+            self.finish(str(e), "waiting")
         except Exception as e:
             self.recover(f"更新失败：{e}")
 
@@ -432,7 +497,13 @@ if __name__ == "__main__":
         sys.exit(0)
     if action == "update" and "--status" in sys.argv:
         action = "status"
-    if action == "run":
+    if action == "wait":
+        try:
+            wait_unfrozen(data)
+        except RuntimeError as e:
+            print(json.dumps({"error": str(e)}, ensure_ascii=False))
+            sys.exit(2)
+    elif action == "run":
         Job(data, _read(data), int(sys.argv[2])).run()
     elif action == "swap":
         _swap(Path(sys.argv[2]), Path(sys.argv[3]))

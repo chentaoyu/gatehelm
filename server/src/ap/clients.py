@@ -10,7 +10,18 @@ from pathlib import Path
 
 import httpx
 
-from .config import APP_VERSION, LATEST_JSON_URL, REPO_URL, ROOT, TOOLKITS, WEB, WEBSITE_URL, Refused, install_mode
+from .config import (
+    APP_VERSION,
+    LATEST_JSON_URL,
+    PORT,
+    REPO_URL,
+    ROOT,
+    TOOLKITS,
+    WEB,
+    WEBSITE_URL,
+    Refused,
+    install_mode,
+)
 from .core import Actor, command, require_manager
 
 BEGIN_MARK = "<!-- gatehelm:begin -->"
@@ -25,9 +36,12 @@ RULES = f"""{BEGIN_MARK}
 
 已导入的项目由主会话通过 `ap` 自主推进，在会话里汇报，看板只读。遵守项目的 AGENTS.md 或 CLAUDE.md。
 
+- 本机常驻安装版，全局 `ap` 指向安装版，找不到时检查或重装安装版。源码的 `server/.venv/bin/ap` 默认连接调试实例，不能管理真实项目。Gatehelm 合入后须发布安装包，等本机 App 自动更新并重启才生效。
 - 派工、确认配置信任、合入和部署由主会话按证据自行决定并记录依据，无需用户确认。旧文档要求用户在平台上授权或点按钮的说法不再适用，项目的业务、数据和安全约束仍然有效。
 - Worker 只用任务书里的专用命令，在指定目录和范围内交付或审查，不增加用例。
 - 主会话先运行 `ap resume 项目 --claim`，复述目标和边界，先查主题再拆单。用 `ap checkpoint 项目 --doing 进度 --next 下一步` 存盘。用户说“停”就用 `ap pause 项目`，继续时再运行一次。
+- 立项时给需要看结果的验收标准标上 `[界面]`、`[接口]` 或 `[数据]`，新页面先由主会话出设计稿。主会话可查看验收附件，在汇报里展示关键截图和返回结果，其他截图、录像和完整日志仍不读。
+- 用户报告的问题，立项时用 `--problem` 写明在哪里、怎么操作、看到什么。上线后在原页面或接口按原操作复验至少 3 次，用 `ap topic recheck` 如实登记，全部通过才算解决。手动重试成功不能代替首次成功。
 - 除用户本轮明确要求外，主会话不改业务或平台代码。只有主会话能设计和写入新增用例，交付附清单，另一家模型逐条审查。
 - 依赖完成且范围无冲突后用 `ap dispatch 任务 --auto` 派工，派出后结束本轮等唤醒，不轮询。实现与审查分开，用 `ap dispatch 任务 --review --auto` 派另一家模型。实质修订要求后旧审查和测试作废。确认信任、跳过集成验证、调低风险、跳过额度检查和回答 Worker 都须记录原因。
 - 审查通过后优先用 `ap finish 任务 --risk-left 剩余风险` 正式测试、验收、关闭、集成并合入。测试证明不了的逐条加 `--note 序号=依据`。补缺后重试，仍可分步执行。只经平台部署，未验证提交不能上生产。
@@ -231,20 +245,34 @@ def shim_status(bin_dir: Path | None = None) -> dict:
             "pathHint": "" if ok else f"把这一行加到 ~/.zshrc 或 ~/.bashrc，再重新打开终端：export PATH={shlex.quote(str(folder))}:\"$PATH\""}
 
 
+# 更新期间可能没有虚拟环境，先用数据目录里的独立解释器入口等待。入口恰好已清理时直接放行。
+UPDATE_GUARD = '''if [ -x "$AP_HOME/data/update-active" ]; then
+  case "$1" in update|up|serve) exec "$AP_HOME/data/update-active" "$@" ;; esac
+  "$AP_HOME/data/update-active" wait || [ ! -e "$AP_HOME/data/update-active" ] || exit 2
+fi
+'''
+
+
 def install_cli_shim(bin_dir: Path | None = None) -> dict:
     """安装全局命令 ap 和 gatehelm，指向当前运行的这一份。已设置的环境变量优先。"""
+    source = install_mode() == "source"
+    if source and bin_dir is None:
+        raise Refused("源码仅供调试，不能覆盖安装版的全局命令", next="请用 --bin-dir 指定独立的调试目录")
     folder = bin_dir or Path.home() / ".local" / "bin"
     if taken := [str(folder / x) for x in SHIMS if os.path.lexists(folder / x) and not _ours(folder / x)]:
         raise Refused("已有同名命令，不是由 Gatehelm 安装的，没有覆盖", taken, "确认不再需要后移走这些文件，再重试")
     lines = ["#!/bin/sh", SHIM_MARK]
+    if source:
+        # 下方会补 AP_HOME，须同时保留调试端口。调用者另给目录时由配置重新决定端口。
+        lines.append(f'[ -n "${{AP_HOME:-}}" ] || export AP_PORT="${{AP_PORT:-{PORT}}}"')
     for key, value in (("AP_HOME", ROOT), ("AP_WEB", WEB), ("AP_TOOLKITS", TOOLKITS)):
         lines.append(f'[ -n "${{{key}:-}}" ] || {key}={shlex.quote(str(Path(value).absolute()))}')
     # 字节码缓存放到数据目录，避免往已签名的 App 包里写文件
     lines.append('[ -n "${PYTHONPYCACHEPREFIX:-}" ] || PYTHONPYCACHEPREFIX="$AP_HOME/pycache"')
     # -P：不从当前目录导入模块，避免在项目里运行时加载到项目自己的同名文件
     lines.append("export AP_HOME AP_WEB AP_TOOLKITS PYTHONPYCACHEPREFIX")
-    if install_mode() == "installed":
-        lines.append('if [ -x "$AP_HOME/data/update-active" ]; then case "$1" in update|up|serve) exec "$AP_HOME/data/update-active" "$@" ;; esac; fi')
+    if not source:
+        lines.append(UPDATE_GUARD)
     lines += [f'exec {shlex.quote(sys.executable)} -P -m ap "$@"', ""]
     try:
         folder.mkdir(parents=True, exist_ok=True)

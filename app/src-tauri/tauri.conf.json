@@ -1,9 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Gatehelm",
+  "productName": "Gatehelm Dev",
   "mainBinaryName": "gatehelm",
-  "version": "1.3.0",
-  "identifier": "io.github.chentaoyu.gatehelm",
+  "version": "1.4.0",
+  "identifier": "io.github.chentaoyu.gatehelm.dev",
   "build": { "frontendDist": "../ui" },
   "app": {
     "withGlobalTauri": true,

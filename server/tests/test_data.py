@@ -1,4 +1,4 @@
-"""数据安全：清单第 28 至 31、54 条。增减用例的规则见 docs/TESTING.md。"""
+"""数据安全：清单第 28 至 31、54、63 条。增减用例的规则见 docs/TESTING.md。"""
 import json
 import os
 import re
@@ -224,3 +224,48 @@ def test_version_sync_covers_exactly_the_released_files(tmp_path):
     before = snap()
     got = sync("v98.7.7")
     assert got.returncode != 0 and "README.md" in got.stderr and snap() == before  # 缺一处就整体不改
+
+
+def test_source_runs_apart_from_the_installed_app(tmp_path):
+    repo, user = Path(__file__).resolve().parents[2], tmp_path / "user"
+    source, installed = tmp_path / "source", tmp_path / "Gatehelm.app/runtime"
+    for root in (source, installed):
+        shutil.copytree(repo / "server/src", root / "server/src", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(repo / "server/pyproject.toml", root / "server")
+    (source / "web/src").mkdir(parents=True)
+    (installed / "VERSION").write_text("1.0.0\n")
+    mine = user / ".local/bin/ap"
+    mine.parent.mkdir(parents=True)
+    mine.write_text("#!/bin/sh\n# gatehelm-shim\n安装版的命令\n")
+
+    def python(root, *a, **env):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("AP_")}
+        return subprocess.run([sys.executable, "-P", *a], capture_output=True, text=True, cwd=tmp_path,
+                              env=clean | {"HOME": str(user), "PYTHONPATH": str(root / "server/src"), "PYTHONDONTWRITEBYTECODE": "1"} | env)
+
+    def where(root, **env):
+        r = python(root, "-c", "from ap.config import DATA, PORT, PROJECTS; print(DATA, PROJECTS, PORT, sep='\\n')", **env)
+        assert r.returncode == 0, r.stderr
+        data, projects, port = r.stdout.splitlines()
+        return Path(data), Path(projects), int(port)
+
+    home = user / "Library/Application Support/Gatehelm"
+    if sys.platform == "darwin":
+        assert where(installed) == (home / "data", home / "projects", 7430)
+    data, projects, port = where(source)
+    assert port != 7430 and source in data.parents and data != source / "data" and projects != source / "projects"  # 不碰切换前留在仓库里的数据
+    # 明确指定时照办。只给目录就沿用原来的端口，切换前的全局命令只写了目录
+    assert where(source, AP_HOME=str(source)) == (source / "data", source / "projects", 7430)
+    assert where(source, AP_PORT="20001") == (data, projects, 20001)
+
+    # 调试数据不会让仓库变脏
+    shutil.copy(repo / ".gitignore", source)
+    for d in (data, projects):
+        d.mkdir(parents=True)
+        (d / "x").touch()
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    status = subprocess.run(["git", "-C", str(source), "status", "--porcelain", "-uall"], capture_output=True, text=True, check=True).stdout
+    assert str(data.relative_to(source)).split("/")[0] not in status
+
+    r = python(source, "-m", "ap", "install-cli")
+    assert r.returncode == 2 and "源码" in r.stdout and "安装版的命令" in mine.read_text() and [x.name for x in mine.parent.iterdir()] == ["ap"]

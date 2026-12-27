@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import and_, func, or_, select
 
-from . import coordinator_usage, lease, scorecard, timing
+from . import coordinator_usage, lease, proofs, recheck, scorecard, timing
 from .config import Refused
 from .core import CLOSED, LABEL, Actor, command, get, require_manager
 from .db import Checkpoint, Decision, Dispatch, Event, Integration, Project, Release, Run, Task, now, tx
@@ -185,7 +185,8 @@ def _classify(s, e, task, data):
                                               question=f"Q-{q.n}", prompt=q.question, answer=q.answer, reason=reason))
                 return
     if task and text.startswith("验收通过，任务已关闭"):
-        data["delivered"].append(_row(e, f"已关闭 {task.title}", topic=task.topic))
+        counts = Counter(r["kind"] for r in proofs.rows(task))
+        data["delivered"].append(_row(e, f"已关闭 {task.title}", topic=task.topic, **({"proofs": dict(counts)} if counts else {})))
         data["risks"].append(_row(e, task.risk_left or "没有数据，关闭记录未填剩余风险"))
     elif text.startswith(("审查要求返修：", "退回返修：")):
         data["metrics"]["rework"].append(_row(e, text))
@@ -280,6 +281,8 @@ def _flow(data):
         usage += f"（{c['reason']}）"
     ref = f"E-{data['firstEvent']} 至 E-{data['lastEvent']}"
     yield f"{ref} 首次审查通过率 {result}，返工 {m['reworkCount']} 次。任务累计用时 {duration or '0 秒'}"
+    if stats := m.get("firstResolution"):
+        yield f"{ref} {recheck.line(stats)}"
     yield f"{ref} 主会话净用量 {usage}"
     for r in reversed(m["rework"]):
         yield _line(r)
@@ -335,6 +338,9 @@ def _deliveries(rows):
                 ref += " " + "、".join(r["tasks"])
             parts.append(f"{ref} 已合入")
         yield " ".join(parts)
+        for row in batch:
+            if counts := row.get("proofs"):
+                yield f"附件 {row['task']} " + "、".join(f"{k} {counts[k]}" for k in proofs.REQUIREMENTS if k in counts)
 
 
 def _release_failure(row):
@@ -494,7 +500,14 @@ def _progress_line(row):
 def _brief(data):
     title = f"{data['project']}（{data['window']}）"
     if data["empty"]:
-        return title + "\n没有新内容。"
+        text = title + "\n没有新内容。"
+        if stats := data["metrics"].get("firstResolution"):
+            text += "\n流程数据\n"
+            line = recheck.line(stats)
+            if len((text + line + "\n").encode()) > 4096:
+                line = f"原问题一次解决率 {stats['passed']}/{stats['evaluated']}，主题清单详见 --json"
+            text += line
+        return text
 
     def recent(key):
         return sorted(data[key], key=lambda r: -r["event"])
@@ -569,6 +582,8 @@ def _build(s, p, since, at):
         _integration_results(s, data)
         _progress(s, events, tasks.values(), data)
         _metrics(s, events, list(tasks.values()), data)
+    if stats := recheck.metrics(s, p, events):
+        data["metrics"]["firstResolution"] = stats
     return _clean(data)
 
 

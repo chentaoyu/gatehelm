@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "verify": "pnpm typecheck && vite build && pnpm test",
-    "e2e:critical": "pnpm build && playwright test --project=chromium-wide --grep @critical",
+    "e2e:critical": "pnpm build && playwright test --project=webkit-default --grep @critical",
     "e2e:full": "pnpm build && playwright test",
     "e2e": "pnpm run e2e:full",
     "live": "pnpm build && node tests/live.mjs"

@@ -11,10 +11,12 @@ from sqlalchemy.orm import Session
 
 from . import config, limits
 from . import git as g
+from . import proofs as evidence
 from . import test_admission as admission
 from .config import DATA, PROJECTS, URL, Refused, config_path, digest, kept_config, parse_config, state_fields
-from .db import Artifact, Decision, Dispatch, Event, Project, Run, Step, Task, log, now, read, tx
+from .db import Artifact, Decision, Dispatch, Event, Project, Run, Step, Task, hold_writes, log, now, read, tx
 from .redact import redact
+from .views import config_diff, run_view
 
 Risk = Literal["low", "medium", "high"]
 RANK = {"low": 0, "medium": 1, "high": 2}
@@ -135,6 +137,7 @@ def missing_for_verify(t: Task, current: str | None) -> list[str]:
 
 def missing_for_close(s: Session, t: Task, risk_left: str = "") -> list[str]:
     out = [f"验收未通过：{c['text']}" for c in t.criteria if c["state"] != "pass" or not c.get("evidence")]
+    out += evidence.missing(t)
     ds = dispatches(s, t.id)
     if not ds:
         out.append("没有派工记录")
@@ -281,7 +284,7 @@ def task_add(actor: Actor, project: str, title: str, goal: str = "", non_goals: 
         depends_on = task_admin.dependencies(s, project, tid, depends_on)
         same = s.scalar(select(Task).where(Task.project == project, Task.title == title.strip(), Task.status.not_in((*CLOSED, "cancelled"))))
         if same:
-            return {"task": same.id, "digest": task_admin.edit_digest(same), "status": LABEL[same.status], "existing": True}
+            return {"task": same.id, "digest": task_admin.edit_digest(same), "status": LABEL[same.status], "existing": True, **evidence.hint(same.scope, same.criteria)}
         t = Task(id=tid, project=project, title=title.strip(), goal=goal, non_goals=non_goals, scope=scope, risk=risk,
                  topic=topic, standalone=bool(standalone and not topic),
                  criteria=[{"text": a, "state": "pending"} for a in accept], depends_on=depends_on, findings=[], status="clarify", updated_at=now())
@@ -290,7 +293,7 @@ def task_add(actor: Actor, project: str, title: str, goal: str = "", non_goals: 
         s.add(t)
         s.flush()
         log(s, project, f"创建任务：{t.title}{f'（主题 {topic}）' if topic else '（独立小修）'}", task=t.id, source=actor.source, actor=actor.label)
-        return {"task": t.id, "digest": task_admin.edit_digest(t), "status": LABEL[t.status], **({"topic": topic} if topic else {}),
+        return {"task": t.id, "digest": task_admin.edit_digest(t), "status": LABEL[t.status], **({"topic": topic} if topic else {}), **evidence.hint(t.scope, t.criteria),
                 **({"missing": missing, "next": f"ap edit {t.id}"} if missing else {"next": f"ap dispatch {t.id}"})}
 
 
@@ -372,7 +375,8 @@ def claim(d: Dispatch, tokens: int | None, missing: str | None) -> None:
 
 
 @command
-def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_tokens: str | None = None, cases: str | list | None = None) -> dict:
+def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_tokens: str | None = None,
+           cases: str | list | None = None, proofs: list[str] = []) -> dict:
     """交付。提交号、改动文件和范围由平台检查，不采用自述。"""
     from .workers import fetch_main
     limits.check(("--summary", summary, limits.SUMMARY))
@@ -402,15 +406,19 @@ def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_
     if missing:
         refuse(pid, task, "交付", [*missing, *scan.additions], admission.hint(actor, task) if scan.additions else None)
     high = g.changed(wt, base, *cfg["risk_high"]) if cfg.get("risk_high") else set()
-    with tx(bounded=True) as s:
+    with (evidence.prepare(t, commit, proofs) as (records, stage), hold_writes(),
+          evidence.rollback_on_error() as undo, tx() as s):
         t = get(s, Task, task, "任务")
         if t.status != "running":
             raise Refused(f"任务是“{LABEL[t.status]}”，不能交付")
         if t.base != old_base:
             raise Refused("交付检查期间基线有变，请重新交付")
+        if t.criteria != scan.task.criteria or t.delivery != scan.task.delivery:
+            raise Refused("交付检查期间验收标准或交付记录有变，请核对后重新交付")
         t.base = base
         admitted = admission.admit(s, t, actor, scan, cases)
-        t.delivery = {"branch": f"ap/{task}", "commit": commit, "files": len(files), "merged": False, "summary": summary, **admitted}
+        t.delivery = {"branch": f"ap/{task}", "commit": commit, "files": len(files), "merged": False, "summary": summary, **admitted, **records}
+        receipt = evidence.publish(t, stage, actor.kind == "worker", undo)
         for d in dispatches(s, task):
             if d.state == "running" and d.kind != "审查":
                 done_at = now()
@@ -421,7 +429,7 @@ def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_
             log(s, pid, f"改动了高风险文件，风险等级自动调为高：{sorted(high)[0]}", task=task)
         move(s, t, "review", actor, f"交付提交 {commit[:7]}，改动 {len(files)} 个文件")
         return {"task": task, "commit": commit[:7], "files": len(files), "risk": t.risk, "tests": tests[:8], **admitted,
-                "next": f"派独立审查：ap dispatch {task} --review --agent …"}
+                "next": f"派独立审查：ap dispatch {task} --review --agent …", **receipt}
 
 
 @command
@@ -434,6 +442,9 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
         t = get(s, Task, task, "任务")
         if t.status not in ("review", "accept"):
             raise Refused(f"任务是“{LABEL[t.status]}”，现在不能审查")
+        if verdict == "pass" and (gaps := evidence.missing(t)):
+            changes = f"ap review {task} --verdict changes --finding '补齐验收附件'"
+            raise Refused("缺少验收附件，不能通过审查", gaps, changes if actor.kind == "worker" else evidence.send_back(task))
         ds, findings = dispatches(s, task), [{**f} for f in t.findings]
         for i in resolved:
             if not 1 <= i <= len(findings):
@@ -678,6 +689,7 @@ def show(actor: Actor, task: str) -> dict:
                 "cancelledDependencies": [d for d in t.depends_on if (dep := s.get(Task, d)) and dep.status == "cancelled"],
                 "title": t.title, "status": LABEL[t.status], "risk": t.risk, "goal": t.goal[:300], "scope": t.scope,
                 "criteria": [f"{i}. [{c['state']}] {c['text'][:80]}" for i, c in enumerate(t.criteria, 1)],
+                **({"proofs": files} if (files := evidence.rows(t)) else {}),
                 "commit": t.delivery["commit"][:7] if t.delivery else None, "last_run": f"RUN-{r.n} {r.status}" if r else None,
                 "open_findings": [f["text"] for f in t.findings if f["blocking"] and not f.get("resolution")],
                 "missing_for_close": missing_for_close(s, t)[:8] if t.status == "accept" else None, "url": f"{URL}/#/task/{t.id}"}
@@ -763,30 +775,6 @@ def state(health: dict | None = None) -> dict:
             "checkpoints": recent_cps,
             "runs": [run_view(r, steps.get(r.n, []), arts.get(r.n, []), queued.get(r.n)) for r in rs],
         }
-
-
-def config_diff(old: str, new: str) -> str:
-    """上次确认后改了哪些行。"""
-    from difflib import unified_diff
-    return "\n".join(x for x in unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0) if not x.startswith(("---", "+++", "@@")))[:4000]
-
-
-def run_view(r: Run, steps: list[Step], arts: list[Artifact], queue: dict | None = None) -> dict:
-    day = 86_400_000
-    return {
-        "id": f"RUN-{r.n}", "project": r.project, "kind": f"发布 · {r.phase}" if r.release else ("集成 · 验证" if r.phase == "集成" else "验证"), "task": r.task,
-        "release": f"REL-{r.release}" if r.release else None, "commit": r.commit[:7], "trigger": r.trigger, "trial": r.trial,
-        "status": r.status, "startedAt": r.started_at, **({"queue": queue} if queue else {}),
-        "steps": [{"name": x.name, "state": x.state, **({"seconds": round(x.seconds, 1)} if x.seconds is not None else {}), **({"startedAt": x.started_at} if x.started_at else {})} for x in steps],
-        **({"tests": r.tests} if r.tests else {}), "failures": r.failures[:20], "moreFailures": max(0, len(r.failures) - 20),
-        "artifacts": [{"id": f"A-{a.n}", "name": a.name, "type": a.type, "step": a.step, "bytes": a.bytes, "url": f"/api/artifacts/A-{a.n}",
-                       "keep": f"到 {_date(a.expires_at)}" if a.expires_at else "长期保留"} for a in arts if not a.expires_at or a.expires_at > now() - day],
-    }
-
-
-def _date(ms: int) -> str:
-    from datetime import datetime
-    return f"{datetime.fromtimestamp(ms / 1000):%-m 月 %-d 日}"
 
 
 def blob(sha: str) -> Path:

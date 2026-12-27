@@ -1,6 +1,6 @@
 import { Background, BackgroundVariant, Controls, Handle, MarkerType, Position, ReactFlow, type Edge, type Node, type NodeProps } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { buildDeployFactoryGraph, type FactoryNodeSpec } from '../deploy-graph'
 import type { Environment, Release } from '../model'
 import type { Run } from '../pipeline'
@@ -47,7 +47,7 @@ const nodeTypes = { factory: FactoryNode, zone: ZoneNode }
 /** 底部多留一条给缩放控件；只在挂载（含切换环境）和用户点复位时适配视口 */
 const FIT = { padding: { top: '12px', x: '12px', bottom: '44px' } } as const
 
-/** Railway 式 2D 自动化部署产线画布：宽屏 @xyflow/react 动态拓扑（浅/深双主题自适应），窄屏自动降级为紧凑状态格 */
+/** Railway 式 2D 自动化部署产线画布 */
 export function DeployFactoryCanvas({
   env, releases, runs, selectedNodeId, onSelect,
 }: {
@@ -57,14 +57,6 @@ export function DeployFactoryCanvas({
   selectedNodeId?: string
   onSelect: (spec: FactoryNodeSpec) => void
 }) {
-  const [desktop, setDesktop] = useState(() => matchMedia('(min-width: 768px)').matches)
-  useEffect(() => {
-    const mq = matchMedia('(min-width: 768px)')
-    const on = () => setDesktop(mq.matches)
-    mq.addEventListener('change', on)
-    return () => mq.removeEventListener('change', on)
-  }, [])
-
   const graph = useMemo(() => buildDeployFactoryGraph(env, releases, runs), [env, releases, runs])
 
   const rfNodes = useMemo<FactoryFlowNode[]>(() => graph.nodes.map((spec) => ({
@@ -93,43 +85,6 @@ export function DeployFactoryCanvas({
       markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 14, height: 14 },
     }
   }), [graph.edges])
-
-  if (!desktop) {
-    const stations = graph.nodes.filter((n) => n.kind !== 'service' && n.kind !== 'infra' && n.kind !== 'zone')
-    const fleet = graph.nodes.filter((n) => n.kind === 'service' || n.kind === 'infra')
-    return (
-      <div className="wb-stage-mobile" aria-label={`${env.name} 部署产线`}>
-        <div className="wb-stage-group">
-          <div className="wb-subhead">部署流水线工位</div>
-          <ul className="wb-task-rows">
-            {stations.map((spec) => (
-              <li key={spec.id} className={selectedNodeId === spec.id ? 'on' : ''}>
-                <button type="button" className="wb-task-btn" aria-label={`节点 ${spec.title}`} onClick={() => onSelect(spec)}>
-                  <span className={`rf-dot st-${spec.state === 'infra' ? 'wait' : spec.state}`} aria-hidden="true" />
-                  <span className="wb-task-title">{spec.title}</span>
-                  <span className="muted" style={{ fontSize: 11 }}>{spec.badge ?? spec.sub}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </div>
-        <div className="wb-stage-group">
-          <div className="wb-subhead">线上应用与基建（{fleet.length}）</div>
-          <ul className="wb-task-rows">
-            {fleet.map((spec) => (
-              <li key={spec.id} className={selectedNodeId === spec.id ? 'on' : ''}>
-                <button type="button" className="wb-task-btn" aria-label={`节点 ${spec.title}`} onClick={() => onSelect(spec)}>
-                  <span className={`rf-dot st-${spec.state === 'infra' ? 'wait' : spec.state}`} aria-hidden="true" />
-                  <span className="wb-task-title">{spec.title}</span>
-                  <span className="mono muted" style={{ fontSize: 11 }}>{spec.badge ?? spec.sub}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </div>
-      </div>
-    )
-  }
 
   return (
     <div className="rf-wrap" aria-label={`${env.name} 部署产线画布`}>

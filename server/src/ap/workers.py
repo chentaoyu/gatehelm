@@ -13,8 +13,9 @@ import typer
 from sqlalchemy import select
 
 from . import git as g
-from . import limits, test_admission
-from .config import DATA, PROJECTS, Refused, digest, scope_matches
+from . import limits, proofs, test_admission
+from .clients import UPDATE_GUARD
+from .config import DATA, PORT, PROJECTS, Refused, digest, install_mode, scope_matches
 from .core import (
     LABEL,
     PENDING,
@@ -101,6 +102,8 @@ def brief(s, d: Dispatch, t: Task) -> str:
     extra_reads, rule_notes = match_rules(cfg, t.scope)
     read_list = list(dict.fromkeys([*(cfg.get("instructions") or []), *extra_reads]))
     revisions = list(s.scalars(select(Event.text).where(Event.task == t.id, Event.category == "要求修订").order_by(Event.seq))) if d.kind == "审查" else []
+    attachments, proof_args = proofs.brief(t, d.kind == "审查", folder(d.n))
+    exception = "（上述验收附件除外）" if attachments and d.kind == "审查" else ""
     lines = [
         f"# {t.id} {t.title}（{d.kind}，D-{d.n}）", "",
         f"工作目录：{g.worktree(t.id)}", f"测试代码：{tests}",
@@ -112,10 +115,11 @@ def brief(s, d: Dispatch, t: Task) -> str:
         *([] if not decided else ["## 主会话裁决", "", "按时间先后排列。", "", *[f"{i}. {x}" for i, x in enumerate(decided, 1)], ""]),
         *([] if d.kind != "审查" or not summary else ["## 交付说明", "", "实现者自述，须核实，不是裁决。", "", fence, summary, fence, ""]),
         *([] if not t.findings else ["之前提出的问题：", *[f"{i}. {f['text']}{'（已处理）' if f.get('resolution') else ''}" for i, f in enumerate(t.findings, 1)], ""]),
+        *attachments,
         "## 平台命令", "", f"只用这个命令，它带有你的身份：`{ap}`",
         f"- 报告进展：`{ap} note {t.id} '正在…'`",
         f"- 试跑测试：先 `git commit` 再运行 `{ap} test {t.id} --trial --wait`（流水线只测试已提交的 HEAD）。不要自己跑全量测试",
-        f"- 看日志片段：`{ap} excerpt A-编号 --grep 关键字`。不要读取截图、录像和完整日志",
+        f"- 看日志片段：`{ap} excerpt A-编号 --grep 关键字`。不要读取截图、录像和完整日志{exception}",
         f"- 需要主会话决定：`{ap} ask {t.id} '问题' --option 甲 --option 乙`", "", "## 交付", "",
     ]
     if d.kind == "审查":
@@ -133,7 +137,7 @@ def brief(s, d: Dispatch, t: Task) -> str:
     else:
         lines += ["不增加测试用例，包括新函数、测试块、参数组、子测试数据及旧用例里的新场景。只有主会话能设计和写入新用例，交付时附清单，由另一家模型审查。",
                   "用工作目录外的临时脚本验证，必须有反向验证。交付说明列出命令、结果和建议长期保留的检查，旧断言不适用时写明哪一条及原因。",
-                  "在工作目录里完成修改并提交（不要推送），试跑通过后：", f"`{ap} submit {t.id} --summary-file {text_file('summary.md')}`", "",
+                  "在工作目录里完成修改并提交（不要推送），试跑通过后：", f"`{ap} submit {t.id} --summary-file {text_file('summary.md')}{proof_args}`", "",
                   f"交付说明写明改了什么，最多 {limits.SUMMARY} 字。{how}，不要提交进仓库。"]
     return "\n".join([*lines, "", "登记成功后，再按 Orca 的要求报告完成。报告只写结论，不要粘贴日志。"]) + "\n"
 
@@ -158,8 +162,13 @@ def prepare_worker(actor: Actor, dispatch: str, quota_waived: str | None = None)
         (home / "token").touch(mode=0o600)
         (home / "token").write_text(token)
         script = home / "ap"
+        # 流水线可能复用装有旧版 ap 的解释器。专用命令要与生成任务书的服务同版，也不要从任务目录导入同名模块。
+        modules = shlex.quote(str(Path(__file__).resolve().parents[1]))
+        guard = UPDATE_GUARD if install_mode() == "installed" else ""
         script.write_text(f"#!/bin/sh\nexport AP_TOKEN_FILE={shlex.quote(str(home / 'token'))} AP_HOME={shlex.quote(str(DATA.parent))} "
-                          f"AP_PORT={os.environ.get('AP_PORT', '7430')}\nexec {shlex.quote(sys.executable)} -m ap \"$@\"\n")
+                          f"AP_PORT={PORT} PYTHONPATH={modules}\n"
+                          'export PYTHONPYCACHEPREFIX="$AP_HOME/pycache"\n'
+                          f"{guard}exec {shlex.quote(sys.executable)} -P -m ap \"$@\"\n")
         script.chmod(0o700)
         (home / "brief.md").write_text(brief(s, d, t))
         return {"dispatch": dispatch, "brief": str(home / "brief.md"), "title": f"{t.id} {d.kind}：{t.title}"[:80], "path": str(g.worktree(t.id)),
