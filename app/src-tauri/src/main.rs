@@ -2,12 +2,12 @@
 //! 两种运行方式：本机开发直接用仓库里的代码；安装版自带代码，首次启动在用户目录里初始化环境。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bootstrap;
 mod inbox;
 mod update;
 
 use inbox::{Item, List, Seen, board_url};
 use std::{
-    ffi::OsString,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -28,7 +28,6 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 const WEBSITE: &str = "https://chentaoyu.github.io/gatehelm/";
-const UV_INSTALLER: &str = "https://astral.sh/uv/install.sh";
 /// 命令行包装脚本里的标记，与服务端 clients.py 一致。没有标记的同名文件是用户自己的，覆盖前先改名保留。
 const MARKER: &str = "# gatehelm-shim";
 /// 发布前测试版写过的标记：认作自己的脚本，并换成新标记
@@ -162,59 +161,11 @@ impl Config {
             return Ok(());
         }
         if !ready {
-            self.build_env(b, progress)?;
+            bootstrap::build_env(self, b, progress)?;
         }
         progress("正在准备运行环境", "③ 安装命令行 ap 与 gatehelm…");
         self.install_cli(b).map_err(|e| format!("安装命令行失败：{e}"))?;
         fs::write(&done, stamp).map_err(|e| format!("无法写入版本标记：{e}"))
-    }
-
-    fn build_env(&self, b: &Bundle, progress: &dyn Fn(&str, &str)) -> Result<(), String> {
-        let title = "正在准备运行环境（首次需要联网，约几分钟）";
-        progress(title, "① 查找 uv…");
-        let uv = match self.find_uv(b) {
-            Some(uv) => uv,
-            None if std::env::var_os("GATEHELM_UPDATE_PHASE").is_some() => {
-                return Err("更新需要已安装的 uv，未下载或执行安装脚本".into());
-            }
-            None => {
-                progress(title, "① 没有找到 uv，正在用官方安装器安装独立副本…");
-                let script = r#"set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -LsSf "$1" -o "$f"; sh "$f""#;
-                run(Command::new("/bin/sh").args(["-c", script, "sh", UV_INSTALLER]).env("UV_UNMANAGED_INSTALL", self.home.join("bin")))?;
-                self.find_uv(b).ok_or("uv 安装后仍然找不到")?
-            }
-        };
-        // 升级时先停掉还在运行的旧版服务
-        if self.ap.exists() {
-            let _ = self.command().arg("down").stdin(Stdio::null()).output();
-        }
-        let venv = self.home.join(".venv");
-        let python = venv.join("bin/python");
-        let server = b.runtime.join("server");
-        let pinned = self.home.join("requirements.txt");
-        let uv = || {
-            let mut c = Command::new(&uv);
-            c.current_dir(&self.home);
-            c
-        };
-        progress(title, "② 创建隔离虚拟环境…");
-        if venv.exists() {
-            fs::remove_dir_all(&venv).map_err(|e| format!("无法删除旧环境：{e}"))?;
-        }
-        run(uv().args(["venv", "--quiet", "--python", "3.12"]).arg(&venv))?;
-        progress(title, "② 按锁定版本安装依赖…");
-        run(uv().args(["export", "--quiet", "--frozen", "--no-dev", "--no-emit-project", "--project"]).arg(&server).arg("--output-file").arg(&pinned))?;
-        run(uv().args(["pip", "install", "--quiet", "--python"]).arg(&python).arg("-r").arg(&pinned))?;
-        // 可编辑安装：服务按代码所在位置查找看板静态文件
-        run(uv().args(["pip", "install", "--quiet", "--no-deps", "--python"]).arg(&python).arg("-e").arg(&server))?;
-        copy_tree(&b.runtime.join("toolkits"), &self.home.join("toolkits")).map_err(|e| format!("复制工具链失败：{e}"))
-    }
-
-    fn find_uv(&self, b: &Bundle) -> Option<PathBuf> {
-        let known: [PathBuf; 4] =
-            [b.user.join(".local/bin/uv"), "/opt/homebrew/bin/uv".into(), "/usr/local/bin/uv".into(), self.home.join("bin/uv")];
-        let path: OsString = std::env::var_os("PATH").unwrap_or_default();
-        known.into_iter().chain(std::env::split_paths(&path).map(|d| d.join("uv"))).find(|p| p.is_file())
     }
 
     fn install_cli(&self, b: &Bundle) -> std::io::Result<()> {
@@ -257,32 +208,6 @@ fn write_cli(path: &Path, script: &str) -> std::io::Result<()> {
     fs::write(&tmp, script)?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
     fs::rename(tmp, path)
-}
-
-/// 覆盖同名文件，保留目标里多出来的内容（工具链已装好的依赖）。
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let dest = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &dest)?;
-        } else {
-            fs::copy(entry.path(), dest)?;
-        }
-    }
-    Ok(())
-}
-
-fn run(cmd: &mut Command) -> Result<(), String> {
-    let name = cmd.get_program().to_string_lossy().into_owned();
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("无法执行 {name}：{e}"))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let err = String::from_utf8_lossy(&out.stderr);
-    let lines: Vec<&str> = err.lines().collect();
-    Err(format!("{name} 执行失败：\n{}", lines[lines.len().saturating_sub(8)..].join("\n")))
 }
 
 /// 可执行文件在 Contents/MacOS，资源在旁边的 Contents/Resources。
