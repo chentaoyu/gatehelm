@@ -72,7 +72,7 @@ impl Watch {
         let data = cfg.home.join("data");
         let state: serde_json::Value =
             fs::read(data.join("update.json")).ok().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
-        if state["auto"] == true && matches!(state["status"].as_str(), Some("failed" | "manual")) {
+        if state["auto"] == true && state["retry"] != true && matches!(state["status"].as_str(), Some("failed" | "manual")) {
             if let Some(target) = state["target"].as_str().filter(|v| *v != self.notified) {
                 let text = if state["status"] == "manual" {
                     "请运行 ap update --status 查看恢复步骤。"

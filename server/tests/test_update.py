@@ -303,3 +303,32 @@ def test_slow_or_failed_check_for_updates_leaves_a_record(old, tmp_path):
     then = last()
     assert x["status"] == then["status"] == "unavailable" and x["message"] and then["message"] == x["message"] and then["at"] > first["at"]
     assert old.version() == OLD and not old.progress()
+
+
+def test_interrupted_download_is_retried_but_a_bad_package_is_not(old, tmp_path):
+    auto = lambda: old.run("update", "--auto")["status"]  # noqa: E731
+    pid = old.pid()
+    old.publish(tmp_path / "new", checksum="0" * 64)
+    assert auto() == "running"
+    assert old.ended()["status"] == "failed" and auto() == "skipped" and old.got.count(TARBALL) == 1  # 包有问题，等更高版本
+
+    # 网络卡到重试用完，下次检查接着试
+    package = TARBALL.replace(NEW, "99.0.1")
+    old.publish(tmp_path / "new", tag="99.0.1")
+    old.stall = 3
+    assert auto() == "running"
+    x = old.ended()
+    assert x["status"] == "failed" and "自动重试" in x["message"] and old.stall == 0
+
+    # 下载到一半更新进程被杀，恢复后也接着试
+    seen = old.got.count(package)
+    old.pass_download.clear()
+    assert auto() == "running"
+    old.until(lambda: old.got.count(package) > seen, 20)
+    os.killpg(old.progress()["pid"], signal.SIGKILL)
+    old.pass_download.set()
+    old.until(lambda: subprocess.run([old.data / "update-active", "guard"], capture_output=True).returncode == 0, 30)
+    assert old.ended()["status"] == "failed" and old.pid() == pid and old.version() == OLD  # 旧服务一直没停
+
+    assert auto() == "running"
+    assert old.ended()["status"] == "success" and old.version() == "99.0.1" and not old.leftovers()

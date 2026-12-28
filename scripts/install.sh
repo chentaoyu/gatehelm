@@ -11,7 +11,7 @@ set -euo pipefail
 
 SITE="https://chentaoyu.github.io/gatehelm/"
 
-die() { echo "错误：$*" >&2; exit 1; }
+die() { echo "错误：$1" >&2; exit "${2:-1}"; }
 step() { echo "==> $*"; }
 
 fetch() { # 地址 保存位置 单次超时秒数（默认 60）
@@ -22,7 +22,7 @@ fetch() { # 地址 保存位置 单次超时秒数（默认 60）
     --retry 2 --retry-connrefused --retry-max-time "${limit}" -o "$2" "$1" ||
     die "下载失败，请检查网络或代理后重新运行。${hint}
 下载地址：$1
-如果还没有发布任何版本，请到 ${SITE} 查看。"
+如果还没有发布任何版本，请到 ${SITE} 查看。" 75
 }
 
 field() { # 键 JSON文件。plutil 是系统自带的，不要求装 python 或 jq

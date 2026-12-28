@@ -7,7 +7,7 @@ import { getJson, type ClientInfo, type Clients } from './setup'
 
 const CONNECT = `本机已安装 Gatehelm（闸舵），命令是 ap，找不到时用 ~/.local/bin/ap。请按顺序做：
 1. 运行 ap clients 找到你自己的编号，用 ap clients --enable 编号 写入接入规则，再读一遍写入的规则。
-2. 用 ap import 导入当前项目。
+2. 用 ap import . 导入当前项目。
 3. 核对项目配置并确认信任。
 4. 运行 ap next，然后告诉我项目情况和下一步。`
 const REQUEST = '用 Gatehelm 推进这个需求：【写下你想做的事】。先复述目标和不做什么，再立项推进，完成后在对话里向我汇报。'

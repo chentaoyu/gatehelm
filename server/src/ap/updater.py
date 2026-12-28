@@ -32,8 +32,8 @@ def _read(data: Path) -> dict:
         return {}
 
 
-def _save(data: Path, state: dict, **changes):
-    state.update(changes, updatedAt=int(time.time() * 1000))
+def _save(data: Path, state: dict, *, retry: bool = False, **changes):
+    state.update(changes, retry=retry, updatedAt=int(time.time() * 1000))
     tmp = data / "update.json.tmp"
     with tmp.open("w") as f:
         json.dump(state, f, ensure_ascii=False)
@@ -44,7 +44,8 @@ def _save(data: Path, state: dict, **changes):
 
 def status(data: Path) -> dict:
     state = _read(data)
-    return {k: state[k] for k in ("status", "message", "current", "target", "updatedAt", "pid", "restored", "database") if k in state}
+    fields = ("status", "message", "current", "target", "updatedAt", "pid", "restored", "database", "retry")
+    return {k: state[k] for k in fields if k in state}
 
 
 def frozen(data: Path) -> bool:
@@ -53,6 +54,10 @@ def frozen(data: Path) -> bool:
 
 class Busy(RuntimeError):
     """工作尚未结束，稍后可重试同一个版本。"""
+
+
+class BadPackage(RuntimeError):
+    """安装包或版本信息有问题，自动更新需等更高版本。"""
 
 
 FROZEN_ERROR = "更新中，暂不接受新操作"
@@ -195,18 +200,25 @@ def _update(status: bool, check: bool, auto: bool) -> dict:
         with (DATA / "update.lock").open("a") as lock:
             if _lock(lock) and not (DATA / "update-active").exists():
                 previous = _read(DATA) if auto else {}
-                if previous.get("status") == "failed" and clients.semver(previous["target"]) >= clients.semver(latest["latest"]):
+                if (previous.get("status") == "failed" and previous.get("retry") is not True
+                        and clients.semver(previous["target"]) >= clients.semver(latest["latest"])):
                     result = {"status": "skipped", "target": previous["target"], "message": "上次更新失败，等待更新的版本"}
                 else:
                     state = dict(auto=auto, current=APP_VERSION, target=latest["latest"], port=PORT, session=_session_id()[:80],
                                  app=str(app), inode=app.stat().st_ino, status="running", message="正在准备更新")
                     job = Job(DATA, state, lock.fileno())
-                    job.check()
-                    job.launch(pkg_root / "scripts/install.sh")
+                    try:
+                        job.check()
+                        job.launch(pkg_root / "scripts/install.sh")
+                    except Busy as e:
+                        return {"status": "waiting", "message": str(e)}
+                    except (OSError, RuntimeError, ValueError, http.client.HTTPException) as e:
+                        # 初次检查空间等失败时还没有独立进程。恢复入口一旦就绪，交给 guard 处理。
+                        if auto and not job.runner.exists():
+                            job.save(f"更新未开始：{e}。稍后自动重试", status="failed", retry=True)
+                        raise
             elif auto and not (DATA / "update-active").exists():
                 result = {"status": "waiting", "message": "其他更新正在准备中"}
-    except Busy as e:
-        return {"status": "waiting", "message": str(e)}
     except (OSError, RuntimeError, ValueError, http.client.HTTPException) as e:
         raise Refused(f"更新未开始：{e}", next="确认已安装完整版、服务已启动且目录可写") from e
     return result or _progress(DATA)
@@ -339,7 +351,9 @@ class Job:
             problem = next((line for line in output.splitlines() if line.startswith("错误：")), "")
             if "初始化失败" in problem:
                 problem = "新版初始化失败，请查看数据目录的 update.log"
-            raise RuntimeError((problem or output.strip())[-400:].rstrip("。") or f"安装脚本退出码 {child.returncode}")
+            # 负数表示脚本被信号中断，没有正常退出。下载失败的专用退出码为 75。
+            error = BadPackage if phase == "prepare" and child.returncode > 0 and child.returncode != 75 else RuntimeError
+            raise error((problem or output.strip())[-400:].rstrip("。") or f"安装脚本退出码 {child.returncode}")
 
     def service_pid(self):
         with (self.data / "service.lock").open("a+") as file:
@@ -452,7 +466,11 @@ class Job:
                     self.start(version)
                 else:
                     self.verify(version, self.state["oldPid"])
-            self.finish(f"{reason}。已恢复到 v{version}", "failed", restored=version)
+            retry = not self.state.get("stopping") and not self.state.get("badPackage")
+            message = f"{reason}。已恢复到 v{version}"
+            if retry:
+                message += "，稍后自动重试"
+            self.finish(message, "failed", restored=version, retry=retry)
         except Exception as e:
             if self.state.get("stopping"):
                 with contextlib.suppress(Exception):
@@ -471,7 +489,7 @@ class Job:
             self.install("prepare")
             runtime = self.staged / "Contents/Resources/runtime"
             if not (runtime / "VERSION").is_file() or not (runtime / "server/src/ap/cli.py").is_file():
-                raise RuntimeError("安装包内容不完整，缺少运行时")
+                raise BadPackage("安装包内容不完整，缺少运行时")
             self.save("正在复查运行中的工作", frozen=True)
             self.check()
             self.save("正在停止旧版服务", stopping=True)
@@ -488,6 +506,8 @@ class Job:
             # 只可能在停服前发生。旧服务仍在工作，解除冻结后下次继续。
             self.finish(str(e), "waiting")
         except Exception as e:
+            # 恢复中途也可能被中断，guard 接手时仍须保留安装包的判定。
+            self.state["badPackage"] = isinstance(e, BadPackage)
             self.recover(f"更新失败：{e}")
 
 

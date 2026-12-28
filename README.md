@@ -2,7 +2,7 @@
 
 Gatehelm 是本地 AI 项目管理平台，只支持 macOS 桌面 App。你在 Claude Code、Codex 或 Orca 里和主会话对话，Gatehelm 负责任务、派工、验证、验收和发布，主会话自主推进，在对话里汇报。看板只读，可以查看进度、证据和日志。
 
-官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.5.0` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
+官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.5.1` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
 
 ## 安装
 
@@ -42,7 +42,7 @@ ap next      # 现在该做什么
 ```text
 本机已安装 Gatehelm（闸舵），命令是 ap，找不到时用 ~/.local/bin/ap。请按顺序做：
 1. 运行 ap clients 找到你自己的编号，用 ap clients --enable 编号 写入接入规则，再读一遍写入的规则。
-2. 用 ap import 导入当前项目。
+2. 用 ap import . 导入当前项目。
 3. 核对项目配置并确认信任。
 4. 运行 ap next，然后告诉我项目情况和下一步。
 ```
@@ -69,7 +69,9 @@ ap next      # 现在该做什么
 
 - `ap update --check` 只检查新版。没有新版时不用处理。
 - `ap update --status` 查看进度、失败原因和恢复结果。`lastCheck` 显示上次自动检查的时间、结果和原因。更新意外中断后，重新打开 App 或运行 `ap up` 会尝试恢复旧版。
-- 更新失败时自动还原旧版。自动更新失败时 App 提醒一次，等发布更高版本后再自动尝试。查询新版时断网不会记作更新失败。数据库结构升级后退回使用升级前副本，新版启动后的写入会丢弃。自动恢复失败时请按状态里的路径和步骤处理。
+- 停服前遇到断网、下载超时、更新进程中断或磁盘空间不足时，App 不弹通知，下次自动检查会重新尝试。查询新版时断网只记作查询失败。
+- 如果安装包有问题（如校验和不一致、内容不完整或芯片不支持），或停服后更新失败，App 会提醒一次，等有更高版本再自动更新。仍可运行 `ap update` 手动重试。
+- 更新失败时自动恢复旧版。数据库结构升级后退回使用升级前副本，新版启动后的写入会丢弃。自动恢复失败时请按状态里的路径和步骤处理。
 
 更新使用随包脚本和 SHA-256 校验。安装包目前只有 ad-hoc 签名，校验能发现下载损坏，不能证明发布者身份。源码运行不支持此命令。
 
