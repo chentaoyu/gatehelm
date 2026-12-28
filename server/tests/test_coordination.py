@@ -16,13 +16,13 @@ from ap.config import Refused, checked_config
 def test_quota_models_and_independent_review_guard_dispatch(p, repo):
     setup(p, repo)
     t = add(p, None, "calc.py")
-    p.quota(codex=97, gemini=100, other=88)
+    p.quota(codex=99.5, gemini=100, other=88)
     got = p.launch(t, agent="codex", code=2)
-    assert "97%" in got["error"] and got["available"] == ["claude 已用 10%", "antigravity:claude/gpt 已用 88%"]
+    assert "99.5%" in got["error"] and got["available"] == ["claude 已用 10%", "antigravity:claude/gpt 已用 88%"]
     assert "100%" in p.launch(t, "--model", "gemini-4-carbon", code=2)["error"]  # 同一工具的两个额度池分开算
     p.env["FAKE_QUOTA"] = '{"ok":false,"error":{"message":"x"}}'
     assert "查不到" in p.launch(t, agent="claude", code=2)["error"]
-    p.quota(codex=95)
+    p.quota(codex=99)
     p.do("pool_pause", pool="claude", reason="留给主会话")
     assert "暂停" in p.launch(t, agent="claude", code=2)["error"]
     p.do("pool_resume", pool="claude")

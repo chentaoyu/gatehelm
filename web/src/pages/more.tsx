@@ -85,7 +85,7 @@ export function Workers() {
   return (
     <div className="stack">
       {poolPolicies && poolPolicies.length > 0 && (
-        <Card size="small" title="模型额度池治理（默认四池全开 · 下限 5%）">
+        <Card size="small" title="模型额度池治理（默认四池全开 · 下限 1%）">
           <Table<PoolPolicy> rowKey="pool" size="small" pagination={false} scroll={{ x: 760 }} dataSource={poolPolicies} columns={[
             { title: '额度池', dataIndex: 'pool', width: 200, render: (v: string) => POOL_NAME[v] ?? v },
             { title: '状态', width: 100, render: (_, p) => <Mark tone={p.paused ? 'warn' : p.available ? 'ok' : 'bad'}>{p.paused ? '已暂停' : p.available ? '可用' : '受限'}</Mark> },

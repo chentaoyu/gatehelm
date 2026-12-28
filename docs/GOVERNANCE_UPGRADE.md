@@ -13,13 +13,13 @@
 
 ## 额度与模型
 
-`ap pool list` 显示四个逻辑池，默认全部启用，剩余下限均为 5%。低于下限或未知时拦截，恰好达到下限仍可用。
+`ap pool list` 显示四个逻辑池，默认全部启用，剩余下限均为 1%。低于下限或未知时拦截，恰好达到下限仍可用。
 
 | 操作 | 命令 |
 | --- | --- |
 | 查看推荐及排除理由 | `ap route 任务` 或 `ap route 任务 --review` |
 | 暂停或恢复某个池 | `ap pool pause 池 --reason 原因`、`ap pool resume 池` |
-| 调整剩余下限与检查窗口 | `ap pool config 池 --min-remaining 5 --window-policy all`，只查周窗口用 `weekly_only` |
+| 调整剩余下限与检查窗口 | `ap pool config 池 --min-remaining 1 --window-policy all`，只查周窗口用 `weekly_only` |
 | 查看、刷新模型 | `ap models list`、`ap models refresh` |
 | 实现及独立审查 | `ap dispatch 任务 --auto`、`ap dispatch 任务 --review --auto` |
 

@@ -1,4 +1,4 @@
-"""多池治理与智能路由：默认四池全开、统一 5% 剩余下限，支持暂停池、分窗策略与异构审查选池。"""
+"""多池治理与智能路由：默认四池全开、统一 1% 剩余下限，支持暂停池、分窗策略与异构审查选池。"""
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -11,7 +11,7 @@ from .db import PoolPolicy, Task, bump, log, now, read, tx
 from .test_admission import builder_families
 
 POOLS = ("claude", "codex", "antigravity:gemini", "antigravity:claude/gpt")
-DEFAULT_MIN_REMAINING = 5.0  # 默认剩余下限 5%（已用 > 95% 停派）
+DEFAULT_MIN_REMAINING = 1.0  # 默认剩余下限 1%（已用 > 99% 停派）
 WINDOW_POLICIES = ("all", "weekly_only")
 EXPIRY_BOOST_HOURS = 48.0
 EXPIRY_BOOST_MIN_REMAINING = 15.0
@@ -73,7 +73,7 @@ def validate_model_guard(model: str | None, risk: str, s: Session | None = None)
 
 
 def policies(s: Session) -> dict[str, dict]:
-    """读取全部默认池的有效策略（默认全开、下限 5%、校验全部窗口）。"""
+    """读取全部默认池的有效策略（默认全开、下限 1%、校验全部窗口）。"""
     rows = {r.pool: r for r in s.scalars(select(PoolPolicy))}
     out = {}
     for name in POOLS:

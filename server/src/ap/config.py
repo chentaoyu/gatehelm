@@ -7,10 +7,12 @@ import shutil
 import sys
 import tempfile
 from collections import deque
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 
-APP_NAME, APP_VERSION = "Gatehelm", "1.5.2"
+APP_NAME, APP_VERSION = "Gatehelm", "1.5.3"
 REPO_SLUG = "chentaoyu/gatehelm"
 REPO_URL = "https://github.com/chentaoyu/gatehelm"
 WEBSITE_URL = "https://chentaoyu.github.io/gatehelm/"
@@ -57,6 +59,7 @@ MODE_TEXT = {
     "package_release": ("客户端 / 发包发布", "构建并发布安装包或软件包，发布前核对生产条件"),
     "custom_command": ("自定义命令", "用项目自己的部署与退回命令"),
 }
+_parse_lock = Lock()  # 避免并发首次读取同一份配置时重复解析
 MAX_CONFIG = 32 * 1024      # 看板可读写的 project.yaml 上限（字符）
 PLACEHOLDER = "待填写"
 SCHEMA_GUIDE = """project.yaml 的字段：
@@ -85,12 +88,16 @@ class Refused(Exception):
 def config_path(project: str) -> Path:
     return PROJECTS / project / "project.yaml"
 
-
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
-
 def parse_config(text: str) -> dict:
+    with _parse_lock:
+        cfg = _parsed_config(text)
+    return deepcopy(cfg)
+
+@lru_cache(maxsize=64)
+def _parsed_config(text: str) -> dict:
     import yaml
     try:
         cfg = yaml.safe_load(text)
@@ -119,7 +126,6 @@ def parse_config(text: str) -> dict:
     check_delivery_mode(cfg)
     return cfg
 
-
 def checked_config(text: str) -> dict:
     """parse_config 之外，结构异常和占位内容也一律拒绝。"""
     try:
@@ -133,11 +139,9 @@ def checked_config(text: str) -> dict:
         raise Refused(f"项目配置里还有“{PLACEHOLDER}”占位内容", next="填写真实的命令后再试")
     return cfg
 
-
 def read_config(project: str) -> str:
     path = config_path(project)
     return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-
 
 def write_config(project: str, text: str) -> None:
     """原子写入。覆盖前把原文件留一份 project.yaml.bak。"""
@@ -153,10 +157,8 @@ def write_config(project: str, text: str) -> None:
     finally:
         Path(tmp).unlink(missing_ok=True)
 
-
 TRUST_FIELDS = {"changed": "配置改动", "removedSteps": "删除步骤", "changedCommands": "改动命令",
                 "shorterTimeouts": "缩短超时", "reducedHealth": "减少健康检查"}
-
 
 def trust_changes(previous: str | None, cfg: dict) -> dict:
     """只记录配置项路径和检查变化，命令参数和环境变量可能含密钥。"""
@@ -202,7 +204,6 @@ def trust_changes(previous: str | None, cfg: dict) -> dict:
     compare(old, cfg, "")
     return changes
 
-
 def declared_mode(text: str) -> str:
     """配置解析不了时，尽量读出写明的交付形态。"""
     import yaml
@@ -212,7 +213,6 @@ def declared_mode(text: str) -> str:
     except (yaml.YAMLError, ValueError, RecursionError):
         mode = None
     return mode if mode in DELIVERY_MODES else "merge_only"
-
 
 def state_fields(text: str, cfg: dict | None) -> dict:
     """看板项目卡片里与配置有关的字段。"""

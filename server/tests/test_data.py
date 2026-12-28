@@ -1,4 +1,4 @@
-"""数据安全：清单第 28 至 31、54、63 条。增减用例的规则见 docs/TESTING.md。"""
+"""数据安全：清单第 28 至 31、54、63、70 条。增减用例的规则见 docs/TESTING.md。"""
 import json
 import os
 import re
@@ -203,6 +203,23 @@ def test_repository_has_no_private_data():
     assert not [f"{x}:{n}" for x in files for n, line in enumerate((REPO / x).read_text(errors="replace").splitlines(), 1) if bad(line)]
     assert {x.split("/")[1] for x in files if x.startswith("projects/")} == {"example-k8s", "market-daily"}  # 新增公开项目时在这里登记
     config.parse_config((REPO / "projects/example-k8s/project.yaml").read_text())
+
+
+def test_same_config_is_read_once_and_never_shared(monkeypatch):
+    import yaml
+    text = (REPO / "projects/example-k8s/project.yaml").read_text() + "\n# 只给这条用例用\n"
+    want, loads, load = yaml.safe_load(text), [], yaml.load
+    monkeypatch.setattr(yaml, "load", lambda stream, Loader: loads.append(stream) or load(stream, Loader))
+    first = config.parse_config(text)
+    first["verify"][0]["name"] = "改坏"
+    first["environments"].clear()
+    assert config.parse_config(text) == config.parse_config(text) == want  # 上一个调用方改了自己那份，别人不受影响
+    assert len(loads) == 1  # 看板每次刷新会反复读同一份配置，只解析一次
+
+    assert config.parse_config(text.replace(f"name: {want['name']}", "name: 新名字"))["name"] == "新名字"  # 内容一变就按新的
+    for _ in range(2):
+        with pytest.raises(config.Refused, match="没有验证步骤"):
+            config.parse_config("tests: platform\nverify: []\n")
 
 
 def test_version_sync_covers_exactly_the_released_files(tmp_path):

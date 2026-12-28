@@ -137,12 +137,12 @@ class Dispatch(Base):
 
 
 class PoolPolicy(Base):
-    """全局额度池治理策略。默认四池全开、统一下限 5%（剩余 < 5% 停派）。"""
+    """全局额度池治理策略。默认四池全开、统一下限 1%（剩余 < 1% 停派）。"""
     __tablename__ = "pool_policy"
     pool: Mapped[str] = mapped_column(primary_key=True)
     paused: Mapped[bool] = mapped_column(default=False)
     pause_reason: Mapped[str | None] = mapped_column(default=None)
-    min_remaining_pct: Mapped[float] = mapped_column(default=5.0)
+    min_remaining_pct: Mapped[float] = mapped_column(default=1.0)
     window_policy: Mapped[str] = mapped_column(default="all")
     lead_model: Mapped[str | None] = mapped_column(default=None)
     lead_effort: Mapped[str | None] = mapped_column(default=None)

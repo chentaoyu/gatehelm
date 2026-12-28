@@ -66,7 +66,7 @@ export interface Scorecard {
   }
   rows: ScorecardRow[]
 }
-export const QUOTA_LIMIT = 95
+export const QUOTA_LIMIT = 99
 export interface Finding { text: string; blocking: boolean; resolution?: string }
 export interface Evidence { id: string; command: string; exitCode: number; commit: string; seconds: number }
 export interface Task {

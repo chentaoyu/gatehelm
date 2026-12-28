@@ -316,9 +316,6 @@ def find(data, *names: str):
     return None
 
 
-QUOTA_LIMIT = 95
-
-
 def pools() -> list[dict]:
     """各额度池在每个时间窗口的已用百分比和重置时间。查不到的池不返回。"""
     _, r = orca("account", "list")
@@ -337,17 +334,6 @@ def pools() -> list[dict]:
              "antigravity:gemini": windows([b for b in buckets if str(b.get("id")).startswith("gemini")]),
              "antigravity:claude/gpt": windows([b for b in buckets if str(b.get("id")).startswith("3p")])}
     return [{"name": k, "windows": v} for k, v in found.items() if v]
-
-
-def quota_problem(agent: str, model: str) -> tuple[str, list[str]] | None:
-    """额度不足或查不到时返回原因和仍可用的额度池。"""
-    pool = agent if agent != "antigravity" else f"antigravity:{'gemini' if model_family(agent, model) == 'gemini' else 'claude/gpt'}"
-    q = {p["name"]: max(w["used"] for w in p["windows"]) for p in pools()}  # 取各时间窗口中最高的
-    used = q.get(pool)
-    if used is not None and used <= QUOTA_LIMIT:
-        return None
-    left = [f"{k} 已用 {v:g}%" for k, v in q.items() if v <= QUOTA_LIMIT]
-    return (f"查不到 {pool} 的额度" if used is None else f"{pool} 的额度已用 {used:g}%"), left
 
 
 def launch(info: dict, agent: str, model: str | None, effort: str | None) -> tuple[str, str | None, str]:

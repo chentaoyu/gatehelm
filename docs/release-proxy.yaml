@@ -1,0 +1,62 @@
+    # 替换本机项目配置 environments.release 下从 deploy 到 rollback 的内容，保留 4 个空格的缩进。
+    # 先把 p 的占位符换成带端口的 HTTP 代理地址，再用 ap project save 保存。没换时四个命令都拒绝执行。
+    # 每次尝试只走这个代理，不检测、不直连。四个命令共用 &proxy 这段脚本，须整段替换。
+    deploy:
+    - name: 发布公开快照
+      cmd:
+      - bash
+      - -ec
+      - &proxy |
+        p='__HTTP_PROXY__'
+        [[ $p =~ ^http://[^[:space:]]+:[0-9]+/?$ ]] || { echo "代理地址未填写或格式不对，拒绝执行" >&2; exit 2; }
+        unset no_proxy NO_PROXY GIT_CONFIG_PARAMETERS BASH_ENV
+        export http_proxy=$p https_proxy=$p all_proxy=$p HTTP_PROXY=$p HTTPS_PROXY=$p ALL_PROXY=$p
+        # 各工具自己的配置优先于代理变量，下面逐个覆盖。
+        # Git 固定远端名，让 remote.origin.proxy 压过按网址设置的代理。只许用 HTTPS，避免改写成 SSH 后直连。
+        export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=http.proxy GIT_CONFIG_VALUE_0=$p
+        export GIT_CONFIG_KEY_1=remote.origin.proxy GIT_CONFIG_VALUE_1=$p GIT_ALLOW_PROTOCOL=https
+        export GIT_CONFIG_KEY_2=clone.defaultRemoteName GIT_CONFIG_VALUE_2=origin
+        # pnpm 的大写变量优先于小写。免代理留空会改读配置文件，所以填一个不存在的域名。
+        export CARGO_HTTP_PROXY=$p PNPM_CONFIG_HTTPS_PROXY=$p PNPM_CONFIG_HTTP_PROXY=$p PNPM_CONFIG_NO_PROXY=none.invalid
+        curl() { command curl -q "$@"; }
+        # gh 的套接字设置会绕过代理，又不能用变量覆盖，设了就拒绝执行。
+        gh() {
+          [ -z "$(command gh config get http_unix_socket)" ] || { echo "gh 设置了 http_unix_socket，拒绝执行" >&2; return 1; }
+          command gh "$@"
+        }
+        export -f curl gh
+        for i in 1 2 3 4; do
+          if bash -eo pipefail -c "$1"; then exit 0; fi
+          echo "第 $i 次没有成功"
+          sleep 5
+        done
+        exit 1
+      - _
+      - CI=true bash scripts/publish.sh "$AP_VERSION"
+      timeout_s: 1800
+    health:  # 退回后仍使用本次版本号，这里只确认线上有可用的最新版，精确核对放在 smoke
+      cmd:
+      - bash
+      - -ec
+      - *proxy
+      - _
+      - curl -fsSL --connect-timeout 10 --max-time 40 https://github.com/chentaoyu/gatehelm/releases/latest/download/latest.json | plutil -extract tag raw -o - - | grep -Eq "^v[0-9]+\.[0-9]+\.[0-9]+$"
+      wait_s: 600
+    smoke:
+    - name: 核对线上安装包
+      cmd:
+      - bash
+      - -ec
+      - *proxy
+      - _
+      - bash scripts/publish.sh "$AP_VERSION" --verify
+      timeout_s: 1200
+    rollback:
+    - name: 恢复上一正式版
+      cmd:
+      - bash
+      - -ec
+      - *proxy
+      - _
+      - bash scripts/publish.sh "$AP_VERSION" --withdraw
+      timeout_s: 600
