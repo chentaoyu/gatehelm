@@ -1,4 +1,4 @@
-/** 清单第 41、43 至 48 条和第 50 条。用例由主会话增减、另一家模型审查，见 docs/TESTING.md。 */
+/** 清单第 41、43 至 48、50 和 66 条。用例由主会话增减、另一家模型审查，见 docs/TESTING.md。 */
 import { readFileSync } from 'node:fs'
 import { expect, test as base, type Page, type Request, type Route } from '@playwright/test'
 import type { Milestone, Release, Task } from '../src/model'
@@ -383,4 +383,78 @@ test('键盘和中文输入法操作正常', only, async ({ page }) => {
   await waitForPopup(dialog(page))
   await page.keyboard.press('Escape')
   await expect(dialog(page)).toBeHidden()
+})
+
+const CONNECT = `本机已安装 Gatehelm（闸舵），命令是 ap，找不到时用 ~/.local/bin/ap。请按顺序做：
+1. 运行 ap clients 找到你自己的编号，用 ap clients --enable 编号 写入接入规则，再读一遍写入的规则。
+2. 用 ap import 导入当前项目。
+3. 核对项目配置并确认信任。
+4. 运行 ap next，然后告诉我项目情况和下一步。`
+const REQUEST = '用 Gatehelm 推进这个需求：【写下你想做的事】。先复述目标和不做什么，再立项推进，完成后在对话里向我汇报。'
+
+test('没有需求时首页带新用户走三步，按实际状态打勾，有需求后消失', only, async ({ page, noise }) => {
+  noise.push(FAILED)
+  for (const file of ['../../README.md', '../../site/index.html']) expect(readFileSync(new URL(file, import.meta.url), 'utf8')).toContain(CONNECT)
+  const writes: string[] = []
+  page.on('request', (r) => { if (r.method() !== 'GET') writes.push(`${r.method()} ${r.url()}`) })
+  type Copy = { works: boolean; got: string[] }
+  await page.addInitScript(() => {
+    const copy: Copy = (window as unknown as { __copy: Copy }).__copy = { works: false, got: [] }
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (x: string) => { if (!copy.works) throw new Error('denied'); copy.got.push(x) } } })
+    document.execCommand = () => false
+  })
+  const NAMES: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity', gemini: 'Gemini CLI', orca: 'Orca' }
+  const mac: { has?: string[] } = { has: ['claude', 'gemini', 'orca'] }
+  const empty = { projects: [], milestones: [], tasks: [], environments: [] }
+  const backend = await mockLive(page, liveState(empty))
+  await page.route('**/api/clients', (r) => (mac.has ? r.fulfill({ json: { clients: Object.entries(NAMES).map(([id, name]) => ({
+    id, name, tier: 1, category: id === 'orca' ? 'runtime' : 'agent', installed: mac.has!.includes(id), supportsProvision: id !== 'orca', provisioned: false, summary: '', installHint: `去装 ${name}` })) } })
+    : r.fulfill({ status: 500, json: {} })))
+  const step = (n: number, done: boolean) => page.getByRole('listitem', { name: new RegExp(`^第 ${n} 步 .+，${done ? '已完成' : '未完成'}$`) })
+  const refocus = () => page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  const title = page.getByRole('heading', { name: '开始使用 Gatehelm' })
+
+  // 缺第二家模型或缺 Orca 都不算齐，Gemini CLI 不能当第二家
+  await page.goto('/#/')
+  await expect(title).toBeVisible()
+  await expect(step(1, false)).toContainText('未检测到')
+  await expect(step(1, false)).toContainText('Claude Code')
+  mac.has = ['claude', 'codex']
+  await button(page, '重新检测').click()
+  await expect(step(1, false)).toContainText('去装 Orca')
+  await expect(step(2, false)).toBeVisible()
+  await expect(step(3, false)).toBeVisible()
+  mac.has = ['claude', 'codex', 'orca']
+  await refocus() // 装好后切回窗口，自动重读
+  await expect(step(1, true)).toBeVisible()
+  mac.has = undefined
+  await refocus()
+  await expect(step(1, false)).toContainText('暂时读不到环境') // 读不到就不能继续显示齐了
+
+  // 复制失败要如实说，成功时逐字一致
+  const copied = page.getByText('已复制', { exact: true })
+  await button(page, '复制连接提示词').click()
+  await expect(page.getByText('⌘C').first()).toBeVisible()
+  await expect(copied).toHaveCount(0)
+  await page.evaluate(() => { (window as unknown as { __copy: Copy }).__copy.works = true })
+  await button(page, '复制连接提示词').click()
+  await expect(copied.first()).toBeVisible()
+  await button(page, '复制需求提示词').click()
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __copy: Copy }).__copy.got)).toEqual([CONNECT, REQUEST])
+
+  backend.state = liveState({ ...empty, projects: [{ ...project, trusted: false }] })
+  await backend.push()
+  await expect(step(2, true)).toContainText('演示项目')
+  await expect(step(3, false)).toBeVisible()
+  // 只有主题或只有单独任务，都算已经开始用
+  for (const begun of [{ milestones: [topic('DA-T1', 1)] }, { tasks: [task('DA-1', '')] }]) {
+    backend.state = liveState({ ...empty, projects: [project] })
+    await backend.push()
+    await expect(title).toBeVisible()
+    backend.state = liveState({ ...empty, projects: [project], ...begun })
+    await backend.push()
+    await expect(page.getByRole('heading', { name: '项目（1）' })).toBeVisible()
+    await expect(title).toHaveCount(0)
+  }
+  expect(writes).toEqual([])
 })

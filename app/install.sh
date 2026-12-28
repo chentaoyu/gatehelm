@@ -6,6 +6,6 @@ export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 unset GATEHELM_DIST
 pnpm install --frozen-lockfile
 pnpm build
-app="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}/release/bundle/macos/Gatehelm Dev.app"
+app="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}/release/bundle/macos/Gatehelm 测试版.app"
 test -d "$app"
 printf '调试版已生成，请从构建目录打开：%s\n' "$app"

@@ -50,6 +50,10 @@ pre { margin: 0 0 12px; padding: 12px 16px; background: var(--code); border-radi
 .flow li { counter-increment: step; padding: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; }
 .flow li::before { content: "0" counter(step); display: block; font: 13px var(--mono); color: var(--accent); margin-bottom: 8px; }
 .flow p, .pair p, td { font-size: 14px; color: var(--muted); }
+#start .flow { grid-template-columns: minmax(0, 1fr); }
+#start .flow li::before { float: left; margin: 6px 12px 0 0; }
+#start pre { font: 14px/1.7 var(--mono); }
+#start li > :last-child { margin-bottom: 0; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; vertical-align: top; padding: 14px 12px 14px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
 thead th { font-weight: 500; color: var(--muted); font-size: 13px; }

@@ -51,6 +51,32 @@
       </details>
     </section>
 
+    <section class="wrap" id="start">
+      <h2>三步上手</h2>
+      <p>在 Claude Code、Codex 等 AI 对话里提需求，AI 会通过 Gatehelm 推进。这里只用来看进度。</p>
+      <ol class="flow">
+        <li>
+          <h3>检查环境</h3>
+          <p>打开 Gatehelm，在首页检查环境。自动派工需要 <a href="https://www.onorca.dev">Orca</a>，独立审查需要在 Claude Code、Codex、Antigravity 中安装至少两家。安装后请登录各客户端，再点“重新检测”。缺少 Orca 或第二家模型时，可以先做下面两步。</p>
+        </li>
+        <li>
+          <h3>连接 AI 并导入项目</h3>
+          <p>在你的项目目录里打开 AI 客户端，把这段话发给它。</p>
+          <pre>本机已安装 Gatehelm（闸舵），命令是 ap，找不到时用 ~/.local/bin/ap。请按顺序做：
+1. 运行 ap clients 找到你自己的编号，用 ap clients --enable 编号 写入接入规则，再读一遍写入的规则。
+2. 用 ap import 导入当前项目。
+3. 核对项目配置并确认信任。
+4. 运行 ap next，然后告诉我项目情况和下一步。</pre>
+        </li>
+        <li>
+          <h3>说出第一个需求</h3>
+          <p>在同一个对话里发送，把【】里的内容换成你想做的事。</p>
+          <pre>用 Gatehelm 推进这个需求：【写下你想做的事】。先复述目标和不做什么，再立项推进，完成后在对话里向我汇报。</pre>
+          <p>立项后这里会换成项目进度。想暂停时，对 AI 说“停”。</p>
+        </li>
+      </ol>
+    </section>
+
     <section class="wrap" id="flow">
       <h2>从一句需求到线上版本</h2>
       <ol class="flow">

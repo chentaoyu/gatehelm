@@ -1,4 +1,4 @@
-"""协作可靠：清单第 32 至 40、53、60 条。增减用例的规则见 docs/TESTING.md。"""
+"""协作可靠：清单第 32 至 40、53、60、67 条。增减用例的规则见 docs/TESTING.md。"""
 import json
 import os
 import shlex
@@ -190,6 +190,26 @@ def test_common_projects_import_without_running_their_code(p, tmp_path):
         if mode == "kubernetes":
             assert cfg["environments"]["local"]["workloads"] == {"api": ["deployment/api:server"]} and cfg["environments"]["local"]["namespace"] == "demo"
     assert not ran.exists()
+
+
+def test_next_steps_lead_a_new_user_to_the_first_request(p, repo):
+    home = p.home / "newcomer"
+    home.mkdir()
+    p.env["HOME"] = str(home)
+    p.kill()
+    p.ap("up")
+    steps = lambda: [x["do"] for x in got] if isinstance(got := p.ap("next")["next"], list) else []  # noqa: E731
+    first = steps()
+    assert len(first) == 2 and first[0].startswith("ap clients --enable") and first[1].startswith("ap import")
+    assert p.post("clients_provision", client_ids=["codex"], enable=True).status_code == 200
+    assert [x.split(" ")[1] for x in steps()] == ["import"]  # 写过规则就不再提
+
+    p.do("project_add", path=str(repo))
+    assert [x.split(" ")[1] for x in steps()] == ["trust"]  # 配置没确认，先不谈需求
+    setup(p, repo)
+    assert [x.startswith("ap topic add demo-app") for x in steps()] == [True]
+    add(p, None, "calc.py")
+    assert not any("ap topic add" in x or "ap import" in x for x in steps())  # 已经有任务，不再当新用户
 
 
 def test_inbox_lists_exactly_what_needs_attention(p, repo):

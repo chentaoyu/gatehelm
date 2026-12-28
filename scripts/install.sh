@@ -71,7 +71,7 @@ main() {
   2. 下载 .app.tar.gz 并用 SHA256SUMS.txt 校验
   3. 安装到 ${app}，执行 xattr -cr 清除 Gatekeeper 隔离属性
   4. 查找或安装 uv，初始化 ~/Library/Application Support/Gatehelm/.venv，安装 ~/.local/bin/ap 与 gatehelm
-  5. 启动服务和 App，打开 http://127.0.0.1:${port}/#/setup
+  5. 启动服务和 App，在 App 窗口里按三步指引开始使用
 本机：macOS $(sw_vers -productVersion)，${HOST_ARCH}
 PLAN
     return 0
@@ -163,8 +163,7 @@ install_app() {
   "${HOME}/.local/bin/ap" up </dev/null >"${tmp}/up.log" 2>&1 || up=$?
   open "${app}"
   if [ "${up}" = 0 ]; then
-    open "http://127.0.0.1:${port}/#/setup"
-    step "安装完成。「接入与环境」引导页：http://127.0.0.1:${port}/#/setup"
+    step "安装完成。请在 Gatehelm App 窗口里跟着「开始使用 Gatehelm」三步上手。"
   else
     cat "${tmp}/up.log" >&2
     die "App 已安装，但服务没有启动。端口 ${port} 可能被另一个实例占用，先在那边执行 ap down。"

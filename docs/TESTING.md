@@ -1,7 +1,7 @@
 # 测试清单与准入规则
 
 主会话自主交付，平台核对任务、审查、测试和发布证据。看板只读。
-测试只保护这个承诺，不逐个验证函数，不为覆盖率写用例。文末清单共 59 条，保留原编号，参数组不单独计数。
+测试只保护这个承诺，不逐个验证函数，不为覆盖率写用例。文末清单共 61 条，保留原编号，参数组不单独计数。
 
 ## 准入规则
 
@@ -132,3 +132,5 @@ cargo test --manifest-path app/src-tauri/Cargo.toml         # 桌面 App
 | 51 | 桌面 App | 首次启动和升级只安装一次，不覆盖已有命令 | [main.rs](../app/src-tauri/src/main.rs) |
 | 52 | 桌面 App | 只通知新事项，只能打开看板内的页面 | [inbox.rs](../app/src-tauri/src/inbox.rs) |
 | 65 | 桌面 App | 查询新版失败后很快重试，连续失败逐步拉长到 10 分钟，查到后恢复正常间隔 | [update.rs](../app/src-tauri/src/update.rs) |
+| 66 | 看板 | 没有需求时首页带新用户走三步，按实际环境和项目打勾，读不到环境不打勾，复制的提示词与 README、官网一致，有需求后消失 | [board.e2e.ts](../web/tests/board.e2e.ts) |
+| 67 | 协作 | 没有项目或没有需求时，`ap next` 依次给出写入规则、导入、确认信任、立项，不只回“没有待办” | [test_coordination.py](../server/tests/test_coordination.py) |

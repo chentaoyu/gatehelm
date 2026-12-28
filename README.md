@@ -2,7 +2,7 @@
 
 Gatehelm 是本地 AI 项目管理平台，只支持 macOS 桌面 App。你在 Claude Code、Codex 或 Orca 里和主会话对话，Gatehelm 负责任务、派工、验证、验收和发布，主会话自主推进，在对话里汇报。看板只读，可以查看进度、证据和日志。
 
-官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.4.2` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
+官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.5.0` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
 
 ## 安装
 
@@ -26,6 +26,36 @@ ap next      # 现在该做什么
 本机常驻安装版，全局命令 `ap` 和 `gatehelm` 都指向安装版。终端里找不到时，检查 `~/.local/bin` 是否在 `PATH` 里，必要时重装安装版。停止服务用 `ap down`。
 
 数据保存在 `~/Library/Application Support/Gatehelm`。
+
+## 三步上手
+
+在 Claude Code、Codex 等 AI 对话里提需求，AI 会通过 Gatehelm 推进。这里只用来看进度。
+
+### 1. 检查环境
+
+打开 Gatehelm，在首页检查环境。自动派工需要 [Orca](https://www.onorca.dev)，独立审查需要在 Claude Code、Codex、Antigravity 中安装至少两家。安装后请登录各客户端，再点“重新检测”。缺少 Orca 或第二家模型时，可以先做下面两步。
+
+### 2. 连接 AI 并导入项目
+
+在你的项目目录里打开 AI 客户端，把这段话发给它。
+
+```text
+本机已安装 Gatehelm（闸舵），命令是 ap，找不到时用 ~/.local/bin/ap。请按顺序做：
+1. 运行 ap clients 找到你自己的编号，用 ap clients --enable 编号 写入接入规则，再读一遍写入的规则。
+2. 用 ap import 导入当前项目。
+3. 核对项目配置并确认信任。
+4. 运行 ap next，然后告诉我项目情况和下一步。
+```
+
+### 3. 说出第一个需求
+
+在同一个对话里发送，把【】里的内容换成你想做的事。
+
+```text
+用 Gatehelm 推进这个需求：【写下你想做的事】。先复述目标和不做什么，再立项推进，完成后在对话里向我汇报。
+```
+
+立项后这里会换成项目进度。想暂停时，对 AI 说“停”。
 
 ## 更新 macOS 安装版
 
@@ -105,10 +135,10 @@ server/.venv/bin/ap up
 ```sh
 brew install rustup && rustup default stable   # 只需一次
 sh app/install.sh                              # 构建并打印调试版路径
-open "app/src-tauri/target/release/bundle/macos/Gatehelm Dev.app"
+open "app/src-tauri/target/release/bundle/macos/Gatehelm 测试版.app"
 ```
 
-Gatehelm Dev 连接调试实例，不写入“应用程序”，可与安装版同时运行。调试结束后从菜单栏退出，再用 `server/.venv/bin/ap down` 停止调试服务。
+Gatehelm 测试版 连接调试实例，不写入“应用程序”，可与安装版同时运行。调试结束后从菜单栏退出，再用 `server/.venv/bin/ap down` 停止调试服务。
 
 运行测试：
 

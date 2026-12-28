@@ -131,6 +131,14 @@ def probe_clients(home: Path | None = None) -> list[dict]:
     return rows
 
 
+def first_project_steps() -> list[dict]:
+    steps = []
+    if not any(c["provisioned"] for c in probe_clients()):
+        steps.append({"do": "ap clients --enable 编号", "why": "先运行 ap clients 找到当前客户端的编号，写入接入规则后再读一遍"})
+    steps.append({"do": "ap import 项目路径", "why": "导入当前项目，再核对项目配置并确认信任"})
+    return steps
+
+
 def clients_overview(home: Path | None = None) -> dict:
     items = probe_clients(home)
     agents = [x for x in items if x["category"] == "agent"]

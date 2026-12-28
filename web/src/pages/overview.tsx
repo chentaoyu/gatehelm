@@ -2,7 +2,8 @@ import { Link, useNavigate } from '@tanstack/react-router'
 import { Button, Card, Progress } from 'antd'
 import { DELIVERY, DEPLOY, HEALTH, QUOTA_LIMIT, clock, day, deployLabel, isClosed, liveIn, milestoneState, tokens, type Project } from '../model'
 import { InboxList, Mark, Activity, useInboxCount } from '../parts'
-import { store, useScoped } from '../store'
+import { live, store, useScoped, useStore } from '../store'
+import { Start } from './start'
 
 const POOL: Record<string, string> = { claude: 'Claude', codex: 'Codex', 'antigravity:gemini': 'Antigravity · Gemini', 'antigravity:claude/gpt': 'Antigravity · Claude 和 GPT' }
 
@@ -64,12 +65,14 @@ function ProjectCard({ p }: { p: Project }) {
 
 export function Overview() {
   const { projects, quota, poolPolicies } = useScoped()
+  const all = useStore()
+  const starting = live && !all.milestones.length && !all.tasks.length
   const policyByPool = new Map((poolPolicies ?? []).map((p) => [p.pool, p]))
   const count = useInboxCount()
   return (
     <div className="split">
       <div className="stack">
-        <h1 className="h1">项目（{projects.length}）</h1>
+        {starting ? <Start projects={all.projects} connected={all.connected} /> : <h1 className="h1">项目（{projects.length}）</h1>}
         {projects.map((p) => <ProjectCard key={p.id} p={p} />)}
         <Card size="small" title="模型额度（所有项目共用）">
           {quota.pools.length ? <ul className="rows">{quota.pools.map((q) => {

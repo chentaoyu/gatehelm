@@ -14,7 +14,7 @@ from . import git as g
 from . import proofs as evidence
 from . import test_admission as admission
 from .config import DATA, PROJECTS, URL, Refused, config_path, digest, kept_config, parse_config, state_fields
-from .db import Artifact, Decision, Dispatch, Event, Project, Run, Step, Task, hold_writes, log, now, read, tx
+from .db import Artifact, Decision, Dispatch, Event, Project, Run, Step, Task, Topic, hold_writes, log, now, read, tx
 from .redact import redact
 from .views import config_diff, run_view
 
@@ -624,11 +624,14 @@ def pending_decisions():
 @command
 def next_steps(actor: Actor, project: str | None = None) -> dict:
     """现在该做什么。最多 5 项，按紧急程度排列。"""
+    from .clients import first_project_steps
     from .topics import topic_steps
 
     out = []
     with read() as s:
         ps = {p.id: p for p in s.scalars(select(Project)) if not project or p.id == project}
+        if not ps and project is None:
+            return {"next": first_project_steps()}
         ts = list(s.scalars(select(Task).where(Task.project.in_(ps)).order_by(Task.updated_at)))
         for d in s.scalars(pending_decisions()):
             if not project or d.project == project:
@@ -668,6 +671,11 @@ def next_steps(actor: Actor, project: str | None = None) -> dict:
                 for d in t.depends_on if (dep := s.get(Task, d)) and dep.status == "cancelled"]
         out += [{"do": f"ap dispatch {t.id}", "why": t.title[:40]} for t in ts if t.status == "ready" and not missing_for_dispatch(s, t)]
         out += [{"do": f"ap edit {t.id}", "why": (missing_for_ready(t) or ["请确认任务要求"])[0]} for t in ts if t.status == "clarify"]
+        empty = configs.keys() - {t.project for t in ts}
+        if empty:
+            empty.difference_update(s.scalars(select(Topic.project).where(Topic.project.in_(empty))))
+            plans.extend({"do": f"ap topic add {pid} 名称 --goal 目标 --non-goals 边界 --design 设计 --plan 步骤 --exit 达成条件",
+                          "why": "先问用户想做什么，复述目标和不做什么，再立项"} for pid in sorted(empty))
     out += plans
     out.sort(key=lambda item: "wait" in item)
     if not out:

@@ -297,3 +297,18 @@ a.card-title:hover { color: var(--accent); }
 .ob-card .ant-card-head-title { min-width: 120px; }
 .ob-card .ant-card-head { padding-block: 4px; }
 .ob-wrap { flex-wrap: wrap; }
+
+/* 首次使用：小窗口也先显示上手步骤，再显示最近进展。 */
+.split:has(.start-steps) .side > :first-child { order: 0; }
+.start-steps { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow-wrap: anywhere; }
+.start-steps > li { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 12px; padding: 16px; }
+.start-steps > li + li { border-top: 1px solid var(--line); }
+.start-steps .between { min-height: 26px; }
+.start-steps > li > div > .meta:not(:empty) { margin-top: 6px; }
+.start-number { width: 26px; height: 26px; display: grid; place-content: center; border: 1px solid currentColor; border-radius: 50%; font-size: 13px; font-weight: 600; color: var(--accent); }
+.start-number.done { background: var(--ok); border-color: var(--ok); color: var(--panel); }
+.start-checks { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 4px 8px; margin: 8px 0 0; }
+.start-checks dt { color: var(--muted); }
+.start-checks dd { margin: 0; }
+.start-prompt { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 12px; padding: 10px 12px; margin-top: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.start-prompt pre { margin: 0; font: inherit; white-space: pre-wrap; user-select: text; }
