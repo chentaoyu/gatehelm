@@ -19,11 +19,12 @@ from xml.etree import ElementTree
 from dbos import DBOS
 from sqlalchemy import select
 
-from . import core, queue_limits
+from . import core, queue_limits, run_manifest
 from . import git as g
-from .config import DATA, PROJECTS, TOOLKITS, URL, Refused, digest, file_matches
+from .config import DATA, PROJECTS, TOOLKITS, URL, Refused, digest
 from .core import LABEL, Actor, blob, command, config_hash, get, number, trusted_config
 from .db import Artifact, Project, Run, Step, Task, bump, log, now, read, tx
+from .verification_plan import _default_steps, guard_runtime, plan, profile_hash, select_profile  # noqa: F401  集成和发布从这里取用
 
 DAY = 86_400_000
 KEEP = {"日志": 30, "图片": 30, "视频": 14, "报告": None}
@@ -63,83 +64,6 @@ def safe_env(environ=None) -> dict[str, str]:
     env = {k: environ[k] for k in PASS_ENV if k in environ}
     env["TMPDIR"] = safe_tmpdir(env.get("TMPDIR"))
     return env
-
-
-# ---------- 计划 ----------
-
-def _default_steps(cfg: dict) -> list[dict]:
-    """全量默认档位：若 verify_profiles.full 已声明则按其去重选步，否则运行 verify 全部步骤。"""
-    prof = (cfg.get("verify_profiles") or {}).get("full")
-    if not prof:
-        return cfg["verify"]
-    wanted = set(prof["steps"])
-    return [s for s in cfg["verify"] if s["name"] in wanted]
-
-
-def select_profile(cfg: dict, task_risk: str, changed_files: set[str], requested: str | None = None, *, trial: bool = False) -> tuple[str, list[dict], str]:
-    """按风险等级与实际改动路径选择验证档位：高风险强制全量，跨模块自动升档，只升不降；trial_only 档位仅试跑生效。"""
-    profiles = cfg.get("verify_profiles") or {}
-    full = _default_steps(cfg)
-    if requested == "default":
-        return "default", full, "显式要求全量默认档位"
-    if task_risk == "high":
-        if requested:
-            raise Refused("高风险任务禁止降档，只能执行全量 default 档位", next="去掉 --profile 或改用 --profile default")
-        return "default", full, "高风险任务强制全量默认档位"
-    if requested:
-        prof = profiles.get(requested)
-        if not prof:
-            usable = [n for n, p in profiles.items() if trial or not p.get("trial_only")]
-            raise Refused(f"项目未定义验证档位：{requested}", next=f"可选：default{('、' + '、'.join(usable)) if usable else ''}")
-        if prof.get("trial_only") and not trial:
-            raise Refused(
-                f"档位 {requested} 只用于试跑（trial_only），不能用于正式测试",
-                next="去掉 --profile 按正式规则选档，或加 --trial 试跑",
-            )
-        if changed_files:
-            outside = sorted(f for f in changed_files if not any(file_matches(f, pat) for pat in prof["match"]))
-            if outside:
-                raise Refused(f"改动超出档位 {requested} 允许范围，禁止降档", outside[:5], "改用 --profile default 运行全量验证")
-        wanted = set(prof["steps"])
-        return requested, [s for s in cfg["verify"] if s["name"] in wanted], f"显式选择档位 {requested}"
-    if profiles and changed_files:
-        candidates = [(name, prof) for name, prof in profiles.items() if name != "full" and (trial or not prof.get("trial_only"))]
-        if trial:
-            candidates = [x for x in candidates if x[1].get("trial_only")] + [x for x in candidates if not x[1].get("trial_only")]
-        for name, prof in candidates:
-            if all(any(file_matches(f, pat) for pat in prof["match"]) for f in changed_files):
-                wanted = set(prof["steps"])
-                return name, [s for s in cfg["verify"] if s["name"] in wanted], f"改动全部命中 {name}"
-    return "default", full, "全量默认档位"
-
-
-def guard_runtime(cfg: dict, project: str, base: str, sha: str, steps: list[dict]) -> list[dict]:
-    """改动会进入某个服务的镜像时，只有卫生检查的档位不够，升回全量默认档。没写 paths 的服务视为包含全部文件。"""
-    from .deploy_gates import touched
-    if any(x.get("use") != "hygiene" for x in steps):
-        return steps
-    paths = [y for x in (cfg.get("services") or {}).values() for y in x.get("paths") or ["**"]]
-    return _default_steps(cfg) if touched(project, base, sha, paths) else steps
-
-
-def profile_hash(whole: str, cfg: dict, steps: list[dict]) -> str:
-    """运行记录的配置摘要。全量档位沿用整份配置的摘要，其他档位带上实际步骤，两者不会相同。"""
-    names = [x["name"] for x in steps]
-    return whole if names == [x["name"] for x in _default_steps(cfg)] else digest(f"{whole}:{'|'.join(names)}".encode())
-
-
-def plan(cfg: dict, verify_steps: list[dict] | None = None, base: str | None = None) -> list[dict]:
-    selected = verify_steps if verify_steps is not None else cfg["verify"]
-    uses = [s["use"] for s in selected if s.get("use") in ("pytest", "playwright")]
-    steps = [{"name": "取出指定提交", "do": "checkout"}]
-    if uses:
-        steps.append({"name": "准备测试框架", "do": "toolkit", "uses": sorted(set(uses))})
-    for s in selected:
-        item = {**s, "do": "run", "test": bool(s.get("use") or s.get("report"))}
-        if s.get("use") == "hygiene" and base:
-            item["base"] = base
-        steps.append(item)
-    return [*steps, {"name": "保存结果", "do": "collect"}]
 
 
 def port() -> int:
@@ -411,6 +335,9 @@ def _run_step(n: int, i: int) -> bool:
             return False
         x.state, x.attempts, x.process, x.started_at = "running", x.attempts + 1, None, now()
         spec, project, task = x.spec, r.project, r.task
+        manifest = None
+        if spec["do"] == "run" and task and not r.release and not r.phase:
+            manifest = s.get(Step, (n, 0)).spec.get("manifest")
         s.flush()  # 必须先写入“执行中”，中断后才能识别
         s.expunge_all()
     bump()
@@ -439,6 +366,8 @@ def _run_step(n: int, i: int) -> bool:
             (rd / "out" / f"step-{i}.log").write_text(f"同一提交已在 {done} 通过这些测试，没有重复运行\n")
         elif spec["do"] == "run":
             cmd, extra = expand(spec, rd, i)
+            if manifest:
+                extra |= run_manifest.provide(manifest, rd / "out")
             if r.release:
                 from .deploy import step_env
                 extra = step_env(r.release) | extra
@@ -523,8 +452,10 @@ def _finish(n: int, ok: bool, abnormal: str | None = None) -> None:
         settle(s, r, "通过" if ok else "失败")
         t = s.get(Task, r.task) if r.task else None
         if t and ok and not r.trial and t.delivery and t.delivery["commit"] == r.commit and n > core.task_admin.evidence_floor(s, t.id)[1]:
-            t.verified = {"run": f"RUN-{n}", "commit": r.commit, "hash": r.tests_hash}
-            t.updated_at = now()
+            manifest = s.get(Step, (n, 0)).spec.get("manifest")
+            if not manifest or manifest["base"] == t.base:
+                t.verified = {"run": f"RUN-{n}", "commit": r.commit, "hash": r.tests_hash}
+                t.updated_at = now()
         if r.phase == "集成":
             from .integration import settle_integration
             settle_integration(s, n, ok, r.failures)
@@ -620,37 +551,47 @@ def test(actor: Actor, task: str, trial: bool = False, rerun: bool = False, prof
         if trial:
             if t.status not in ("running", "review", "accept"):
                 raise Refused(f"任务是“{LABEL[t.status]}”，不能试跑")
-            if t.status == "running" and g.worktree(task).exists() and g.git(g.worktree(task), "status", "--porcelain"):
+        elif t.status != "accept":
+            raise Refused(f"任务是“{LABEL[t.status]}”，查验通过后才能正式运行", next=f"开发中可用 ap test {task} --trial")
+        if t.status == "running":
+            wt = g.worktree(task)
+            if g.git(wt, "status", "--porcelain"):
                 raise Refused("工作目录有未提交改动，流水线只测试已提交的 HEAD", ["请先在工作目录 git commit，再运行 ap test --trial"])
-            commit = t.delivery["commit"] if t.delivery and t.status != "running" else g.git(g.worktree(task), "rev-parse", "HEAD")
-            tests = g.tests_hash(p.id, cfg, commit)
-            missing = [] if tests else ["没有测试代码"]
+            commit = g.git(wt, "rev-parse", "HEAD")
         else:
-            if t.status != "accept":
-                raise Refused(f"任务是“{LABEL[t.status]}”，查验通过后才能正式运行", next=f"开发中可用 ap test {task} --trial")
-            tests, commit = core.current_tests(s, t), t.delivery["commit"]
+            commit = (t.delivery or {}).get("commit")
+            if not commit:
+                raise Refused("还没有提交代码")
+        changed_files = g.changed_between(p.id, t.base, commit)
+        tests = g.tests_hash(p.id, cfg, commit)
+        missing = [] if tests else ["没有测试代码"]
+        if not trial:
             missing = core.missing_for_verify(t, tests)
         if missing:
             raise Refused("不能运行测试", missing)
         if shutil.disk_usage(DATA).free < 1_000_000_000:
             raise Refused("磁盘剩余空间不足 1 GB，未启动")
-        changed_files = g.changed(g.worktree(task), t.base) if t.base and g.worktree(task).exists() else set()
         prof_name, selected_steps, prof_reason = select_profile(cfg, t.risk, changed_files, profile, trial=trial)
         cfg_h = config_hash(p) if prof_name == "default" else digest(f"{config_hash(p)}:{prof_name}".encode())
         same = select(Run).where(Run.task == task, Run.commit == commit, Run.tests_hash == tests, Run.config_hash == cfg_h, Run.trial.is_(trial))
-        same = same.where(Run.n > core.task_admin.evidence_floor(s, task)[1])
+        # 基线也是命令输入。旧运行仍能续跑和查看，但不能证明本次清单。
+        same = same.join(Step).where(Step.i == 0, Step.spec["manifest"]["base"].as_string() == t.base,
+                                     Run.n > core.task_admin.evidence_floor(s, task)[1])
         old = s.scalar(same.where(Run.status.in_(("运行中",) if rerun else ("运行中", "通过"))).order_by(Run.n.desc()))
         if old:
             log(s, p.id, f"提交和测试都没有变化，复用 RUN-{old.n}（档位 {prof_name}）", task=task, actor="流水线")
             if old.status == "通过" and not trial:
                 t.verified = {"run": f"RUN-{old.n}", "commit": commit, "hash": tests}
-            return {"run": f"RUN-{old.n}", "reused": True, "status": old.status, "profile": prof_name}
+            saved = s.get(Step, (old.n, 0)).spec["manifest"]
+            return {"run": f"RUN-{old.n}", "reused": True, "status": old.status, **run_manifest.summary(saved)}
         r = Run(project=p.id, task=task, commit=commit, tests_hash=tests, config_hash=cfg_h, trial=trial, trigger=actor.label, status="运行中",
                 started_at=now(), failures=[])
         s.add(r)
         s.flush()
         steps = plan(cfg, selected_steps, base=t.base)
-        steps[0]["tests"] = cfg["tests"]
+        manifest = {"base": t.base, "commit": commit, "files": sorted(changed_files), "trial": trial, "risk": t.risk,
+                    "profile": prof_name, "profile_reason": prof_reason, "steps": [x["name"] for x in selected_steps]}
+        steps[0].update(tests=cfg["tests"], manifest=manifest)
         s.add_all(Step(run=r.n, i=i, name=x["name"], spec=x, state="pending", attempts=0) for i, x in enumerate(steps))
         log(s, p.id, f"启动 RUN-{r.n}{'（试跑）' if trial else ''}（档位 {prof_name}：{prof_reason}），提交 {commit[:7]}",
             task=task, source=actor.source, actor=actor.label)
@@ -663,7 +604,7 @@ def test(actor: Actor, task: str, trial: bool = False, rerun: bool = False, prof
     for cancelled in replaced:
         _cleanup_cancelled(*cancelled)
     queue_limits.wake()
-    return {"run": f"RUN-{n}", "status": "运行中", "profile": prof_name, "profile_reason": prof_reason, "next": f"ap run RUN-{n} --wait"}
+    return {"run": f"RUN-{n}", "status": "运行中", **run_manifest.summary(manifest), "next": f"ap run RUN-{n} --wait"}
 
 
 def relaunch_missing() -> None:
@@ -699,10 +640,18 @@ def receipt(r: Run, steps: list[Step], arts: list[Artifact], previous=None) -> d
     if r.task and not r.trial and r.finished_at and r.tests and "total" in r.tests:
         base.update({k: v["total"] - v.get("skipped", 0) for k, v in (("executed", r.tests), ("previousExecuted", previous)) if v and "total" in v})
     tail = {"artifacts": kinds, "url": f"{URL}/#/runs/RUN-{r.n}", **({"excerpt": f"ap excerpt {logs[0]} --grep 关键字"} if logs else {})}
+    manifest = steps[0].spec.get("manifest") if steps else None
+    details = run_manifest.summary(manifest) if manifest else {}
     for count, length in ((3, 100), (3, 40), (1, 40), (0, 0)):
         some = [{"name": _clip(f["name"], 40), "message": _clip(f["message"], length)} for f in r.failures[:count]]
         more = len(r.failures) - count
         out = {**base, **({"failures": some} if some else {}), **({"more_failures": more} if more > 0 else {}), **tail}
+        if details and _size(out | details) <= RECEIPT_LIMIT:
+            out.update(details)
+            preview = {"files_preview": [redact(f) for f in manifest["files"][:5]]}
+            if _size(out | preview) <= RECEIPT_LIMIT:
+                out.update(preview)
+            return out
         if _size(out) <= RECEIPT_LIMIT:
             return out
     return {"run": f"RUN-{r.n}", "status": r.status, "url": tail["url"]}

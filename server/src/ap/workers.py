@@ -13,7 +13,7 @@ import typer
 from sqlalchemy import select
 
 from . import git as g
-from . import limits, proofs, test_admission
+from . import limits, proofs, review_policy
 from .clients import UPDATE_GUARD
 from .config import DATA, PORT, PROJECTS, Refused, digest, install_mode, scope_matches
 from .core import (
@@ -264,23 +264,30 @@ def dispatch_review(actor: Actor, task: str, tool: str, model: str = "未提供"
         ds = dispatches(s, task)
         if retry_of:
             check_retry(ds, retry_of)
+        p = s.get(Project, t.project)
+        rule = review_policy.rule_for(p, t)
         old = next((d for d in ds if d.kind == "审查" and d.state == "running"), None)
         if old:
             if old.n <= task_admin.evidence_floor(s, task)[0]:
                 raise Refused(f"审查 D-{old.n} 派出后要求已修订，请核实旧审查是否结束", next=f"ap worker D-{old.n}")
+            if rule:
+                review_policy.check_reviewer(rule, t, ds, old)
             return {"task": task, "dispatch": f"D-{old.n}", "existing": True}
         validate_model_guard(None if model in ("", "默认", "未提供") else model, t.risk, s)
-        family = family or model_family(tool.lower(), model)
-        test_admission.check_family(t, ds, family)
-        require_active(s.get(Project, t.project))
-        trusted_config(s.get(Project, t.project))
+        family = family or (review_policy.named(model) if rule else model_family(tool.lower(), model))
+        review_policy.check_reviewer(rule, t, ds, review_policy.Who(tool, model, family))
+        if rule:  # 随派工保存，事后能查到当时按哪条规则派出
+            family = review_policy.named(model)
+            route_reason = " · ".join(x for x in (route_reason.removesuffix(f" · {rule}")[:200], rule) if x)
+        require_active(p)
+        trusted_config(p)
         eff_pool = pool or pool_of(tool.lower(), "" if model in ("默认", "未提供") else model)
         d = Dispatch(task=task, kind="审查", tool=tool, model=model, family=family,
                      pool=eff_pool, effort=effort or None, role=role or "qa", route_reason=route_reason[:300] if route_reason else None,
                      state="running", action="准备审查", started_at=now(), last_beat=now(), tests_hash=current_tests(s, t))
         s.add(d)
         s.flush()
-        log(s, t.project, f"派工 D-{d.n}：{tool} 独立审查", task=task, category="Worker", source=actor.source, actor=actor.label)
+        log(s, t.project, f"派工 D-{d.n}：{tool} 独立审查{f'，{rule}' if rule else ''}", task=task, category="Worker", source=actor.source, actor=actor.label)
         return {"task": task, "dispatch": f"D-{d.n}", "path": str(g.worktree(task))}
 
 
@@ -383,7 +390,7 @@ def _choose(task: str, agent: str | None, model: str | None, effort: str | None,
 
     pool, route_reason = "", ""
     if auto:
-        rec = call("route", task=task, review=review, role=role, quota_pools=pools())
+        rec = call("route", task=task, review=review, role=role, quota_pools=pools(), model=model)
         agent, model, effort = rec["agent"], model or rec["model"], effort or rec["effort"]
         pool, route_reason = rec["pool"], rec["reason"]
     elif not manual and not skip_quota:
@@ -393,7 +400,7 @@ def _choose(task: str, agent: str | None, model: str | None, effort: str | None,
                  "next": "换一个 --agent 或 --model，或用 ap pool list 检查额度池"}, 2)
         pool = qchk.get("pool", "")
     who = {"tool": {"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity"}.get(agent, agent), "model": model or "默认",
-           "family": model_family(agent, model or ""), "pool": pool, "effort": effort or "", "role": role, "route_reason": route_reason}
+           "pool": pool, "effort": effort or "", "role": role, "route_reason": route_reason}
     return agent, model, effort, who
 
 

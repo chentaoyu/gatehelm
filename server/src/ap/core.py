@@ -12,10 +12,12 @@ from sqlalchemy.orm import Session
 from . import config, limits
 from . import git as g
 from . import proofs as evidence
+from . import review_policy as policy
 from . import test_admission as admission
 from .config import DATA, PROJECTS, URL, Refused, config_path, digest, kept_config, parse_config, state_fields
 from .db import Artifact, Decision, Dispatch, Event, Project, Run, Step, Task, Topic, hold_writes, log, now, read, tx
 from .redact import redact
+from .review_policy import review_gap as review_gap  # 计分和耗时统计从这里导入
 from .views import config_diff, run_view
 
 Risk = Literal["low", "medium", "high"]
@@ -152,7 +154,8 @@ def missing_for_close(s: Session, t: Task, risk_left: str = "") -> list[str]:
     elif t.verified["commit"] != (t.delivery or {}).get("commit") or t.verified["hash"] != current:
         out.append("验证流水线跑的不是当前提交和测试代码")
     review_floor, _ = task_admin.evidence_floor(s, t.id)
-    out += review_gap([d for d in ds if d.kind != "审查" or d.n > review_floor], t)
+    valid = [d for d in ds if d.kind != "审查" or d.n > review_floor]
+    out += policy.close_gap(policy.rule_for(s.get(Project, t.project), t), valid, t)
     out += missing_for_verify(t, current)
     if t.verified:
         r = s.get(Run, number(t.verified["run"], "RUN")) if t.verified.get("run") else None
@@ -162,16 +165,6 @@ def missing_for_close(s: Session, t: Task, risk_left: str = "") -> list[str]:
     if not risk_left.strip():
         out.append("没有写明剩余风险")
     return out
-
-
-def review_gap(ds: list[Dispatch], t: Task) -> list[str]:
-    builders = admission.builder_families(ds)
-    reviews = [d for d in ds if d.kind == "审查" and d.outcome == "已核收"]
-    if t.risk == "high" or (t.delivery or {}).get("testCases"):
-        return [] if any(d.family not in builders for d in reviews) else [("高风险任务" if t.risk == "high" else "附清单的交付") + "缺少不同模型家族的审查"]
-    if reviews or (t.risk == "low" and t.exempt):
-        return []
-    return ["没有审查，也没写豁免理由" if t.risk == "low" else "缺少独立审查"]
 
 
 def move(s: Session, t: Task, status: str, actor: Actor, text: str, category="任务"):
@@ -325,6 +318,7 @@ def dispatch(actor: Actor, task: str, tool: str, model: str = "未提供", famil
         validate_model_guard(None if model in ("", "默认", "未提供") else model, t.risk, s)
         missing = missing_for_dispatch(s, t)
         pid, p = t.project, s.get(Project, t.project)
+        family = policy.check_builder(policy.rule_for(p, t), policy.Who(tool, model, family))
         seen = task_admin.edit_digest(t)
     if missing:
         refuse(pid, task, "派工", missing)
@@ -417,6 +411,8 @@ def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_
             raise Refused("交付检查期间验收标准或交付记录有变，请核对后重新交付")
         t.base = base
         admitted = admission.admit(s, t, actor, scan, cases)
+        if rule := policy.rule_for(s.get(Project, t.project), t):
+            admitted["reviewPolicy"] = rule
         t.delivery = {"branch": f"ap/{task}", "commit": commit, "files": len(files), "merged": False, "summary": summary, **admitted, **records}
         receipt = evidence.publish(t, stage, actor.kind == "worker", undo)
         for d in dispatches(s, task):
@@ -457,8 +453,9 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
             raise Refused("要求已修订，须由修订后派出的审查 Worker 重新审查", next=f"核实旧审查已结束后，运行 ap dispatch {task} --review --auto")
         if mine and (mine.tests_hash != current_tests(s, t) or g.git(g.worktree(task), "status", "--porcelain")):
             raise Refused("审查期间文件被改动", ["审查者不能修改代码或测试"], "还原改动，或请主会话重新派审查")
-        if verdict == "pass" and (t.delivery or {}).get("testCases") and (not mine or mine.kind != "审查" or mine.task != task or exempt):
-            raise Refused("附清单的交付必须由独立异构审查 Worker 核对，不能豁免")
+        rule = policy.rule_for(s.get(Project, t.project), t)
+        if rule or verdict == "pass":
+            policy.check_verdict(rule, t, ds, mine, exempt)
         if not mine and not exempt and t.risk != "low":
             raise Refused("中、高风险任务的审查须由平台派出的 Worker 登记", next=f"ap dispatch {task} --review --agent …")
         if exempt:
@@ -475,8 +472,6 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
             if tokens is None and not no_tokens:
                 raise Refused("没有用量，也没写原因", next="加 --tokens 数字，或 --no-tokens 原因")
             fam = family or tool.lower()
-            if verdict == "pass":
-                admission.check_family(t, ds, fam)
             d = mine or Dispatch(task=task, kind="审查", tool=tool, model=model, family=fam, started_at=now())
             done_at = now()
             d.state, d.action, d.last_beat, d.finished_at, d.outcome, d.problem = "finished", note[:200] or "审查完成", done_at, done_at, "已核收", None
@@ -502,7 +497,9 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
         if last:
             last.outcome = "通过"
         t.test_review = {"by": by, "hash": current_tests(s, t), "commit": t.delivery["commit"]}
-        move(s, t, "accept", actor, f"审查通过（{by}），测试代码已锁定")
+        if rule:
+            t.test_review["dispatch"] = mine.n
+        move(s, t, "accept", actor, f"审查通过（{by}），测试代码已锁定{f'，{rule}' if rule else ''}")
         return {"task": task, "status": LABEL["accept"], "next": f"ap test {task} --wait"}
 
 

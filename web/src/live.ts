@@ -1,40 +1,64 @@
+import { stateRefresh } from './refresh'
 import type { Sample, State, View } from './store'
+import { whileVisible } from './visibility'
 
 /** 真实后台的数据源。方法与示例数据源相同，只是返回 Promise。 */
 export function createLive(first: State): Sample {
-  let view: View = { ...first, connected: true, syncedAt: Date.now(), project: 'all' }
+  let offline = navigator.onLine === false
+  let view: View = { ...first, connected: !offline, syncedAt: Date.now(), project: 'all' }
   const listeners = new Set<() => void>()
   const set = (change: Partial<View>) => { view = { ...view, ...change }; listeners.forEach((f) => f()) }
-  let asked = 0
+  const failed = () => set({ connected: false })
+  const reads = stateRefresh((state) => set({ ...state, connected: true, syncedAt: Date.now() }), failed)
+  let visible = false
   let streamDown = false
-  const refresh = async () => {
-    const mine = ++asked
-    try {
-      const r = await fetch('/api/state', { cache: 'no-store', signal: AbortSignal.timeout(15000) })
-      if (!r.ok) throw new Error('读取数据失败')
-      const state = await r.json() as State
-      if (mine !== asked) return // 较早发出的请求晚到时丢弃
-      set({ ...state, connected: !streamDown && globalThis.navigator?.onLine !== false, syncedAt: Date.now() })
-    } catch (e) {
-      if (mine !== asked) return
-      set({ connected: false })
-      throw e
-    }
-  }
-  const sync = () => { refresh().catch(() => {}) }
-  const stream = new EventSource('/api/stream')
-  stream.addEventListener('change', () => { streamDown = false; sync() })
-  const disconnect = () => {
-    ++asked // 丢弃断线前发出的读取
-    set({ connected: false })
-  }
-  stream.onerror = () => { streamDown = true; disconnect() }
-  globalThis.addEventListener?.('offline', disconnect)
-  globalThis.addEventListener?.('online', sync)
+  const ready = () => visible && !document.hidden && !streamDown && !offline
+  const sync = () => { if (ready()) reads.sync() }
+  const disconnect = () => { reads.cancel(); failed() }
+  const refresh = () => ready() ? reads.refresh() : Promise.reject(new Error('当前无法刷新'))
 
+  const listen = () => {
+    offline = navigator.onLine === false
+    const stream = new EventSource('/api/stream')
+    // 服务端在每次建立连接时都会推送 change，包括断线重连。
+    const change = () => { streamDown = false; sync() }
+    const down = () => { offline = true; disconnect() }
+    const up = () => { offline = false; sync() }
+    stream.addEventListener('change', change)
+    stream.onerror = () => { streamDown = true; disconnect() }
+    window.addEventListener('offline', down)
+    window.addEventListener('online', up)
+    let resume = document.hidden
+    const unwatch = whileVisible(() => {
+      visible = true
+      if (resume) sync()
+      resume = true
+      return () => { visible = false; reads.cancel() }
+    })
+    const unload = (event: PageTransitionEvent) => { if (!event.persisted) stop() }
+    window.addEventListener('pagehide', unload)
+    const stop = () => {
+      unwatch()
+      stream.removeEventListener?.('change', change)
+      stream.onerror = null
+      stream.close()
+      window.removeEventListener('offline', down)
+      window.removeEventListener('online', up)
+      window.removeEventListener('pagehide', unload)
+    }
+    return stop
+  }
+  let stop: (() => void) | undefined
   return {
     get: () => view,
-    subscribe: (f: () => void) => { listeners.add(f); return () => { listeners.delete(f) } },
+    subscribe: (f: () => void) => {
+      listeners.add(f)
+      stop ??= listen()
+      return () => {
+        listeners.delete(f)
+        if (!listeners.size) { stop?.(); stop = undefined }
+      }
+    },
     selectProject: (project: string) => set({ project }),
     refresh,
   }
@@ -45,8 +69,8 @@ class Refused extends Error { constructor(message: string, public missing: strin
 /** 给界面看的错误说明：带上门禁缺少的内容 */
 export const errorText = (e: unknown) => [(e as Error).message, ...(e instanceof Refused ? e.missing : [])].filter(Boolean).join('；')
 
-export const readRunStatus = (run: string) => request('/api/do/run_status', {
-  method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AP-Web': '1' }, body: JSON.stringify({ run }),
+export const readRunStatus = (run: string, signal: AbortSignal) => request('/api/do/run_status', {
+  method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AP-Web': '1' }, body: JSON.stringify({ run }), signal,
 })
 
 export const readReleasePreview = (query: string, signal: AbortSignal) => request('/api/do/release_preview', {

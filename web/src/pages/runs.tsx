@@ -1,13 +1,14 @@
 import { CheckCircleFilled, ClockCircleOutlined, CloseCircleFilled, LoadingOutlined, MinusCircleOutlined, PauseCircleOutlined } from '@ant-design/icons'
 import { Link, useParams } from '@tanstack/react-router'
 import { Alert, Button, Card, Image, Result, Table } from 'antd'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { stripAnsi } from '../ansi'
 import { clock, day } from '../model'
 import { readRunStatus } from '../live'
 import { RUN, bytes, missingForVerify, queueLabel, receipt, type Artifact, type Run, type StepState } from '../pipeline'
 import { Mark, SourceTag } from '../parts'
 import { live, useScoped, useStore } from '../store'
+import { readVisible, whileVisible } from '../visibility'
 
 export const icon: Record<StepState, React.ReactNode> = {
   pass: <CheckCircleFilled style={{ color: 'var(--ok)' }} />, fail: <CloseCircleFilled style={{ color: 'var(--bad)' }} />,
@@ -49,33 +50,54 @@ function Preview({ a }: { a: Artifact }) {
 const SHOW = 200_000
 export function TextFile({ a }: { a: Artifact }) {
   const [text, setText] = useState(() => (a.text === undefined ? undefined : stripAnsi(a.text) || '（没有输出）'))
+  const { url, text: inline } = a
   useEffect(() => {
-    if (a.text !== undefined) { setText(stripAnsi(a.text) || '（没有输出）'); return }
-    if (!a.url) return
-    let gone = false
-    fetch(a.url).then((r) => (r.ok ? r.text() : Promise.reject(new Error()))).then((t) => {
-      if (gone) return
-      const clean = stripAnsi(t)
+    if (inline !== undefined) { setText(stripAnsi(inline) || '（没有输出）'); return }
+    if (!url) return
+    return readVisible(async (signal) => {
+      const r = await fetch(url, { signal })
+      if (!r.ok) throw new Error()
+      return stripAnsi(await r.text())
+    }, (clean) => {
       setText(clean.length > SHOW ? `只显示最后一部分，完整内容请点“打开原文件”\n…\n${clean.slice(-SHOW)}` : clean || '（没有输出）')
-    }).catch(() => { if (!gone) setText('读取失败，文件可能已到期清理') })
-    return () => { gone = true }
-  }, [a])
+    }, () => setText('读取失败，文件可能已到期清理'))
+  }, [inline, url])
   return <pre className="log" tabIndex={0} aria-label={a.name}>{text ?? '正在读取…'}</pre>
 }
 
 /** 正在执行的步骤的日志，每 2 秒刷新。停在末尾时自动跟随，向上翻看时不打断 */
 export function LiveLog({ id, step }: { id: string; step?: number }) {
+  const url = `/api/runs/${id}/log${step === undefined ? '' : `?step=${step}`}`
+  return <LogTail key={url} url={url} />
+}
+
+function LogTail({ url }: { url: string }) {
   const [log, setLog] = useState<{ step: string; text: string; bytes: number }>()
   const box = useRef<HTMLPreElement>(null)
   const follow = useRef(true)
-  useEffect(() => {
-    let gone = false
-    const load = () => fetch(`/api/runs/${id}/log${step === undefined ? '' : `?step=${step}`}`).then((r) => (r.ok ? r.json() : Promise.reject(new Error()))).then((x) => { if (!gone) setLog(x) }).catch(() => {})
+  const previous = useRef<string>(undefined)
+  useEffect(() => whileVisible(() => {
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    const load = async () => {
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
+        const r = await fetch(url, { cache: 'no-store', signal })
+        if (r.ok) {
+          const data = await r.json()
+          if (!signal.aborted) setLog(data)
+        }
+      } catch { /* 下次轮询重试，保留已经读到的日志 */ }
+      if (!controller.signal.aborted) timer = setTimeout(load, 2000)
+    }
     void load()
-    const timer = setInterval(load, 2000)
-    return () => { gone = true; clearInterval(timer) }
-  }, [id, step])
-  useEffect(() => { if (follow.current && box.current) box.current.scrollTop = box.current.scrollHeight }, [log])
+    return () => { controller.abort(); clearTimeout(timer) }
+  }), [url])
+  useLayoutEffect(() => {
+    if (previous.current !== log?.step) follow.current = true
+    previous.current = log?.step
+    if (follow.current && box.current) box.current.scrollTop = box.current.scrollHeight
+  }, [log])
   return (
     <Card size="small" title={`实时日志${log?.step ? ` · ${log.step}` : ''}`} extra={<span className="muted">{log ? `${bytes(log.bytes)}，显示末尾` : ''}</span>}>
       <pre ref={box} className="log" tabIndex={0} aria-label="实时日志" onScroll={(e) => { const x = e.currentTarget; follow.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40 }}>{stripAnsi(log?.text ?? '') || '还没有输出'}</pre>
@@ -87,25 +109,27 @@ export const took = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} 分 ${Math.
 
 function QueueNotice({ since }: { since: number }) {
   const [now, setNow] = useState(Date.now)
-  useEffect(() => {
+  useEffect(() => whileVisible(() => {
+    setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [])
+  }), [])
   return <Alert type="info" showIcon title="前面的测试结束后自动开始" description={`已排队 ${took(Math.max(0, Math.floor((now - since) / 1000)))}`} />
 }
 
 /** 真实后台时显示 Agent 实际收到的回执，示例数据时在本地生成 */
 function useReceipt(run?: Run) {
-  const [text, setText] = useState<string>()
+  const [result, setResult] = useState<{ key: string; text: string }>()
+  const id = run?.id
   const key = run && `${run.id} ${run.status} ${run.steps.map((s) => s.state).join()}`
   useEffect(() => {
-    if (!run || !live) return
-    let gone = false
-    readRunStatus(run.id).then((r) => { if (!gone) setText(JSON.stringify(r)) }).catch(() => { if (!gone) setText('读取失败') })
-    return () => { gone = true }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key])
-  return live ? text ?? '正在读取…' : run ? receipt(run) : ''
+    if (!id || !key || !live) return
+    return readVisible((signal) => readRunStatus(id, signal),
+      (r) => setResult({ key, text: JSON.stringify(r) }),
+      () => setResult({ key, text: '读取失败' }))
+  }, [id, key])
+  if (!live) return run ? receipt(run) : ''
+  return result && result.key === key ? result.text : '正在读取…'
 }
 
 /** 先看失败步骤的日志，没有失败时看测试日志，准备步骤的日志放在最后 */
@@ -152,7 +176,7 @@ export function RunPage() {
       {run.queue && <QueueNotice since={run.queue.since} />}
       <div className="split">
         <div className="stack">
-          {live && run.status === '运行中' && !run.queue && <LiveLog id={run.id} />}
+          {live && run.status === '运行中' && !run.queue && <LiveLog key={run.steps.findIndex((s) => s.state === 'running')} id={run.id} />}
           <Card size="small" title={`运行结果（${run.artifacts.length} 份，${bytes(total(run))}）`}>
             {shown ? <div className="stack" style={{ gap: 12 }}>
               <div className="between" style={{ justifyContent: 'flex-start' }}>

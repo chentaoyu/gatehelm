@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { Mark } from '../parts'
 import { live, useStore } from '../store'
 
-export const VERSION = '1.5.3'
+export const VERSION = '1.5.4'
 export const WEBSITE_URL = 'https://chentaoyu.github.io/gatehelm/'
 export const REPO_URL = 'https://github.com/chentaoyu/gatehelm'
 

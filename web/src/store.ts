@@ -28,7 +28,7 @@ export function createStore() {
   }
 }
 
-export type Sample = ReturnType<typeof createStore>
+export type Sample = Omit<ReturnType<typeof createStore>, 'refresh'> & { refresh: () => void | Promise<void> }
 export let store: Sample = createStore()
 export let live = false
 /** 由平台服务打开时使用真实数据；单独打开原型时没有后台，继续用示例数据 */

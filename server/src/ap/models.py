@@ -218,6 +218,15 @@ def is_small_model(s: Session, model_id: str) -> bool:
     return any(r.is_small for r in rows)
 
 
+def supports_override(s: Session, pool: str, model: str, family: str) -> bool:
+    """显式指定模型时按目录选池，离线时按各池提供的家族选池。"""
+    rows = list(s.scalars(select(ModelCatalog).where(ModelCatalog.model_id == model)))
+    if rows:
+        return any(r.pool == pool and r.available and not r.disabled for r in rows)
+    return family in {"claude": ("claude",), "codex": ("gpt",), "antigravity:gemini": ("gemini",),
+                      "antigravity:claude/gpt": ("claude", "gpt")}.get(pool, ())
+
+
 def resolve_tier(s: Session, pool: str, tier: Literal["lead", "sub"]) -> tuple[str, str, str, str]:
     """返回 (agent, model, effort, source)，source 为 pin / catalog / fallback。"""
     pref_effort = "high" if tier == "lead" else "medium"

@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 
 from .config import Refused
 from .core import Actor, command, dispatches, get
-from .db import PoolPolicy, Task, bump, log, now, read, tx
-from .test_admission import builder_families
+from .db import PoolPolicy, Project, Task, bump, log, now, read, tx
+from .review_policy import Who, advice, builder_families, builders, named, objections, rule_for
 
 POOLS = ("claude", "codex", "antigravity:gemini", "antigravity:claude/gpt")
 DEFAULT_MIN_REMAINING = 1.0  # 默认剩余下限 1%（已用 > 99% 停派）
@@ -170,14 +170,15 @@ def check_quota(s: Session, agent: str, model: str, quota_pools: list[dict], now
 
 
 def recommend(s: Session, task_id: str, *, review: bool = False, role: str = "general",
-              quota_pools: list[dict] | None = None, now_ms: int | None = None) -> dict:
+              quota_pools: list[dict] | None = None, now_ms: int | None = None, override: str | None = None) -> dict:
     """按 pace 策略与异构约束推荐最佳派工候选。"""
     from . import models as mod_cat
     from .workers import model_family
 
     t = get(s, Task, task_id, "任务")
     ds = dispatches(s, task_id)
-    builders = builder_families(ds)
+    rule = rule_for(s.get(Project, t.project), t)
+    families = builders(ds)[0] if rule and review else builder_families(ds)
     tier = "lead" if (review or t.risk in ("medium", "high")) else "sub"
     pref_key = "qa" if review else (role if role in ROLE_PREFERENCE else "general")
     order = {p: i for i, p in enumerate(ROLE_PREFERENCE[pref_key])}
@@ -188,17 +189,36 @@ def recommend(s: Session, task_id: str, *, review: bool = False, role: str = "ge
         if not e["available"]:
             continue
         agent, model, effort, _src = mod_cat.resolve_tier(s, e["pool"], tier)
-        fam = model_family(agent, model)
-        same_family = bool(review and builders and fam in builders)
-        if same_family and t.risk == "high":
+        if rule and override:
+            model = override
+        fam = named(model) if rule else model_family(agent, model)
+        # 普通项目保留原有推荐顺序；高风险仍排除同族，清单另在派出、核收和关闭时硬校验。
+        why = objections(rule, t, ds, Who(agent, model, fam)) if review and (rule or t.risk == "high") else []
+        if rule and not why:
+            if not fam:
+                why = ["家族未知，请用 --model 写明完整模型名"]
+            elif override and not mod_cat.supports_override(s, e["pool"], model, fam):
+                why = ["此池不提供指定模型，请检查 ap models list"]
+            else:
+                try:
+                    validate_model_guard(model, t.risk, s)
+                except Refused as exc:
+                    why = [exc.message]
+        if why:
             e["eligible"] = False
-            e["skipReason"] = f"高风险审查不能与实现者同族（{fam}）"
+            e["skipReason"] = f"{model} 不合格：{'；'.join(why)}" if rule else f"高风险审查不能与实现者同族（{fam}）"
             continue
+        same_family = bool(review and fam in families)
         e["eligible"] = True
         eligible.append((e, agent, model, effort, fam, same_family))
 
     if not eligible:
         reasons = [f"{e['pool']}：{e.get('skipReason') or e['reason']}" for e in evals]
+        if rule and review:
+            raise Refused("没有合格的跨模型审查者", [*reasons, f"适用规则：{rule}"],
+                          f"{advice(task_id, ds)}。额度不足或已暂停的池，等额度重置或用 ap pool resume 恢复后重试")
+        if rule:
+            reasons.append(f"适用规则：{rule}")
         raise Refused("没有可用的额度池或异构候选", reasons, "调整池策略（ap pool list）或换用其他模型")
 
     eligible.sort(key=lambda item: (
@@ -212,8 +232,10 @@ def recommend(s: Session, task_id: str, *, review: bool = False, role: str = "ge
     why = (f"临期优先（剩 {best_e['weeklyLeftHours']}h，余 {best_e['weeklyRemaining']}%）" if best_e["expiryBoost"]
            else f"pace 均衡（余 {best_e['minRemaining']}%，松弛 {best_e['slackPct']}%）" if best_e["slackPct"] is not None
            else f"余量优先（剩余 {best_e['minRemaining']}%）")
-    if review and builders:
-        why += f" · 同族兜底（{fam}）" if same_family else f" · 异构避开 {','.join(sorted(builders))}"
+    if review and families:
+        why += f" · 同族兜底（{fam}）" if same_family else f" · 异构避开 {','.join(sorted(families))}"
+    if rule:
+        why += f" · {rule}"
     return {
         "task": task_id,
         "review": review,
@@ -321,7 +343,8 @@ def pool_config(actor: Actor, pool: str, min_remaining_pct: float | None = None,
 
 
 @command
-def route(actor: Actor, task: str, review: bool = False, role: str = "general", quota_pools: list[dict] | None = None) -> dict:
+def route(actor: Actor, task: str, review: bool = False, role: str = "general", quota_pools: list[dict] | None = None,
+          model: str | None = None) -> dict:
     """只读试算最佳模型与额度池。"""
     from . import monitor
 
@@ -334,4 +357,4 @@ def route(actor: Actor, task: str, review: bool = False, role: str = "general", 
         except Exception:
             live_pools = []
     with read() as s:
-        return recommend(s, task, review=review, role=role, quota_pools=live_pools)
+        return recommend(s, task, review=review, role=role, quota_pools=live_pools, override=model)

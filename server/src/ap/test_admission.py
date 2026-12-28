@@ -436,12 +436,3 @@ def admit(s, t, actor, scan, cases):
     if rows:
         result["testCases"] = rows
     return result
-
-
-def builder_families(ds: list[Dispatch]) -> set[str]:
-    return {d.family for d in ds if d.kind != "审查" and d.outcome != "未启动"}
-
-
-def check_family(t, ds, family):
-    if (t.risk == "high" or (t.delivery or {}).get("testCases")) and family in builder_families(ds):
-        raise Refused("高风险任务或附清单的交付须由不同模型家族审查", [f"实现者使用 {family}"])

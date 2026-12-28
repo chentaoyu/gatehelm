@@ -1,4 +1,5 @@
 """Git 操作。只读取用户的原仓库，改动全部发生在平台自己的副本里。"""
+import re
 import subprocess
 from pathlib import Path
 
@@ -51,3 +52,25 @@ def tests_hash(project: str, cfg: dict, commit: str) -> str | None:
 def changed(wt: Path, base: str, *globs: str) -> set[str]:
     spec = ["--", *[f":(glob){g}" for g in globs]] if globs else []
     return set(git(wt, "diff", "--no-renames", "--name-only", base, "HEAD", *spec).splitlines())
+
+
+def changed_between(project: str, base: str | None, commit: str) -> set[str]:
+    """只比较已固定的两个提交。分支名、短号、非祖先等一律不能当作无改动。"""
+    root = repo(project)
+    for label, sha in (("基线", base), ("候选", commit)):
+        if not sha or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha):
+            raise Refused(f"验证{label}缺少完整提交 SHA，无法确定改动范围")
+    try:
+        if git(root, "rev-parse", "--verify", f"{commit}^{{commit}}") != commit:
+            raise Refused("候选不是完整的提交 SHA")
+        if git(root, "merge-base", base, commit) != base:
+            raise Refused("验证基线不是候选提交的祖先")
+        # -z 保留空白、换行和非 ASCII 路径，不能经过 git() 的 strip 和通用换行转换。
+        result = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "-C", str(root), "diff", "--no-ext-diff",
+             "--no-renames", "--ignore-submodules=none", "--name-only", "-z", base, commit, "--"],
+            capture_output=True, check=True, timeout=300,
+        )
+        return {name.decode("utf-8") for name in result.stdout.split(b"\0") if name}
+    except (Refused, OSError, subprocess.SubprocessError, UnicodeError) as e:
+        raise Refused("无法核实验证基线与候选提交的改动范围", [str(e)]) from e
