@@ -112,8 +112,12 @@ def desk(tmp_path):
     (home / "releases.json").write_text(json.dumps([dict(tagName="v1.0.0", isDraft=False, isPrerelease=False, isLatest=True, databaseId=1, assets=[])]))
 
     def run(*args, ok=True):
+        env = os.environ | SH | {"PATH": f"{home}/bin:{os.environ['PATH']}", "GATEHELM_GIT_URL": str(public),
+                                 "GATEHELM_RETRY_SECONDS": "0", "HOME": str(home)}
+        for name in ("AP_COMMIT", "AP_BASE_COMMIT", "AP_CHANGE_MANIFEST"):
+            env.pop(name, None)
         r = subprocess.run(["/bin/bash", str(dev / "scripts/publish.sh"), "v9.0.0", *args], capture_output=True, text=True, timeout=60,
-                           env=os.environ | SH | {"PATH": f"{home}/bin:{os.environ['PATH']}", "GATEHELM_GIT_URL": str(public), "GATEHELM_RETRY_SECONDS": "0", "HOME": str(home)})
+                           env=env)
         assert (r.returncode == 0) == ok, (args, r.returncode, r.stdout, r.stderr)
         return r.stdout + r.stderr
 

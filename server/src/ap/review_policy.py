@@ -1,7 +1,6 @@
 """审查资格。推荐、派出、登记和关闭共用同一判断。
 
-普通项目沿用原规则：高风险或附清单的交付须由另一家模型审查。
-命中跨模型规则的项目，所有风险等级都须由平台派出的另一家模型审查，不能豁免。
+闸舵普通交付要求独立派工，允许同型号。清单、迁移和其他项目沿用跨家族约束。
 """
 import re
 import subprocess
@@ -14,6 +13,9 @@ from .db import Dispatch, Project, Task
 
 RULE = "跨模型审查 v1"
 GATEHELM = "gatehelm"
+INDEPENDENT = "闸舵独立审查 v2"
+MIGRATION = "闸舵迁移跨模型审查 v2"
+GATEHELM_RULES = (INDEPENDENT, MIGRATION)
 # 新增模型家族时在这里登记。认不出的名字一律按家族未知处理，不按工具猜
 FAMILIES = {
     "claude": ("claude", "anthropic", "opus", "sonnet", "haiku", "fable"),
@@ -60,10 +62,32 @@ SOURCES = (
 )
 
 
+def _gatehelm_rule(p: Project, t: Task) -> str:
+    """锁定实际改动的迁移文件。交付时新记录尚未写入，返修不能沿用上次的提交。"""
+    if t.status not in ("running", "review", "accept"):
+        return INDEPENDENT
+    commit = g.git(g.worktree(t.id), "rev-parse", "HEAD")
+    if t.status != "running":
+        if commit != (t.delivery or {}).get("commit"):
+            raise Refused("审查工作目录不是交付提交，请核实后重新审查")
+        if (t.delivery or {}).get("reviewPolicy") == MIGRATION:
+            return MIGRATION
+    from .deploy_gates import touched
+
+    paths = ["server/src/ap/migrations/versions/**"]
+    for env in (parse_config(p.config or "").get("environments") or {}).values():
+        paths.extend((env.get("migrate") or {}).get("paths", []))
+    return MIGRATION if touched(p.id, t.base, commit, paths) else INDEPENDENT
+
+
 def rule_for(p: Project, t: Task) -> str | None:
     """命中时返回规则名、版本和依据，写进派工、日志和拒绝原因。"""
     # 交付时锁定的强制规则不会因原仓库暂时不可读、改名或配置变化而失效。
-    if saved := (t.delivery or {}).get("reviewPolicy"):
+    saved = (t.delivery or {}).get("reviewPolicy")
+    if p.id == GATEHELM and t.status not in ("done", "archived", "cancelled"):
+        if not saved or saved in (*GATEHELM_RULES, RULE, f"{RULE}（依据项目编号）"):
+            return _gatehelm_rule(p, t)
+    if saved:
         return saved
     return next((f"{RULE}（依据{source}）" for source, match in SOURCES if match(p)), None)
 
@@ -116,6 +140,29 @@ def builders(ds: list[Dispatch]) -> tuple[set[str], list[str]]:
 
 # ---------- 资格判断 ----------
 
+def _independence(t: Task, ds: list[Dispatch], who: Dispatch | Who) -> list[str]:
+    """推荐时还没有审查派工。核收和关闭时核对执行器编号，以及返修后的派工顺序。"""
+    qa = who if isinstance(who, Dispatch) else None
+    if qa and (qa.kind != "审查" or qa.task != t.id or not qa.n or qa not in ds
+               or qa.outcome == "未启动" or not (qa.ref or "").strip()):
+        return ["没有可核实的本任务审查派工或执行器编号"]
+    for d in ds:
+        if d.kind == "审查" or d.outcome == "未启动":
+            continue
+        if d.task != t.id or not d.n or d.state != "finished" or not (d.ref or "").strip():
+            return [f"实现派工 D-{d.n} 缺少可核实的执行身份"]
+        if qa:
+            if qa.n <= d.n:
+                return [f"须在实现派工 D-{d.n} 之后另派审查"]
+            if qa.ref.strip() == d.ref.strip() or (qa.token_hash and qa.token_hash == d.token_hash):
+                return [f"审查与实现派工 D-{d.n} 使用同一执行身份"]
+    return []
+
+
+def _allow_same_family(rule: str | None, t: Task) -> bool:
+    return t.project == GATEHELM and rule == INDEPENDENT and not (t.delivery or {}).get("testCases")
+
+
 def objections(rule: str | None, t: Task, ds: list[Dispatch], who: Dispatch | Who) -> list[str]:
     """不能审查的理由，空列表表示合格。"""
     if not rule:
@@ -125,6 +172,10 @@ def objections(rule: str | None, t: Task, ds: list[Dispatch], who: Dispatch | Wh
     family, problem = identify(who)
     if problem:
         return [*out, f"审查者 {problem}"]
+    if rule in GATEHELM_RULES:
+        out.extend(_independence(t, ds, who))
+        if _allow_same_family(rule, t):
+            return out
     return [*out, f"审查者与实现者同族（{family}）"] if family in families else out
 
 
@@ -140,10 +191,12 @@ def check_reviewer(rule: str | None, t: Task, ds: list[Dispatch], who: Dispatch 
         return
     if not rule:
         raise Refused("高风险任务或附清单的交付须由不同模型家族审查", why)
-    recovery = advice(t.id, ds)
+    independent = _allow_same_family(rule, t)
+    recovery = f"核实派工身份后另派独立会话：ap dispatch {t.id} --review --auto" if independent else advice(t.id, ds)
     if isinstance(who, Dispatch) and who.state == "running":
         recovery = f"主会话先核实 D-{who.n}，确认已停止后用 ap worker D-{who.n} --ended 原因 登记。{recovery}"
-    raise Refused("审查须由不同模型家族完成", [*why, f"适用规则：{rule}"], recovery)
+    message = "审查须由独立 Worker 完成" if independent else "审查须由不同模型家族完成"
+    raise Refused(message, [*why, f"适用规则：{rule}"], recovery)
 
 
 def check_builder(rule: str | None, who: Who) -> str:
@@ -160,15 +213,22 @@ def check_verdict(rule: str | None, t: Task, ds: list[Dispatch], mine: Dispatch 
     """命中规则的项目每次核收都要核对，其余项目只在通过时核对。"""
     if exempt or not mine or mine.kind != "审查" or mine.task != t.id or mine.state != "running":
         if rule:
-            raise Refused("审查须由平台派出的另一家模型完成，不能豁免或自行登记", [f"适用规则：{rule}"], f"ap dispatch {t.id} --review --auto")
+            required = "独立 Worker" if _allow_same_family(rule, t) else "另一家模型"
+            raise Refused(f"审查须由平台派出的{required}完成，不能豁免或自行登记", [f"适用规则：{rule}"], f"ap dispatch {t.id} --review --auto")
         if (t.delivery or {}).get("testCases"):
             raise Refused("附清单的交付必须由独立异构审查 Worker 核对，不能豁免")
     if mine:
         check_reviewer(rule, t, ds, mine)
+        if rule in GATEHELM_RULES:
+            # 与核收同事务保存实际适用的版本，统计不必根据当前项目配置重判历史。
+            t.delivery = {**t.delivery, "reviewPolicy": rule}
 
 
 def review_gap(ds: list[Dispatch], t: Task) -> list[str]:
     """普通项目的关闭条件。计分和耗时统计也用它看历史任务，不按新规则追溯。"""
+    saved = (t.delivery or {}).get("reviewPolicy")
+    if t.project == GATEHELM and saved in GATEHELM_RULES:
+        return close_gap(saved, ds, t)
     reviews = [d for d in ds if d.kind == "审查" and d.outcome == "已核收"]
     if t.risk == "high" or (t.delivery or {}).get("testCases"):
         return [] if any(not objections(None, t, ds, d) for d in reviews) else [("高风险任务" if t.risk == "high" else "附清单的交付") + "缺少不同模型家族的审查"]
@@ -182,9 +242,20 @@ def close_gap(rule: str | None, ds: list[Dispatch], t: Task) -> list[str]:
     if not rule:
         return review_gap(ds, t)
     review = t.test_review or {}
+    if rule in GATEHELM_RULES:
+        if t.exempt or not review.get("commit") or review["commit"] != (t.delivery or {}).get("commit"):
+            return ["缺少当前提交的独立审查"]
+        if (t.delivery or {}).get("reviewPolicy") in GATEHELM_RULES and "dispatch" not in review:
+            return ["审查记录缺少派工编号"]
+        if t.verified and (t.verified.get("hash") != review.get("hash") or t.verified.get("commit") != review["commit"]):
+            return ["验证与审查的提交或测试摘要不一致"]
     # 旧版尚未关闭的交付没有结构化派工号，按当时的完整登记格式核对。
     qa = next((d for d in ds if d.kind == "审查" and d.state == "finished" and d.outcome == "已核收"
                and d.tests_hash and d.tests_hash == review.get("hash")
                and (review["dispatch"] == d.n if "dispatch" in review else review.get("by") == f"{d.tool} · D-{d.n}")), None)
     why = objections(rule, t, ds, qa) if qa else ["没有平台派出并通过的审查"]
+    if rule in GATEHELM_RULES:
+        if qa and review.get("by") != f"{qa.tool} · D-{qa.n}":
+            why.append("审查登记与派工不一致")
+        return [f"缺少合格的独立审查：{'；'.join(why)}。适用规则：{rule}"] if why else []
     return [f"缺少合格的跨模型审查：{'；'.join(why)}。适用规则：{rule}。{advice(t.id, ds)}"] if why else []
