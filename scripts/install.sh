@@ -15,13 +15,27 @@ die() { echo "错误：$1" >&2; exit "${2:-1}"; }
 step() { echo "==> $*"; }
 
 fetch() { # 地址 保存位置 单次超时秒数（默认 60）
-  local limit="${3:-60}" hint=""
-  [ -z "${phase}" ] || hint="网络较慢时，可以改用官网的安装命令升级。"
-  curl -fsSL --connect-timeout 15 --max-time "${limit}" \
+  local url="$1" dest="$2" limit="${3:-60}" hint="" proxy
+  local no_proxy="${no_proxy:-${NO_PROXY:-}}"
+  [ "${no_proxy}" = '*' ] || no_proxy="${no_proxy:+${no_proxy},}localhost,127.0.0.1,::1"
+  export no_proxy
+  # curl 只认小写 http_proxy。与 Python 一样，CGI 环境下不采用 HTTP_PROXY。
+  if [ -z "${REQUEST_METHOD+x}" ] && [ -z "${http_proxy+x}" ] && [ -n "${HTTP_PROXY:-}" ]; then
+    local -x http_proxy="${HTTP_PROXY}"
+  fi
+  set --
+  if [ "${phase}" = prepare ]; then
+    hint="网络较慢时，可以改用官网的安装命令升级。"
+    # 只传保存的地址。环境代理由 curl 自行读取，防止凭据出现在进程参数里。
+    proxy="$("${GATEHELM_UPDATE_RUNNER}" download-proxy "${url}")" || die "无法检查更新代理" 75
+    [ -z "${proxy}" ] || set -- --proxy "${proxy}"
+  fi
+  # curl 的错误原文可能包含代理凭据，只报告退出码。
+  curl -fsL --connect-timeout 15 --max-time "${limit}" \
     --speed-limit 1024 --speed-time "${stall_seconds}" \
-    --retry 2 --retry-connrefused --retry-max-time "${limit}" -o "$2" "$1" ||
-    die "下载失败，请检查网络或代理后重新运行。${hint}
-下载地址：$1
+    --retry 2 --retry-connrefused --retry-max-time "${limit}" "$@" -o "${dest}" "${url}" ||
+    die "下载失败（curl 退出码 $?），请检查网络或代理后重新运行。${hint}
+下载地址：${url}
 如果还没有发布任何版本，请到 ${SITE} 查看。" 75
 }
 
@@ -147,6 +161,15 @@ install_app() {
   step "初始化运行环境（首次约几分钟）"
   "${app}/Contents/MacOS/gatehelm" --bootstrap </dev/null ||
     die "初始化失败。解决上面的问题后重新运行本脚本，或直接打开 ${app} 重试。"
+  if [ -z "${phase}" ]; then
+    local proxy="${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}"
+    if [ -n "${proxy}" ]; then
+      if [[ "${proxy}" = *@* ]] || ! "${HOME}/.local/bin/ap" update --proxy "${proxy}" </dev/null >/dev/null 2>&1; then
+        echo "提示：未能保存更新代理，安装继续。可稍后用 ap update --proxy 设置不带账号密码的 HTTP 地址。" >&2
+      fi
+    fi
+    unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY
+  fi
   case ":${PATH}:" in
     *":${HOME}/.local/bin:"*) ;;
     *) echo "提示：~/.local/bin 不在 PATH 里，终端里还找不到 ap。执行：

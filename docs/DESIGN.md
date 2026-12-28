@@ -1,6 +1,6 @@
 # 系统设计
 
-更新：2026-12-27 · 状态：核心引擎、验证/部署流水线、多池路由、单写主控租约与计分板均已实现（详见 [GOVERNANCE_UPGRADE.md](GOVERNANCE_UPGRADE.md)）
+更新：2026-12-28 · 状态：核心引擎、验证/部署流水线、多池路由、单写主控租约与计分板均已实现（详见 [GOVERNANCE_UPGRADE.md](GOVERNANCE_UPGRADE.md)）
 
 ## 1. 总体结构
 
@@ -390,7 +390,13 @@ Worker ─ 完成 ─> Orca 唤醒主会话 ─ ap next ─> 下一步
 
 每次自动检查原子替换 `data/update-check.json`，独立于更新事务记录 `data/update.json`。有检查记录时，`ap update --status` 的 `lastCheck` 返回时间 `at`（毫秒时间戳）、结果 `status` 和原因 `message`。源码合入后还要发布安装包，等本机 App 完成更新并重启到新版，才算在本机上线。
 
-主会话手动运行 `ap update`，`--check` 只检查版本，`--status` 只读进度和上次结果。源码版和 Worker 拒绝执行。看板使用 GET 读取版本与 `/api/update-status`，没有触发更新的 HTTP 操作。服务断开时保留最近进度，重连后再读结果。
+主会话手动运行 `ap update`，`--check` 只检查版本，`--status` 只读进度、上次结果和已保存的代理。源码版和 Worker 拒绝执行。看板使用 GET 读取版本与 `/api/update-status`，没有触发更新的 HTTP 操作。服务断开时保留最近进度，重连后再读结果。
+
+`ap update --proxy http://主机:端口` 独立于服务，校验通过后原子替换 `data/update-proxy`，传空串删除。只接受无账号、密码和路径的 HTTP 地址，端口为 1 到 65535。与 `--auto`、`--check`、`--status` 互斥。仅设置后在 `--status` 返回 `proxy`。直接安装在初始化后、启动前保存终端里的 `https_proxy` 或 `http_proxy`（含大写），未设置时保留旧值，保存失败只提示一次。
+
+看板 `/api/update-check`、手动和自动查询共用 `check_latest_version`，缓存键包含保存的地址。回环地址和 `no_proxy` 匹配的地址直连。每次联网查询和 `prepare` 阶段每次下载前，按目标协议选择环境中的 `https_proxy` 或 `http_proxy`（含大写），其次是 `all_proxy`，都没有才使用保存值。只对保存值试连端口，2 秒内连不上就直连。不读取系统代理，不改全局环境。
+
+httpx 只加载选中的代理。同时设置 HTTP 代理和 SOCKS 兜底代理时，`ap update` 不再因加载多余的 SOCKS 代理报错。选中 SOCKS 时查询失败并提示改用 HTTP 代理。curl 自行读取环境，只把保存地址传给 `--proxy`。为防凭据泄露，环境代理查询出错时不记录异常原文，curl 失败时只报告退出码。`apply` 和启动服务（含恢复）时移除代理环境变量。
 
 1. 命令核对当前 App、发布版本、安装目录、数据目录和可用空间。自动更新检查所有项目的流水线、集成、部署和服务正在处理的命令，手动更新仍检查 Worker 和其他主会话的有效租约。自动检查时忙碌就返回 `waiting`，不下载或改写更新记录。开始更新返回 `running`。下载期间旧服务继续工作。下载后先暂停接收新命令，按相同条件复查，再停服。此时变忙则结束本次自动更新，解除暂停，下次空闲时可再试同一版本。
 2. 独立进程脱离服务和 App 的进程组，在数据目录用基础 Python 解释器执行仅依赖标准库的更新器。更新器与安装脚本共用文件锁，进度原子写入 `data/update.json`。安装脚本取自已安装 App 的 `runtime/scripts/install.sh`，只下载固定版本元数据、包和校验和。依赖按锁文件安装，缺少 uv 时中止。SHA-256 能发现下载损坏，ad-hoc 签名不能证明发布者身份。

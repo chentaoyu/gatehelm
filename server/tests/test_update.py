@@ -23,6 +23,7 @@ from ap.config import APP_VERSION as OLD
 SRC = Path(__file__).resolve().parents[2]
 NEW = "99.0.0"
 TARBALL = f"Gatehelm_{NEW}_universal.app.tar.gz"
+PROXIED = "http://updates.example"  # 解析不到的域名，只有走代理才连得上
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="只有 macOS 有安装版")
 
 
@@ -34,6 +35,7 @@ class Installed(Platform):
         self.app, self.mirror, self.shim = tmp / "my apps/Gatehelm.app", tmp / "mirror", tmp / "bin/ap"
         self.data, self.got, self.pass_download = self.home / "data", [], threading.Event()
         self.pass_download.set()
+        self.proxied = []
         self.slow = 0  # 查询新版时先等几秒再返回
         self.stall = 0  # 接下来几次安装包下载只给一个字节就没有动静
         self.mirror.mkdir()
@@ -42,6 +44,9 @@ class Installed(Platform):
         class Mirror(SimpleHTTPRequestHandler):
             def do_GET(self):
                 owner.got.append(self.path.rsplit("/", 1)[-1])
+                if self.path.startswith(PROXIED):  # 当代理用时，请求行里是完整网址
+                    self.path = self.path.removeprefix(PROXIED)
+                    owner.proxied.append(self.path.rsplit("/", 1)[-1])
                 if self.path.endswith("/latest.json"):
                     time.sleep(owner.slow)
                 if self.path.endswith(".gz"):
@@ -332,3 +337,37 @@ def test_interrupted_download_is_retried_but_a_bad_package_is_not(old, tmp_path)
 
     assert auto() == "running"
     assert old.ended()["status"] == "success" and old.version() == "99.0.1" and not old.leftovers()
+
+
+def test_app_updates_through_the_saved_proxy_only_for_downloads(old, tmp_path):
+    for key in [k for k in old.env if k.lower().endswith("_proxy")]:
+        del old.env[key]  # App 从访达启动时没有这些变量
+    mirror, direct = f"http://127.0.0.1:{old.web_server.server_port}", old.env["GATEHELM_BASE_URL"]
+    auto = lambda **env: old.run("update", "--auto", **env)["status"]  # noqa: E731
+    saved = lambda: old.run("update", "--status").get("proxy")  # noqa: E731
+    old.publish(tmp_path / "new")
+    assert auto(GATEHELM_BASE_URL=PROXIED) == "unavailable" and not saved()
+
+    old.run("update", "--proxy", mirror)
+    for bad in ("socks5://127.0.0.1:1080", "http://me:secret@127.0.0.1:8080", "127.0.0.1", "http://127.0.0.1:99999"):
+        assert "secret" not in json.dumps(old.run("update", "--proxy", bad, code=2)) and saved() == mirror  # 不合格的不保存，也不丢掉原来的
+    assert auto(GATEHELM_BASE_URL=PROXIED) == "running"
+    assert old.ended()["status"] == "success" and old.version() == NEW and {"latest.json", TARBALL, "SHA256SUMS.txt"} <= set(old.proxied)
+    service = subprocess.run(["ps", "eww", "-p", str(old.pid())], capture_output=True, text=True, check=True).stdout
+    assert "AP_HOME=" in service and "_proxy=" not in service.lower()  # 平台服务和它启动的 Worker 不走这个代理
+
+    # 代理没开就直连，清除后不再用
+    old.run("update", "--proxy", "http://127.0.0.1:9")
+    old.publish(tmp_path / "new", tag="99.0.1")
+    seen = len(old.proxied)
+    assert auto(GATEHELM_BASE_URL=direct) == "running"
+    assert old.ended()["status"] == "success" and old.version() == "99.0.1" and len(old.proxied) == seen
+    old.run("update", "--proxy", mirror)
+    old.run("update", "--proxy", "")
+    assert not saved() and auto(GATEHELM_BASE_URL=PROXIED) == "unavailable" and len(old.proxied) == seen
+
+    # 终端里已有的代理照旧能用，带账号密码、同时设了 SOCKS 的 all_proxy 也行，密码不留在更新记录里
+    old.publish(tmp_path / "new", tag="99.0.2")
+    assert auto(GATEHELM_BASE_URL=PROXIED, http_proxy=mirror.replace("//", "//me:secret@"), all_proxy="socks5://127.0.0.1:9") == "running"
+    assert old.ended()["status"] == "success" and old.version() == "99.0.2" and len(old.proxied) >= seen + 3 and not saved()
+    assert not any(b"secret" in f.read_bytes() for f in old.data.glob("update*") if f.is_file())

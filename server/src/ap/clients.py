@@ -11,8 +11,10 @@ from pathlib import Path
 
 import httpx
 
+from . import updater
 from .config import (
     APP_VERSION,
+    DATA,
     LATEST_JSON_URL,
     PORT,
     REPO_URL,
@@ -296,7 +298,8 @@ def install_cli_shim(bin_dir: Path | None = None) -> dict:
 
 SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+-]+)?")
 TTL_OK, TTL_FAILED = 3600, 300
-_latest: dict[tuple[str, str, str], tuple[float, dict]] = {}
+_latest: dict[tuple[str, str, str, str], tuple[float, dict]] = {}
+_DIRECT = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
 
 
 def semver(text: str) -> tuple[int, int, int]:
@@ -306,9 +309,9 @@ def semver(text: str) -> tuple[int, int, int]:
     return int(m[1]), int(m[2]), int(m[3])
 
 
-async def _auto_latest(url: str, trust_env: bool) -> httpx.Response:
+async def _auto_latest(url: str, proxy: str | None) -> httpx.Response:
     # HTTPX 的超时按连接和每次读写分别计算，另限制包括重定向在内的总等待时间。
-    async with asyncio.timeout(30), httpx.AsyncClient(timeout=30, follow_redirects=True, trust_env=trust_env) as client:
+    async with asyncio.timeout(30), httpx.AsyncClient(timeout=30, follow_redirects=True, trust_env=False, proxy=proxy, mounts=_DIRECT) as client:
         return await client.get(url)
 
 
@@ -318,17 +321,26 @@ def check_latest_version(url: str = LATEST_JSON_URL, current: str = APP_VERSION,
     if url == LATEST_JSON_URL and (base := os.getenv("GATEHELM_BASE_URL")):
         url = base.rstrip("/") + "/latest/download/latest.json"
     run_mode = mode or install_mode()
-    hit = _latest.get((url, current, run_mode))
+    saved = updater.saved_proxy(DATA) if run_mode == "installed" else ""
+    key = (url, current, run_mode, saved)
+    hit = _latest.get(key)
     if hit and not force and time.monotonic() < hit[0]:
         return hit[1]
     r = {"current": current, "latest": None, "hasUpdate": False, "installMode": run_mode, "releaseUrl": f"{REPO_URL}/releases", "websiteUrl": WEBSITE_URL, "notes": "",
          "installCmd": "" if run_mode == "source" else INSTALL_CMD, "checkedAt": int(time.time() * 1000), "error": None}
+    env_proxy = None
     try:
-        local = url.startswith(("http://127.0.0.1:", "http://localhost:"))
+        env_proxy, proxy = updater.update_proxies(url, saved)
+        if env_proxy:
+            # httpx 自动加载环境会同时初始化未选中的 SOCKS 代理，还可能读取系统代理。
+            proxy = env_proxy if "://" in env_proxy else f"http://{env_proxy}"
+            if proxy.lower().startswith(("socks://", "socks4://", "socks4a://", "socks5://", "socks5h://")):
+                raise Refused("查询失败：查询新版不支持 SOCKS 代理。请改用 HTTP 代理，或取消代理环境变量后用 ap update --proxy 设置")
         if auto:
-            got = asyncio.run(_auto_latest(url, trust_env=not local))
+            got = asyncio.run(_auto_latest(url, proxy))
         else:
-            got = httpx.get(url, timeout=5, follow_redirects=True, trust_env=not local)
+            with httpx.Client(timeout=5, follow_redirects=True, trust_env=False, proxy=proxy, mounts=_DIRECT) as client:
+                got = client.get(url)
         got.raise_for_status()
         data = got.json()
         if not isinstance(data, dict):
@@ -339,13 +351,17 @@ def check_latest_version(url: str = LATEST_JSON_URL, current: str = APP_VERSION,
         # 链接会显示在看板上，只接受本项目仓库的地址
         r |= {"latest": latest, "hasUpdate": new > semver(current), "notes": str(data.get("notes") or data.get("body") or "")[:4000],
               "releaseUrl": link if link.startswith(f"{REPO_URL}/") else f"{REPO_URL}/releases/tag/v{latest}"}
+    except Refused as e:
+        r["error"] = e.message
     except httpx.HTTPStatusError as e:
         r["error"] = "还没有发布版本" if e.response.status_code == 404 else f"查询失败：HTTP {e.response.status_code}"
     except (httpx.TimeoutException, TimeoutError):
         r["error"] = "查询超时"
     except Exception as e:
-        r["error"] = f"查询失败：{str(e)[:120] or type(e).__name__}"
-    _latest[(url, current, run_mode)] = (time.monotonic() + (TTL_FAILED if r["error"] else TTL_OK), r)
+        # 代理地址解析错误和代理响应可能包含账号密码，不能写入更新记录。
+        r["error"] = (f"查询失败：{type(e).__name__}，请检查环境代理和网络" if env_proxy
+                      else f"查询失败：{str(e)[:120] or type(e).__name__}")
+    _latest[key] = (time.monotonic() + (TTL_FAILED if r["error"] else TTL_OK), r)
     return r
 
 

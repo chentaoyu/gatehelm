@@ -2,7 +2,7 @@
 
 Gatehelm 是本地 AI 项目管理平台，只支持 macOS 桌面 App。你在 Claude Code、Codex 或 Orca 里和主会话对话，Gatehelm 负责任务、派工、验证、验收和发布，主会话自主推进，在对话里汇报。看板只读，可以查看进度、证据和日志。
 
-官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.5.1` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
+官网：<https://chentaoyu.github.io/gatehelm/> · 版本：`v1.5.2` · [下载](https://github.com/chentaoyu/gatehelm/releases/latest)
 
 ## 安装
 
@@ -74,6 +74,22 @@ ap next      # 现在该做什么
 - 更新失败时自动恢复旧版。数据库结构升级后退回使用升级前副本，新版启动后的写入会丢弃。自动恢复失败时请按状态里的路径和步骤处理。
 
 更新使用随包脚本和 SHA-256 校验。安装包目前只有 ad-hoc 签名，校验能发现下载损坏，不能证明发布者身份。源码运行不支持此命令。
+
+### 为更新设置代理
+
+如果终端能通过代理访问 GitHub，从访达打开的 App 却查不到新版，可以给更新单独设置代理。把示例端口换成代理软件的 HTTP 端口。设置和清除都不需要先启动服务。
+
+```sh
+ap update --proxy http://127.0.0.1:7890
+ap update --status       # proxy 显示已保存的地址
+ap update --proxy ''     # 清除后不再显示 proxy
+```
+
+只接受不带账号、密码或路径的 `http://主机:端口`。从终端运行安装脚本时，如果已设置 `https_proxy` 或 `http_proxy`（含大写），安装后会自动保存。没有设置时保留原值。
+
+App 自动更新、手动更新和看板查询新版都能使用保存的地址。保存的代理端口连不上时，本次更新会改为直连。保存的代理只用于查询和下载，不传给平台服务、Worker 或流水线。
+
+从终端运行时，按目标网址的协议优先使用 `https_proxy` 或 `http_proxy`（含大写），其次是 `all_proxy`，最后才用保存的地址。`no_proxy` 仍然生效。同时设置 `https_proxy=http://…` 和 `all_proxy=socks5://…` 时，`ap update` 查询 GitHub 不再因 SOCKS 代理报错。如果选中的是 SOCKS 代理，查询会失败并提示改用 HTTP 代理。
 
 ## 支持的 Agent 客户端
 

@@ -2,18 +2,86 @@
 import contextlib
 import ctypes
 import http.client
+import ipaddress
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
+
+
+def _valid_proxy(value: str) -> bool:
+    # 完整匹配原文，避免 URL 解析器忽略空白、空查询串等不属于地址的内容。
+    match = re.fullmatch(r"http://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+):([0-9]{1,5})", value)
+    if not match or not 1 <= int(match[2]) <= 65535:
+        return False
+    host = match[1]
+    if host.startswith("[") or re.fullmatch(r"[0-9.]+", host):
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            return True
+        except ValueError:
+            return False
+    return len(host) <= 253 and all(re.fullmatch(r"(?!-)[a-zA-Z0-9-]{1,63}(?<!-)", part) for part in host.split("."))
+
+
+def saved_proxy(data: Path) -> str:
+    with contextlib.suppress(OSError, UnicodeError):
+        value = (data / "update-proxy").read_text()
+        if _valid_proxy(value):
+            return value
+    return ""
+
+
+def _set_proxy(data: Path, value: str) -> dict:
+    path = data / "update-proxy"
+    if not value:
+        path.unlink(missing_ok=True)
+        return {"message": "已清除更新代理"}
+    if not _valid_proxy(value):
+        raise ValueError("更新代理只接受 http://主机:端口，端口为 1 到 65535，不能带账号、密码或路径")
+    data.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=data, prefix=".update-proxy.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(value)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return {"message": "已保存更新代理", "proxy": value}
+
+
+def update_proxies(url: str, saved: str) -> tuple[str | None, str | None]:
+    """分别返回环境代理和可用的保存地址。最多选一个，只有后者能传给 curl 命令行。"""
+    from urllib.request import getproxies_environment, proxy_bypass_environment
+    target = urlsplit(url)
+    proxies = getproxies_environment()
+    if target.hostname in ("localhost", "127.0.0.1", "::1") or proxy_bypass_environment(target.netloc, proxies):
+        return None, None
+    if env := proxies.get(target.scheme) or proxies.get("all"):
+        return env, None
+    # saved_proxy 已校验过地址。仅保存的代理端口打不开时允许本次直连。
+    if saved:
+        proxy = urlsplit(saved)
+        try:
+            with socket.create_connection((proxy.hostname, proxy.port), timeout=2):
+                return None, saved
+        except OSError:
+            pass
+    return None, None
+
+
+def _without_proxy(env: dict) -> dict:
+    return {k: v for k, v in env.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
 
 
 def _lock(file) -> bool:
@@ -147,14 +215,15 @@ def service_guard(data: Path):
     return file
 
 
-def update(status: bool = False, check: bool = False, auto: bool = False):
-    """更新 macOS 安装版。--auto 供 App 空闲时自动更新，--check 只查新版，--status 查看进度和上次结果。"""
+def update(status: bool = False, check: bool = False, auto: bool = False, proxy: str | None = None):
+    """更新 macOS 安装版。--auto 供 App 空闲时自动更新，--check 只查新版，--status 查看进度和上次结果。
+    --proxy http://主机:端口 保存更新代理，传空串清除。"""
     from .cli import out
     from .config import DATA, Refused
     try:
-        result = _update(status, check, auto)
+        result = _update(status, check, auto, proxy)
     except Refused as e:
-        if auto:
+        if auto and proxy is None:
             _record_check(DATA, {"status": "error", "message": e.message})
         raise
     if auto:
@@ -162,8 +231,7 @@ def update(status: bool = False, check: bool = False, auto: bool = False):
     out(result)
 
 
-def _update(status: bool, check: bool, auto: bool) -> dict:
-    from . import clients
+def _update(status: bool, check: bool, auto: bool, proxy: str | None) -> dict:
     from .cli import _session_id
     from .config import APP_VERSION, DATA, PORT, Refused, install_mode, pkg_root
     if "AP_TOKEN_FILE" in os.environ:
@@ -172,6 +240,13 @@ def _update(status: bool, check: bool, auto: bool) -> dict:
         raise Refused("源码运行时不支持更新，请在源码仓库管理版本")
     if sys.platform != "darwin":
         raise Refused("仅 macOS 安装版支持更新")
+    if proxy is not None:
+        if status or check or auto:
+            raise Refused("--proxy 不能与 --check、--status 或 --auto 同时使用")
+        try:
+            return _set_proxy(DATA, proxy)
+        except (OSError, ValueError) as e:
+            raise Refused(f"设置更新代理失败：{e}") from e
     if auto and (check or status):
         raise Refused("--auto 不能与 --check 或 --status 同时使用")
     if check and status:
@@ -180,6 +255,7 @@ def _update(status: bool, check: bool, auto: bool) -> dict:
         return _progress(DATA, include_check=True)
     if not check and (DATA / "update-active").exists():
         return _guard(DATA, "update")
+    from . import clients
     latest = clients.check_latest_version(force=True, auto=auto)
     if latest["error"]:
         if auto:
@@ -241,6 +317,8 @@ def _record_check(data: Path, result: dict):
 def _progress(data: Path, *, include_check: bool = False) -> dict:
     result = {"progress": str(data / "update.json"), **(status(data) or {"message": "暂无更新记录"})}
     if include_check:
+        if proxy := saved_proxy(data):
+            result["proxy"] = proxy
         with contextlib.suppress(OSError, ValueError):
             record = json.loads((data / "update-check.json").read_text())
             if isinstance(record, dict) and {"at", "status", "message"} <= record.keys():
@@ -338,6 +416,8 @@ class Job:
         env = dict(os.environ, GATEHELM_APP_DIR=str(self.app.parent), GATEHELM_VERSION="v" + self.state["target"],
                    GATEHELM_UPDATE_PHASE=phase, GATEHELM_UPDATE_DIR=str(self.tmp), GATEHELM_UPDATE_RUNNER=str(self.runner),
                    AP_HOME=str(self.home), AP_PORT=str(self.state["port"]))
+        if phase != "prepare":
+            env = _without_proxy(env)
         # bash 继承锁，父进程被杀也不会在交换或 bootstrap 还没结束时并发恢复。
         with subprocess.Popen(["/bin/bash", str(self.data / "update-install.sh"), "--no-launch"], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=(self.fd,), start_new_session=True) as child:
@@ -382,7 +462,7 @@ class Job:
 
     def start(self, version):
         self.save(f"正在启动并核对 v{version}", launch=os.urandom(16).hex(), started=None)
-        env = dict(os.environ, AP_HOME=str(self.home), AP_PORT=str(self.state["port"]),
+        env = dict(_without_proxy(os.environ), AP_HOME=str(self.home), AP_PORT=str(self.state["port"]),
                    AP_WEB=str(self.app / "Contents/Resources/runtime/web"), AP_TOOLKITS=str(self.home / "toolkits"),
                    PYTHONPYCACHEPREFIX=str(self.home / "pycache"), GATEHELM_UPDATE_START=self.state["launch"])
         if (self.data / "path").exists():
@@ -545,6 +625,24 @@ def _guard(data: Path, command: str) -> dict:
 if __name__ == "__main__":
     data = Path(__file__).parent
     action = sys.argv[1]
+    if action == "update" and any(arg.split("=", 1)[0] == "--proxy" for arg in sys.argv[2:]):
+        # 全局入口在更新中绕过 Typer，不能把设置命令误当成查询或恢复。
+        if "AP_TOKEN_FILE" in os.environ:
+            print(json.dumps({"error": "Worker 不能执行更新"}, ensure_ascii=False))
+            sys.exit(2)
+        try:
+            match sys.argv[2:]:
+                case ["--proxy", value] if not value.startswith("--"):
+                    pass
+                case [option] if option.startswith("--proxy="):
+                    value = option.split("=", 1)[1]
+                case _:
+                    raise ValueError("--proxy 需要单独使用并指定地址，传空串清除")
+            print(json.dumps(_set_proxy(data, value), ensure_ascii=False))
+        except (OSError, ValueError) as e:
+            print(json.dumps({"error": f"设置更新代理失败：{e}"}, ensure_ascii=False))
+            sys.exit(2)
+        sys.exit(0)
     if action == "update" and "--check" in sys.argv and "AP_TOKEN_FILE" not in os.environ:
         record = _read(data)
         print(json.dumps({"current": record["current"], "latest": record["target"], "hasUpdate": True}))
@@ -559,6 +657,9 @@ if __name__ == "__main__":
             sys.exit(2)
     elif action == "run":
         Job(data, _read(data), int(sys.argv[2])).run()
+    elif action == "download-proxy":
+        _, saved = update_proxies(sys.argv[2], saved_proxy(data))
+        print(saved or "")
     elif action == "swap":
         _swap(Path(sys.argv[2]), Path(sys.argv[3]))
     elif action == "bootstrap":
