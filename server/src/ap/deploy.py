@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from . import git as g
 from . import pipeline as pl
+from . import verification_scope as vs
 from .config import DATA, URL, Refused, digest, in_window, parse_config
 from .core import Actor, command, get, number, require_active, require_manager, trusted_config
 from .db import Artifact, Integration, Project, Release, Run, Step, log, now, read, tx
@@ -38,13 +39,13 @@ from .deploy_gates import (
     image_tag,
     live,
     plan,
+    preparation_checks,
     release_tasks,
     risk_reasons,
     service_names,
     staging,
     staging_gap,
     tested_run,
-    verify_needed,
     waiting_gaps,
 )
 
@@ -198,13 +199,15 @@ def current(r: Release, cfg: dict, e: dict, old: Release | None) -> dict:
 
 # ---------- 步骤 ----------
 
-def act(n: int, i: int, spec: dict, release: int) -> int:
+def act(n: int, i: int, spec: dict, release: int, guard) -> int:
     """执行一个部署步骤，返回退出码。需要说明原因时抛出 Refused。"""
     with read() as s:
         r = s.get(Release, release)
         old = live(s, r.project, r.env)
         s.expunge_all()
     cfg, e = env_of(r)
+    if spec["do"] == "build":
+        return do_build(n, i, spec, r, cfg, e, old, guard)
     return STEPS[spec["do"]](n, i, spec, r, cfg, e, old)
 
 
@@ -226,16 +229,17 @@ def do_target(n, i, spec, r, cfg, e, old) -> int:
     return 0
 
 
-def do_build(n, i, spec, r, cfg, e, old) -> int:
+def do_build(n, i, spec, r, cfg, e, old, guard) -> int:
     from .precheck import build_image
     svc = spec["service"]
     x = cfg["services"][svc]
     ref = f"{x['image']}:{image_tag(r)}"
-    if code := build_image(n, i, x, ref, step_env(r.n), passed()):
+    if code := build_image(n, i, x, ref, guard(step_env(r.n)), passed(), spec):
         return code
     with tx() as s:
         row = s.get(Release, r.n)
-        row.images = {**row.images, svc: {"ref": ref, "id": query("docker", "image", "inspect", ref, "--format", "{{.Id}}")}}
+        docker = vs.check_build_tool(spec)
+        row.images = {**row.images, svc: {"ref": ref, "id": query(docker, "image", "inspect", ref, "--format", "{{.Id}}")}}
     return 0
 
 
@@ -404,24 +408,40 @@ def do_window(n, i, spec, r, cfg, e, old) -> int:
     return 0
 
 
-STEPS = {"window": do_window, "target": do_target, "build": do_build, "recheck": do_recheck, "load": do_load, "kube": do_kube, "kube-undo": do_kube_undo, "compose": do_compose,
+STEPS = {"window": do_window, "target": do_target, "recheck": do_recheck, "load": do_load, "kube": do_kube, "kube-undo": do_kube_undo, "compose": do_compose,
          "compose-undo": do_compose_undo, "health": do_health}
 
 
 # ---------- 流程 ----------
 
-def add_run(s, r: Release, phase: str, by: str, profile: list[dict] | None = None,
-            base: str | None = None, tested: str | None = None) -> tuple[int, list[str]]:
-    """准备时记录选定的档位、卫生检查基线和测试运行。复用已有结果时省去测试步骤。"""
+def add_run(s, r: Release, phase: str, by: str, *, main: str | None = None) -> tuple[int, list[str]]:
     cfg, e = env_of(r)
     whole = digest(r.config.encode())
     run = Run(project=r.project, release=r.n, phase=phase, commit=r.commit, tests_hash=g.tests_hash(r.project, cfg, r.commit) or "",
-              config_hash=pl.profile_hash(whole, cfg, profile) if profile is not None else whole, trial=False, trigger=by, status="运行中", started_at=now(), failures=[])
+              config_hash=whole, trial=False, trigger=by, status="运行中", started_at=now(), failures=[])
     s.add(run)
     s.flush()
-    steps = plan(cfg, e, r, phase, [] if tested else profile or [], base=base)
+    profile, baselines = preparation_checks(s, r, cfg, e) if phase == "准备" else ([], {})
+    steps = plan(cfg, e, r, phase, profile)
     if phase == "准备":
-        steps[0].update(verify_base=base, verify_run=number(tested, "RUN") if tested else run.n)
+        previous = s.scalar(select(Run).join(Release, Release.n == Run.release).where(
+            Run.project == r.project, Release.env == r.env, Run.phase == "准备", Run.n < run.n).order_by(Run.n.desc()).limit(1))
+        previous_spec = s.get(Step, (previous.n, 0)).spec if previous else {}
+        before = previous_spec.get("verification", {})
+        live_release = live(s, r.project, r.env)
+        base = live_release.commit if live_release else e.get("baseline")
+        for spec in steps:
+            if spec["do"] == "build":
+                spec.update(baselines[spec["service"]], config=cfg["services"][spec["service"]], retry_once=True)
+        vs.freeze(run, steps, cfg, base=base, phase="release_prepare", purpose="release_prepare",
+                  risk="high" if r.migrations or e.get("production") else "medium", profile="default", reason="发布准备",
+                  release=f"REL-{r.n}", production=bool(e.get("production")),
+                  context={"version": r.version, "topics": r.topics},
+                  history={"targetMain": main, "previousRun": f"RUN-{previous.n}" if previous else None,
+                           "previousBase": before.get("base"), "initialBase": before.get("initialBase", base),
+                           "previousServiceBaselines": before.get("serviceBaselines"), "serviceBaselines": baselines})
+        vs.refuse_unknown(s, run, steps)
+        steps[0].update(verify_base=base, verify_run=run.n, coverage_source=tested_run(s, run, steps))
     s.add_all(Step(run=run.n, i=i, name=x["name"], spec=x, state="pending", attempts=0) for i, x in enumerate(steps))
     r.updated_at = now()
     return run.n, [x["role"] for x in steps]
@@ -461,8 +481,10 @@ def conclude(n: int, ok: bool, touched: bool, undone: bool | None) -> list | Non
         r = s.get(Release, run.release)
         cfg, e = env_of(r)
         where = f"REL-{r.n} {e.get('name') or r.env}{f' {'、'.join(r.services)}' if r.services else ''}"
+        ok = vs.workflow_result(s, run, ok)
         pl.settle(s, run, "通过" if ok else "已回退" if undone else "失败")
-        reason = f"：{run.failures[0]['name']}，{run.failures[0]['message'][:120]}" if run.failures else ""
+        last = run.failures[-1] if run.failures else None
+        reason = f"：{last['name']}，{last['message'][:120]}" if last else ""
         if run.phase == "准备":
             go, hold = ok and r.auto, ""
             if go:
@@ -580,11 +602,9 @@ def inspect(project: str, env: str, commit: str | None, service: list[str], hand
                 missing.append(f"REL-{x.n} {x.status}，这个环境一次只能有一个部署")
             elif same := [y for y in x.services if y in services]:
                 missing.append(f"REL-{x.n} {x.status}，已经包含 {'、'.join(same)}")
-        base, need = verify_needed(s, project, env, cfg, sha, bool(migrations))
-        tested = tested_run(s, project, sha, tests, need, base) if tests else None
         windows = [*(e.get("avoid") or []), *((m or {}).get("avoid") or [] if migrations else []), *(w for x in services for w in cfg["services"][x].get("avoid") or [])]
     return {"cfg": cfg, "e": e, "text": text, "main": main, "sha": sha, "known": known, "services": services, "added": added, "diff": diff, "migrations": migrations, "old": old,
-            "tests": tests, "missing": missing, "handled": handled.strip() if stuck and since else "", "tested": tested, "windows": sorted(set(windows))}
+            "tests": tests, "missing": missing, "handled": handled.strip() if stuck and since else "", "tested": None, "windows": sorted(set(windows))}
 
 
 @command
@@ -642,9 +662,11 @@ def release_inspected(actor: Actor, project: str, env: str, x: dict, note: str, 
             if integration:
                 integration.release = r.n
             # 现网基线可能在检查之后变了，写入时按最新的重新选档并核对能否复用
-            base, need = verify_needed(s, project, env, cfg, sha, bool(migrations))
-            tested = tested_run(s, project, sha, x["tests"], need, base)
-            n, roles = add_run(s, r, "准备", actor.label, need, base, tested)
+            if trusted_config(s.get(Project, project)) != cfg:
+                raise Refused("检查之后项目配置变化，请重新准备发布")
+            n, roles = add_run(s, r, "准备", actor.label, main=g.git(g.repo(project), "rev-parse", "--verify", x["main"]))
+            s.flush()
+            tested = s.get(Step, (n, 0)).spec.get("coverage_source")
             log(s, project, f"开始准备 REL-{r.n}（{version}）：{'、'.join(services) + ' ' if services else ''}{sha[:7]} → {e.get('name') or env}{f'，测试复用 {tested}' if tested else ''}{'，准备好后自动核对部署条件' if auto else ''}", source=actor.source, actor=actor.label)
             left = [y for y in x["known"] if x["diff"][y]["need"] and y not in services]
             result = {"release": f"REL-{r.n}", "version": version, "topics": rel_topics, "commit": sha[:7], "run": f"RUN-{n}", "services": services, "tasks": tasks, "tests_reused": tested,

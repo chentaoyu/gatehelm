@@ -4,7 +4,7 @@ import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from conftest import add, finish, git, integ, one, reach, setup, tool, topic, work
+from conftest import add, ended, finish, git, integ, one, reach, setup, tool, topic, work
 
 CLASH = [{"name": "互斥", "cmd": ["sh", "-c", "! { test -f a.txt && test -f b.txt; }"]}]  # 单独都通过，合在一起必然失败
 
@@ -173,6 +173,7 @@ def test_conflicts_and_crashes_leave_the_repository_intact(p, repo):
 
 DOCKER = """#!/bin/sh
 echo "$@" >> "{home}/docker.log"
+if [ "$1" = ps ]; then exit 0; fi
 for last; do :; done
 if [ "$1" = build ]; then
   [ -s "$last/ready" ] || {{ echo "没有先执行准备命令"; exit 1; }}
@@ -205,6 +206,11 @@ def test_images_are_built_before_the_change_reaches_main(p, repo):
         run = integ(p, tid)["run"]
         return tid, run, dict(p.sql("select name, state from step where run=?", int(run.removeprefix("RUN-"))))
 
+    def executed(run, phase):
+        checks = p.do("run_status", reference=run)["steps"]
+        return {x["name"] for x in checks
+                if x["manifest"]["phase"] == phase and x["attempts"][-1]["status"] == "passed"}
+
     # 构建失败：停在合入之前，主线不动，写明是哪个服务
     main = git(repo, "rev-parse", "HEAD")
     tid, _, steps = integrated("坏", "web/broken", "验证失败")
@@ -212,20 +218,24 @@ def test_images_are_built_before_the_change_reaches_main(p, repo):
     assert "构建 web" in integ(p, tid)["error"] and merge(p, tid).status_code == 409 and git(repo, "rev-parse", "HEAD") == main
     calls()
 
-    # 不涉及服务：沿用正式测试，不构建
+    # 不涉及服务：集成检查通过，不构建
     tid, _, steps = integrated("文档", "doc.md")
     assert steps["单测"] == "pass" and calls()[0] == []
     assert merge(p, tid).status_code == 200
 
-    # 正式测试已经跑过全部步骤：只补构建，不重跑测试，构建出的标签都删掉
-    tid, _, steps = integrated("接口", "api/a")
-    assert steps["构建 api"] == "pass" and not {"单测", "全量", "构建 web"} & set(steps)
+    # 正式测试覆盖全部步骤，集成仍须独立验证，只构建受影响的服务并删除临时标签
+    tid, run, steps = integrated("接口", "api/a")
+    assert steps["单测"] == steps["全量"] == steps["构建 api"] == "pass" and "构建 web" not in steps
+    assert executed(run, "integration") >= {"单测", "全量"}
     built, made, gone = calls()
     assert built == ["api"] and made and made <= gone
     assert merge(p, tid).status_code == 200
 
-    # 正式测试只跑了精简档：补齐发布要求的步骤，发布时直接复用
+    # 正式测试只跑了精简档，集成和生产准备各自完成全量检查
     tid, run, steps = integrated("页面", "web/a")
     assert steps["全量"] == steps["构建 web"] == "pass" and "构建 api" not in steps
     assert merge(p, tid).status_code == 200
-    assert p.do("release", project="demo-app", env="prod")["tests_reused"] == run
+    release = p.do("release", project="demo-app", env="prod")
+    assert release["tests_reused"] is None and release["run"] != run
+    assert ended(p, release["run"])["status"] == "通过"
+    assert executed(release["run"], "release_prepare") >= {"单测", "全量"}

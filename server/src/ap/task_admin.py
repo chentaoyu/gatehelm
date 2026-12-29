@@ -38,8 +38,11 @@ def evidence_floor(s: Session, task: str) -> tuple[int, int]:
 
 
 def current_run(s: Session, t: Task, run: Run | None, current: str | None) -> bool:
-    return bool(run and t.delivery and run.task == t.id and run.status == "通过" and not run.trial
-                and run.commit == t.delivery["commit"] and run.tests_hash == current and run.n > evidence_floor(s, t.id)[1])
+    from . import verification_scope as vs
+
+    return bool(run and t.delivery and run.task == t.id and not run.trial and run.commit == t.delivery["commit"]
+                and run.tests_hash == current and run.n > evidence_floor(s, t.id)[1]
+                and vs.fresh(s, run, vs.steps_for(s, run.n)))
 
 
 def next_id(s: Session, p: Project, model: type[Task] | type[Topic]) -> str:

@@ -12,14 +12,14 @@ from sqlalchemy import select
 
 from . import git as g
 from . import pipeline as pl
+from . import verification_scope as vs
 from .config import Refused, file_matches, in_window
 from .core import CLOSED, dispatches, trusted_config
-from .db import Integration, Project, Release, Run, Step, Task, read
+from .db import Integration, Project, Release, Run, Task, read
 
 LIVE = "已上线"
 DOCKER_NODE = {"docker-desktop": "desktop-control-plane"}  # 本机集群的节点容器，镜像要先导入
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # 不知道现网版本时，全部文件都算这次新带上去的
-ADDED_KEYS = {"do", "test", "tests", "base", "role", "reuse"}  # 排计划时加进步骤的字段，不属于项目配置
 
 
 # ---------- 提交范围 ----------
@@ -256,15 +256,12 @@ def approval(s, r, cfg, e, migration_rollback=None, backup_discussed=False):
         else:
             missing.append(staging_gap(r.project, e))
     if e.get("production") or r.migrations:
-        tests = g.tests_hash(r.project, cfg, r.commit)
         base = (r.before or {}).get("commit")
-        # 其他服务可能在准备期间上线。按本次选档时的基线和运行复核，旧记录沿用目标快照。
-        checkout = s.scalar(select(Step.spec).join(Run).where(Run.release == r.n, Run.phase == "准备", Step.i == 0)) or {}
-        if tests and (run := tested_run(s, r.project, r.commit, tests, pl._default_steps(cfg),
-                                        checkout.get("verify_base", base), run_n=checkout.get("verify_run"))):
-            evidence.append(f"全量测试 {run}")
+        prep = s.scalar(select(Run).where(Run.release == r.n, Run.phase == "准备").order_by(Run.n.desc()))
+        if prep and preparation_valid(s, prep, r, cfg):
+            evidence.append(f"全量测试 RUN-{prep.n}")
         else:
-            missing.append("正式测试未覆盖全量默认档位的全部步骤，请取消后重新准备发布并跑完全量测试")
+            missing.append("正式测试未覆盖当前服务基线与全量默认档位，请取消后重新准备发布并跑完全量测试")
         if not e.get("health"):
             missing.append(f"缺少健康检查，在 project.yaml 的 environments.{r.env}.health 设置 url 或 cmd")
         if not rollback_target(r, e):
@@ -279,7 +276,7 @@ def approval(s, r, cfg, e, migration_rollback=None, backup_discussed=False):
                                                  Integration.run.is_not(None) | Integration.error.startswith("未验证")).order_by(Integration.n.desc()))
         verified = s.get(Run, item.run) if item and item.run else None
         if (verified and verified.project == r.project and verified.commit == r.commit and not verified.trial
-                and verified.status == "通过" and not (item.error or "").startswith("未验证")):
+                and not (item.error or "").startswith("未验证") and vs.fresh(s, verified, vs.steps_for(s, verified.n))):
             evidence.append(f"集成 INT-{item.n} RUN-{item.run}")
         else:
             missing.append(f"提交 {r.commit[:7]} 未通过集成验证，请发布经 ap topic integrate 验证并合入的提交")
@@ -312,53 +309,59 @@ def waiting_gaps(s, r, cfg, e):
 
 # ---------- 测试覆盖 ----------
 
-def _definition(spec: dict, base: str | None = None) -> dict:
-    """步骤里决定检查内容的部分。卫生检查只看基线之后的改动，基线不同就不是同一项检查。base 补给还没写明基线的步骤。"""
-    out = {k: v for k, v in spec.items() if k not in ADDED_KEYS}
-    return out | {"base": spec.get("base") or base} if spec.get("use") == "hygiene" else out
+def tested_run(s, run: Run, steps, *, run_n: int | None = None) -> str | None:
+    """只复用与本次覆盖键完全一致并已追溯到实跑的验证。"""
+    found = vs.coverage_source(s, run, vs.keys(steps), run_n=run_n)
+    return f"RUN-{found.n}" if found else None
 
 
-def tested_run(s, project: str, sha: str, tests: str, need: list[dict], base: str | None = None,
-               *, passed_only: bool = False, run_n: int | None = None) -> str | None:
-    """同一提交、同一份测试代码，且已通过的步骤覆盖 need 的全部步骤时，返回那次运行。
-
-    逐个比较步骤的完整定义，不只比名字：精简档位的结果不能当成全量，改过命令的步骤也要重跑。
-    卫生检查还要求基线完全一致，base 是本次的基线；不知道基线时，只认同样没有基线的全量检查。
-    发布准备允许复用后续构建失败的测试结果。集成只复用整次通过的运行，批准时可指定准备选定的运行。
-    """
-    want = [_definition(x, base) for x in need]
-    q = select(Run).where(Run.project == project, Run.commit == sha, Run.tests_hash == tests, Run.trial.is_(False), Run.status != "运行中")
-    if passed_only:
-        q = q.where(Run.status == "通过")
-    if run_n is not None:
-        q = q.where(Run.n == run_n)
-    for x in s.scalars(q.order_by(Run.n.desc())) if want else []:
-        if x.phase not in (None, "准备", "集成") or (x.phase != "准备" and x.status != "通过"):
-            continue
-        steps = [y for y in s.scalars(select(Step).where(Step.run == x.n)) if y.spec["do"] == "run"]
-        done = [_definition(y.spec) for y in steps]
-        if steps and all(y.state == "pass" for y in steps) and all(w in done for w in want):
-            return f"RUN-{x.n}"
-    return None
+def passed_before(r: Run, i: int) -> dict | None:
+    return vs.reuse_step(r, i)
 
 
-def passed_before(r: Run) -> str | None:
-    """排队期间，同一提交的测试可能已经在前一次运行里通过。只认能覆盖本次全部测试步骤的运行。"""
-    with read() as s:
-        need = [x.spec for x in s.scalars(select(Step).where(Step.run == r.n)) if x.spec.get("reuse")]
-        return tested_run(s, r.project, r.commit, r.tests_hash, need)
-
-
-def verify_needed(s, project: str, env: str, cfg: dict, sha: str, migrations: bool) -> tuple[str | None, list[dict]]:
-    """发布准备要跑的测试步骤，以及选档用的现网基线。"""
-    old = live(s, project, env)
-    base = old.commit if old else cfg["environments"][env].get("baseline")
-    if migrations or cfg["environments"][env].get("production"):
+def verify_needed(s, project: str, env: str, cfg: dict, sha: str, migrations: bool,
+                  *, service: str | None = None) -> tuple[str | None, list[dict]]:
+    """每个服务沿用自己的现网版本。全量检查保留对应基线。"""
+    e = cfg["environments"][env]
+    old = holders(s, project, env).get(service) if service else live(s, project, env)
+    base = old.commit if old else e.get("baseline")
+    if migrations or e.get("production") or not old:
         return base, pl._default_steps(cfg)
-    changed = set(g.git(g.repo(project), "diff", "--no-renames", "--name-only", base, sha).splitlines()) if base and base != sha else set()
+    changed = g.changed_between(project, base, sha) if base else set()
     if not changed or touched(project, base, sha, cfg.get("risk_high") or []):
         return base, pl._default_steps(cfg)
     return base, pl.guard_runtime(cfg, project, base, sha, pl.select_profile(cfg, "medium", changed)[1])
+
+
+def preparation_checks(s, r: Release, cfg: dict, e: dict) -> tuple[list[dict], dict]:
+    verify, baselines = [], {}
+    active = holders(s, r.project, r.env)
+    for service in r.services or [None]:
+        old = active.get(service) if service else live(s, r.project, r.env)
+        base, picked = verify_needed(s, r.project, r.env, cfg, r.commit, bool(r.migrations), service=service)
+        initial = old is None
+        profile = "default" if picked == pl._default_steps(cfg) else pl.select_profile(
+            cfg, "medium", g.changed_between(r.project, base, r.commit))[0]
+        purpose = "supplemental" if e.get("production") and not initial else "release_prepare"
+        bound = {"scope_base": base, "scope_service": service, "scope_env": r.env, "scope_initial": initial,
+                 "scope_profile": profile, "scope_purpose": purpose, "scope_reason": "按环境与服务现网基线选择验证"}
+        selected = vs.selection(r.project, cfg, base, r.commit, picked, service)
+        verify.extend(x | bound | ({"base": base} if x.get("use") == "hygiene" and base else {}) for x in selected)
+        baselines[service or "*"] = bound
+    return verify, baselines
+
+
+def preparation_valid(s, prep: Run, r: Release, cfg: dict) -> bool:
+    if prep.project != r.project or prep.commit != r.commit or prep.trial:
+        return False
+    rows = vs.steps_for(s, prep.n)
+    if not rows or not vs.fresh(s, prep, rows):
+        return False
+    try:
+        _, expected = preparation_checks(s, r, cfg, cfg["environments"][r.env])
+    except Refused:
+        return False
+    return rows[0].spec["verification"].get("serviceBaselines") == expected
 
 
 # ---------- 计划 ----------
@@ -369,7 +372,7 @@ def step(name: str, do: str, role: str, **more) -> dict:
 
 
 def commands(items: list[dict], role: str, prefix: str = "") -> list[dict]:
-    return [step(prefix + x["name"], "run", role, **{k: v for k, v in x.items() if k != "name"}, test=bool(x.get("use"))) for x in items]
+    return [step(prefix + x["name"], "run", role, **{k: v for k, v in x.items() if k != "name"}, test=bool(x.get("use") or x.get("report"))) for x in items]
 
 
 def migrate_steps(e: dict, r: Release) -> list[dict]:
@@ -387,7 +390,7 @@ def plan(cfg: dict, e: dict, r: Release, phase: str, verify: list[dict], base: s
     undo = {"kubernetes": [step("退回上一个版本", "kube-undo", "undo")], "docker": [step("退回上一个版本", "compose-undo", "undo")],
             "command": commands(e.get("rollback") or [], "undo", "退回：")}[e["use"]]
     if phase == "准备":
-        checks = [{k: v for k, v in x.items() if k != "tests"} | {"role": "step", "reuse": True} for x in pl.plan(cfg, verify, base=base)[1:-1]] if verify else []
+        checks = [{k: v for k, v in x.items() if k != "tests"} | {"role": "step", **({"reuse": True} if x["do"] == "run" else {})} for x in pl.plan(cfg, verify, base=base)[1:-1]] if verify else []
         build = [step(f"构建 {svc}", "build", "step", service=svc) for svc in r.services if svc not in r.images]
         return [first, *checks, step("检查部署目标", "target", "step"), *build, last]
     if phase == "退回":

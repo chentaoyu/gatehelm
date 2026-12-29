@@ -17,19 +17,20 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from dbos import DBOS
+from pydantic import StrictInt
 from sqlalchemy import select
 
-from . import core, queue_limits, run_manifest
+from . import core, queue_limits, run_manifest, step_admission
 from . import git as g
+from . import verification_scope as vs
 from .config import DATA, PROJECTS, TOOLKITS, URL, Refused, digest
 from .core import LABEL, Actor, blob, command, config_hash, get, number, trusted_config
 from .db import Artifact, Project, Run, Step, Task, bump, log, now, read, tx
+from .failure_verification import classify
+from .verification_artifacts import clean_expired as clean_expired
+from .verification_artifacts import collect, junit
 from .verification_plan import _default_steps, guard_runtime, plan, profile_hash, select_profile  # noqa: F401  集成和发布从这里取用
 
-DAY = 86_400_000
-KEEP = {"日志": 30, "图片": 30, "视频": 14, "报告": None}
-MEDIA = {".png": "图片", ".jpg": "图片", ".jpeg": "图片", ".webm": "视频", ".mp4": "视频"}
-MAX_FILES, MAX_BYTES = 60, 200_000_000
 RECEIPT_LIMIT, EXCERPT_LIMIT = 1024, 2048
 # 只把这些环境变量传给项目代码，平台和 Agent 的密钥不会传入
 PASS_ENV = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SHELL")
@@ -160,16 +161,24 @@ def _kill_group(pid: int) -> None:
 
 def stop_group(mark: str | None) -> None:
     """结束上次中断留下的进程组。启动时间不一致说明进程号已被别的程序使用，不处理。"""
-    pid, _, started = (mark or "").partition(" ")
-    if pid.isdigit() and started and born(int(pid)) == started:
-        _kill_group(int(pid))
+    pid_text, _, started = (mark or "").strip().partition(" ")
+    if pid_text.isdigit() and (pid := int(pid_text)) > 0 and started and " ".join(born(pid).split()) == " ".join(started.split()):
+        try:
+            if os.getpgid(pid) == pid:
+                _kill_group(pid)
+            elif pid != os.getpid():
+                os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
-def _stop_verification(n: int | None = None) -> None:
+def _stop_verification(n: int | None = None, *, recovered: set[tuple[int, int]] | None = None) -> None:
     """取消提交后再清标记。启动时先清所有中断的验证组，包括取消落库后、清理前停机的组。"""
     with tx() as s:
         q = select(Step).join(Run).where(Run.release.is_(None), Step.i > 0, Step.process.is_not(None))
         for step in s.scalars(q.where(Step.run == n) if n is not None else q):
+            if (recovered and (step.run, step.i) in recovered) or step_admission.protected(step.run, step.i, cleanup=n is not None):
+                continue
             stop_group(step.process)
             step.process = None
     from .precheck import cleanup_pending
@@ -189,12 +198,16 @@ def _release_step(fd: int, data: bytes) -> None:
         os.close(fd)
 
 
+def step_environment(n: int, extra: dict) -> dict:
+    return safe_env() | {"CI": "1", "AP_RUN_DIR": str(run_dir(n))} | {os.fspath(k): os.fspath(v) for k, v in extra.items()}
+
+
 def execute(n: int, i: int, cmd: list[str], cwd: Path, extra: dict, timeout: int, append: bool = False,
             *, checking_out: bool = False, group: str | None = None) -> int:
     rd = run_dir(n)
     raw = rd / "out" / ("checkout.log" if checking_out else f"step-{i}.log")
     argv = [os.fspath(x) for x in cmd]
-    env = safe_env() | {"CI": "1", "AP_RUN_DIR": str(rd)} | {os.fspath(k): os.fspath(v) for k, v in extra.items()}
+    env = step_environment(n, extra)
     payload = json.dumps({"cmd": argv, "env": env}).encode()
     with raw.open("ab" if append else "wb") as f:
         f.write(f"$ {' '.join(argv)}\n".encode())
@@ -217,6 +230,7 @@ def execute(n: int, i: int, cmd: list[str], cwd: Path, extra: dict, timeout: int
         if not checking_out:  # 检出由工作目录锁保护，在线取消等 Git 完成再删除。
             with _guard:
                 RUNNING[key] = p
+        mark = None
         try:
             started = born(p.pid)
             if not started:
@@ -225,7 +239,7 @@ def execute(n: int, i: int, cmd: list[str], cwd: Path, extra: dict, timeout: int
                 step = s.get(Step, (n, i))
                 if getattr(step, "state", None) == "skipped":  # 取消可能先于门闩进程登记
                     return 125
-                step.process = f"{p.pid} {started}"
+                mark = step.process = f"{p.pid} {started}"
             gate_fd, w_fd = w_fd, -1
             _release_step(gate_fd, payload)
             try:
@@ -238,8 +252,12 @@ def execute(n: int, i: int, cmd: list[str], cwd: Path, extra: dict, timeout: int
                 os.close(w_fd)
             with _guard:
                 RUNNING.pop(key, None)
-            _kill_group(p.pid)  # 清理测试留下的子进程
+            exclusive = mark and step_admission.exclusive(n, i)
+            if not exclusive or p.returncode is None:
+                _kill_group(p.pid)  # 超时时仍由当前线程持有未回收的组长
             p.wait()
+            if exclusive:
+                step_admission.drain(n, i, p.pid, mark)
     return code
 
 
@@ -267,68 +285,42 @@ def checkout(r: Run, cfg_tests: str) -> None:
         (rd / "node_modules").symlink_to(TOOLKITS / "web/node_modules")
 
 
-def junit(path: Path) -> tuple[dict, list[dict]]:
-    counts, failures = {"total": 0, "passed": 0, "failed": 0, "skipped": 0}, []
-    for case in ElementTree.parse(path).iter("testcase"):
-        bad = case.find("failure") if case.find("failure") is not None else case.find("error")
-        kind = "failed" if bad is not None else "skipped" if case.find("skipped") is not None else "passed"
-        counts["total"] += 1
-        counts[kind] += 1
-        if bad is not None:
-            failures.append({"name": redact(case.get("name", ""))[:200], "message": redact(bad.get("message") or bad.text or "")[:600]})
-    return counts, failures
-
-
-def save(s, n: int, i: int, name: str, kind: str, data: bytes, suffix: str) -> None:
-    sha = digest(data)
-    path = blob(sha)
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(path)
-    days = KEEP[kind]
-    s.add(Artifact(run=n, step=i, name=name[:120], type=kind, suffix=suffix, bytes=len(data), sha=sha, expires_at=now() + days * DAY if days else None))
-
-
-def collect(n: int, steps: list[Step]) -> None:
-    out, total, count = run_dir(n) / "out", 0, 0
-    with tx() as s:
-        for a in s.scalars(select(Artifact).where(Artifact.run == n)):
-            s.delete(a)
-        s.flush()
-        for x in steps:
-            for path, kind, name in ((out / f"step-{x.i}.log", "日志", f"{x.name}日志"), (out / f"junit-{x.i}.xml", "报告", f"{x.name}报告")):
-                if path.exists():
-                    save(s, n, x.i, name, kind, redact(path.read_text(errors="replace")).encode(), path.suffix)
-            folder = out / f"browser-{x.i}"
-            media = sorted(p for p in folder.rglob("*") if p.suffix in MEDIA and p.is_file() and not p.is_symlink()) if folder.is_dir() else []
-            for p in media:
-                size = p.stat().st_size
-                if count >= MAX_FILES or total + size > MAX_BYTES:
-                    log(s, get(s, Run, n, "运行").project, f"RUN-{n} 的截图和录像超过上限，只保存前 {count} 份", category="系统")
-                    break
-                count, total = count + 1, total + size
-                kind = MEDIA[p.suffix]
-                save(s, n, x.i, f"{'截图' if kind == '图片' else '录像'} {p.parent.name}", kind, p.read_bytes(), p.suffix)
-
-
 @DBOS.step()
 def run_step(n: int, i: int) -> bool:
     return _run_step(n, i)
 
 
 def _run_step(n: int, i: int) -> bool:
-    """执行一步，返回是否成功。"""
+    """所有组和 DBOS 重放都经同一入口，等槽时间不计入命令超时。"""
+    with step_admission.slot(n, i) as decision:
+        if decision is None:
+            with read() as s:
+                return s.get(Run, n).status == "运行中" and vs.step_confirmed(s, s.get(Step, (n, i)))
+        # 仅明确配置、已知终态的夹具或外部失败可在同一个槽位置换尝试序号。
+        result = _execute_step(n, i, decision)
+        if result is None:
+            return bool(_execute_step(n, i, decision))
+        return result
+
+
+def _execute_step(n: int, i: int, decision: dict) -> bool | None:
     with tx() as s:
         x, r = s.get(Step, (n, i)), s.get(Run, n)
         if r.status != "运行中":
             return False
-        if not r.release and x.state in ("pass", "fail"):  # 业务库已提交，DBOS 尚未记下步骤返回值时中断
-            return x.state == "pass"
+        if (not r.release or x.spec.get("scope")) and x.state in ("pass", "fail"):  # 业务库已提交，DBOS 尚未记下步骤返回值时中断
+            return vs.step_confirmed(s, x)
+        step_admission.record(s, n, i, decision)
         interrupted, process = x.state == "running", x.process
-        if interrupted and x.spec["do"] != "checkout":
+        if interrupted and x.spec["do"] != "checkout" and not decision.get("group_checked"):
             stop_group(process)
+        if interrupted and x.spec.get("scope"):
+            reconciled = vs.reconcile(x)
+            vs.record(x, {"status": "unknown", "reservation": reconciled})
+            x.state, x.process = "fail", None
+            r.failures = [*r.failures, {"name": x.name, "message": "中断后的执行结果未知，已核对占用且停止重放",
+                                        "category": "unknown", "step": i, "attempt": x.attempts}]
+            return False
         if interrupted and x.spec.get("repeatable") is False:
             x.state, x.process = "fail", None
             r.failures = [*r.failures, {"name": x.name, "message": "上次执行时中断，且这一步不能重复执行，需要人工处理"}]
@@ -336,7 +328,7 @@ def _run_step(n: int, i: int) -> bool:
         x.state, x.attempts, x.process, x.started_at = "running", x.attempts + 1, None, now()
         spec, project, task = x.spec, r.project, r.task
         manifest = None
-        if spec["do"] == "run" and task and not r.release and not r.phase:
+        if spec["do"] == "run" and task and not r.release and not r.phase and not spec.get("scope"):
             manifest = s.get(Step, (n, 0)).spec.get("manifest")
         s.flush()  # 必须先写入“执行中”，中断后才能识别
         s.expunge_all()
@@ -349,7 +341,25 @@ def _run_step(n: int, i: int) -> bool:
     from .deploy_gates import passed_before
     began, code, counts, failures = time.monotonic(), 0, None, []
     rd = run_dir(n)
+    source, scoped_manifest, reused_plan, scope_error, external = None, None, None, None, False
+
+    def guarded(extra):
+        nonlocal scoped_manifest
+        if not spec.get("scope"):
+            return extra
+        cwd = rd / "src"
+        delivery, scoped_manifest, execution_plan = vs.prepare(r, i, spec, x.attempts, cwd)
+        final = extra | delivery
+        vs.authorize(r, i, spec, cwd, step_environment(n, final), scoped_manifest, execution_plan)
+        return final
+
     try:
+        if spec.get("scope") and x.attempts > 1:
+            out = rd / "out"
+            for stem, suffix in ((f"step-{i}", "log"), (f"junit-{i}", "xml")):
+                old = out / f"{stem}.{suffix}"
+                if old.is_file():
+                    old.rename(out / f"{stem}-attempt-{x.attempts - 1}.{suffix}")
         if spec["do"] == "checkout":
             # 取消先落库，再在同一把锁下清理。不能在持有数据库写锁时等待 Git。
             with _worktree_lock(n):
@@ -362,7 +372,9 @@ def _run_step(n: int, i: int) -> bool:
                 code = execute(n, i, ["uv", "sync", "--frozen", "--project", str(TOOLKITS / "python")], rd, {}, 600)
             if "playwright" in spec["uses"] and not code:
                 code = execute(n, i, ["pnpm", "--dir", str(TOOLKITS / "web"), "install", "--frozen-lockfile"], rd, {}, 600)
-        elif spec.get("reuse") and (done := passed_before(r)):
+        elif spec.get("reuse") and (source := passed_before(r, i)):
+            scoped_manifest, reused_plan = vs.verify_reuse(r, i, spec, x.attempts, rd / "src")
+            done = f"RUN-{source['run']}"
             (rd / "out" / f"step-{i}.log").write_text(f"同一提交已在 {done} 通过这些测试，没有重复运行\n")
         elif spec["do"] == "run":
             cmd, extra = expand(spec, rd, i)
@@ -371,6 +383,7 @@ def _run_step(n: int, i: int) -> bool:
             if r.release:
                 from .deploy import step_env
                 extra = step_env(r.release) | extra
+            extra = guarded(extra)
             report = rd / "out" / f"junit-{i}.xml"
             report.unlink(missing_ok=True)
             code = execute(n, i, cmd, rd / "src", extra, int(spec.get("timeout_s", 600)), group=spec.get("group"))
@@ -387,27 +400,45 @@ def _run_step(n: int, i: int) -> bool:
                     failures.append({"name": spec["name"], "message": "所有测试都被跳过"})
         elif spec["do"] == "precheck":
             from .precheck import build
-            code = build(r, i, spec)
+            code = build(r, i, spec, guarded)
         elif spec["do"] == "collect":
             with read() as s:
                 steps = list(s.scalars(select(Step).where(Step.run == n, Step.i < i).order_by(Step.i)))
-            collect(n, steps)
+            collect(n, rd / "out", steps)
         else:
             from .deploy import act
-            code = act(n, i, spec, r.release)
-    except (Refused, OSError, ElementTree.ParseError) as e:
+            code = act(n, i, spec, r.release, guarded)
+    except (Refused, OSError, ElementTree.ParseError, vs.ReservationStoreError) as e:
+        scope_error = e
         code, failures = code or 1, [*failures, {"name": spec["name"], "message": str(getattr(e, "message", e))[:600]}]
+    if code and spec["do"] in ("build", "precheck"):
+        from .precheck import external_failure
+        external = external_failure(rd, i)
     if code and not failures:
         failures = [{"name": spec["name"], "message": f"退出码 {code}，请看日志" if code != 124 else "超时，已停止"}]
+    category = classify(spec, code, counts, scope_error, external)
+    elapsed = time.monotonic() - began
+    step_admission.completed(decision)
     with tx() as s:
         x, r = s.get(Step, (n, i)), s.get(Run, n)
         if r.status != "运行中":
             return False
-        x.state, x.exit_code, x.seconds, x.tests, x.process = "fail" if code else "pass", code, time.monotonic() - began, counts, None
+        step_admission.record(s, n, i, decision)
+        retry = bool(spec.get("scope") and spec.get("retry_once") and category in ("fixture", "external")
+                     and x.attempts == 1 and code and scope_error is None)
+        if spec.get("scope"):
+            raw = {"status": "reused" if source and code == 0 else category, "exitCode": code, "tests": counts, "failures": failures}
+            if source and code == 0:
+                raw.update(source=source, manifest=scoped_manifest, plan=reused_plan)
+            if scope_error and hasattr(scope_error, "to_dict"):
+                raw["error"] = scope_error.to_dict()
+            vs.record(x, raw)
+        x.state = "retry" if retry else "fail" if code else "pass"
+        x.exit_code, x.seconds, x.tests, x.process = code, elapsed, counts, None
         if failures:
-            r.failures = [*r.failures, *failures]
+            r.failures = [*r.failures, *(f | {"category": category, "step": i, "attempt": x.attempts} for f in failures)]
     bump()
-    return code == 0
+    return None if retry else code == 0
 
 
 def settle(s, r: Run, status: str) -> None:
@@ -418,6 +449,7 @@ def settle(s, r: Run, status: str) -> None:
     found = [x.tests for x in steps if x.tests]
     r.tests = {k: sum(t[k] for t in found) for k in ("total", "passed", "failed", "skipped")} if found else None
     r.status, r.finished_at = status, now()
+    step_admission.stopped(r, steps)
 
 
 def clean_run(n: int, project: str) -> None:
@@ -445,15 +477,21 @@ def _finish(n: int, ok: bool, abnormal: str | None = None) -> None:
         if abnormal:
             active = list(s.scalars(select(Step).where(Step.run == n, Step.state == "running")))
             for step in active:
-                stop_group(step.process)
-                step.state, step.process = "fail", None
+                if not step_admission.protected(step.run, step.i, cleanup=True):
+                    stop_group(step.process)
+                    step.process = None
+                if step.spec.get("scope"):
+                    vs.record(step, {"status": "unknown", "reservation": vs.reconcile(step)})
+                step.state = "fail"
             r.failures = [*r.failures, {"name": active[0].name if active else "验证工作流",
                                         "message": f"DBOS 工作流已终止（{abnormal}），未完成验证"}]
+        ok = vs.workflow_result(s, r, ok)
         settle(s, r, "通过" if ok else "失败")
+        s.flush()
         t = s.get(Task, r.task) if r.task else None
         if t and ok and not r.trial and t.delivery and t.delivery["commit"] == r.commit and n > core.task_admin.evidence_floor(s, t.id)[1]:
             manifest = s.get(Step, (n, 0)).spec.get("manifest")
-            if not manifest or manifest["base"] == t.base:
+            if manifest and manifest["base"] == t.base and vs.fresh(s, r, vs.steps_for(s, r.n)):
                 t.verified = {"run": f"RUN-{n}", "commit": r.commit, "hash": r.tests_hash}
                 t.updated_at = now()
         if r.phase == "集成":
@@ -463,6 +501,7 @@ def _finish(n: int, ok: bool, abnormal: str | None = None) -> None:
         tag = "（试跑）" if r.trial else ("（集成）" if r.phase == "集成" else "")
         log(s, r.project, f"RUN-{n}{tag} {r.status}{told}", task=r.task, actor="流水线")
         project = r.project
+    step_admission.wake(project)
     queue_limits.wake()
     clean_run(n, project)
 
@@ -479,7 +518,9 @@ def _run_groups(n: int, groups: dict[str | None, list[int]]) -> bool:
                     break
         return ok
 
-    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+    with read() as s:
+        maximum = s.get(Step, (n, 0)).spec.get("verification_parallel", len(groups))
+    with ThreadPoolExecutor(max_workers=min(len(groups), maximum)) as pool:
         results = list(pool.map(run_group, groups))
         return all(results)
 
@@ -508,7 +549,8 @@ def verify(n: int, kinds: list[str]) -> None:
 
 
 def start_engine() -> None:
-    _stop_verification()
+    step_admission.set_stopping(False)
+    _stop_verification(recovered=step_admission.recover())
     queue_limits.recover_checkouts()
     DBOS(config={"name": "agent-platform", "system_database_url": f"sqlite:///{DATA / 'pipeline.sqlite'}", "log_level": "WARNING",
                  # 固定版本号，平台升级后仍能续跑升级前中断的流水线。改变步骤顺序或参数时必须加一
@@ -521,22 +563,8 @@ def start_engine() -> None:
 
 def stop_engine() -> None:
     queue_limits.stop()
+    step_admission.set_stopping(True)
     DBOS.destroy()
-
-
-def clean_expired() -> int:
-    """删除到期的文件。相同内容仍被其他运行引用时保留。"""
-    gone = 0
-    with tx() as s:
-        old = list(s.scalars(select(Artifact).where(Artifact.expires_at < now())))
-        for a in old:
-            s.delete(a)
-        s.flush()
-        for sha in {a.sha for a in old}:
-            if not s.scalar(select(Artifact.n).where(Artifact.sha == sha).limit(1)):
-                blob(sha).unlink(missing_ok=True)
-                gone += 1
-    return gone
 
 
 # ---------- 命令 ----------
@@ -573,25 +601,32 @@ def test(actor: Actor, task: str, trial: bool = False, rerun: bool = False, prof
             raise Refused("磁盘剩余空间不足 1 GB，未启动")
         prof_name, selected_steps, prof_reason = select_profile(cfg, t.risk, changed_files, profile, trial=trial)
         cfg_h = config_hash(p) if prof_name == "default" else digest(f"{config_hash(p)}:{prof_name}".encode())
-        same = select(Run).where(Run.task == task, Run.commit == commit, Run.tests_hash == tests, Run.config_hash == cfg_h, Run.trial.is_(trial))
-        # 基线也是命令输入。旧运行仍能续跑和查看，但不能证明本次清单。
-        same = same.join(Step).where(Step.i == 0, Step.spec["manifest"]["base"].as_string() == t.base,
-                                     Run.n > core.task_admin.evidence_floor(s, task)[1])
-        old = s.scalar(same.where(Run.status.in_(("运行中",) if rerun else ("运行中", "通过"))).order_by(Run.n.desc()))
-        if old:
-            log(s, p.id, f"提交和测试都没有变化，复用 RUN-{old.n}（档位 {prof_name}）", task=task, actor="流水线")
-            if old.status == "通过" and not trial:
-                t.verified = {"run": f"RUN-{old.n}", "commit": commit, "hash": tests}
-            saved = s.get(Step, (old.n, 0)).spec["manifest"]
-            return {"run": f"RUN-{old.n}", "reused": True, "status": old.status, **run_manifest.summary(saved)}
+        selected_steps = vs.selection(p.id, cfg, t.base, commit, selected_steps)
         r = Run(project=p.id, task=task, commit=commit, tests_hash=tests, config_hash=cfg_h, trial=trial, trigger=actor.label, status="运行中",
                 started_at=now(), failures=[])
         s.add(r)
         s.flush()
         steps = plan(cfg, selected_steps, base=t.base)
+        steps[0].update(tests=cfg["tests"])
+        previous = s.scalar(select(Run).where(Run.task == task, Run.n < r.n, Run.trial.is_(trial)).order_by(Run.n.desc()).limit(1))
+        previous_step = s.get(Step, (previous.n, 0)) if previous else None
+        prior = (previous_step.spec.get("verification") or previous_step.spec.get("manifest") or {}) if previous_step else {}
+        vs.freeze(r, steps, cfg, base=t.base, phase="task", purpose="trial" if trial else "formal",
+                  risk=t.risk, profile=prof_name, reason=prof_reason,
+                  history={"previousRun": f"RUN-{previous.n}" if previous else None, "previousBase": prior.get("base"),
+                           "initialBase": prior.get("initialBase", prior.get("base", t.base))})
+        old = vs.coverage_source(s, r, vs.keys(steps), pending=True, only_running=rerun, same_task=True, after=core.task_admin.evidence_floor(s, task)[1])
+        if old and (not rerun or old.status == "运行中"):
+            s.delete(r)
+            log(s, p.id, f"输入覆盖一致，复用 RUN-{old.n}（档位 {prof_name}）", task=task, actor="流水线")
+            if old.status == "通过" and not trial:
+                t.verified = {"run": f"RUN-{old.n}", "commit": commit, "hash": tests}
+            return {"run": f"RUN-{old.n}", "reuseSource": f"RUN-{old.n}", "reused": True, "status": old.status,
+                    **run_manifest.summary(s.get(Step, (old.n, 0)).spec["manifest"])}
+        vs.refuse_unknown(s, r, steps)
         manifest = {"base": t.base, "commit": commit, "files": sorted(changed_files), "trial": trial, "risk": t.risk,
                     "profile": prof_name, "profile_reason": prof_reason, "steps": [x["name"] for x in selected_steps]}
-        steps[0].update(tests=cfg["tests"], manifest=manifest)
+        steps[0]["manifest"] = manifest
         s.add_all(Step(run=r.n, i=i, name=x["name"], spec=x, state="pending", attempts=0) for i, x in enumerate(steps))
         log(s, p.id, f"启动 RUN-{r.n}{'（试跑）' if trial else ''}（档位 {prof_name}：{prof_reason}），提交 {commit[:7]}",
             task=task, source=actor.source, actor=actor.label)
@@ -630,7 +665,7 @@ def _clip(text: str, n: int) -> str:
     return flat if len(flat) <= n else flat[:n] + "…"
 
 
-def receipt(r: Run, steps: list[Step], arts: list[Artifact], previous=None) -> dict:
+def receipt(r: Run, steps: list[Step], arts: list[Artifact], previous=None, *, queue=None) -> dict:
     """返回给 Agent 的回执：结论、计数、最多 3 条失败摘要和链接，总长不超过 1 KB。"""
     kinds = Counter(a.type for a in arts)
     where = next((x for x in steps if x.state in ("running", "fail")), None)
@@ -640,6 +675,10 @@ def receipt(r: Run, steps: list[Step], arts: list[Artifact], previous=None) -> d
     if r.task and not r.trial and r.finished_at and r.tests and "total" in r.tests:
         base.update({k: v["total"] - v.get("skipped", 0) for k, v in (("executed", r.tests), ("previousExecuted", previous)) if v and "total" in v})
     tail = {"artifacts": kinds, "url": f"{URL}/#/runs/RUN-{r.n}", **({"excerpt": f"ap excerpt {logs[0]} --grep 关键字"} if logs else {})}
+    resource = step_admission.summary(r, steps, queue)
+    if queue and resource:
+        base.update(queue=queue, step=f"排队中（项目内第 {queue['position']} 位）")
+    base.update(resource)
     manifest = steps[0].spec.get("manifest") if steps else None
     details = run_manifest.summary(manifest) if manifest else {}
     for count, length in ((3, 100), (3, 40), (1, 40), (0, 0)):
@@ -658,7 +697,12 @@ def receipt(r: Run, steps: list[Step], arts: list[Artifact], previous=None) -> d
 
 
 @command
-def run_status(actor: Actor, run: str) -> dict:
+def run_status(actor: Actor, run: str = "", reference: str = "", preview: bool = False,
+               step: StrictInt | None = None, attempt: StrictInt | None = None, expected: dict | None = None) -> dict:
+    if reference:
+        if run:
+            raise Refused("run 与 reference 只能选一个")
+        return vs.run_scope(actor, reference, preview, step, attempt, expected)
     with read() as s:
         r = get(s, Run, number(run, "RUN"), "运行")
         steps = list(s.scalars(select(Step).where(Step.run == r.n).order_by(Step.i)))
@@ -666,10 +710,14 @@ def run_status(actor: Actor, run: str) -> dict:
         if r.task and not r.trial and r.finished_at and r.tests:
             previous = s.scalar(select(Run.tests).where(Run.task == r.task, Run.n < r.n, Run.trial.is_(False),
                                 Run.release.is_(None), Run.phase.is_(None), Run.finished_at.is_not(None)).order_by(Run.n.desc()).limit(1))
-        result = receipt(r, steps, list(s.scalars(select(Artifact).where(Artifact.run == r.n).order_by(Artifact.n))), previous)
+        queue = None
         if r.status == "运行中" and not r.release and steps and steps[0].state == "pending":
-            if q := queue_limits.positions(s).get(r.n):
-                result.update(queue=q, step=f"排队中（项目内第 {q['position']} 位）")
+            queue = queue_limits.positions(s).get(r.n)
+        arts = list(s.scalars(select(Artifact).where(Artifact.run == r.n).order_by(Artifact.n)))
+        result = receipt(r, steps, arts, previous, queue=queue)
+        if queue and "resource" not in result:
+            # 原调度在裁剪回执之后追加队列信息，保持未参与项目的摘要和文件预览不变。
+            result.update(queue=queue, step=f"排队中（项目内第 {queue['position']} 位）")
         return result
 
 
@@ -695,6 +743,7 @@ def _cancel(s, r: Run, actor: Actor, reason: str) -> tuple[int, str]:
         if x.state in ("pending", "running"):
             x.state = "skipped"
     r.status, r.finished_at = "已取消", now()
+    step_admission.stopped(r, steps)
     if reason.strip():
         r.failures = [*r.failures, {"name": "已取消", "message": reason.strip()[:200]}]
     if r.phase == "集成":
@@ -707,9 +756,10 @@ def _cancel(s, r: Run, actor: Actor, reason: str) -> tuple[int, str]:
 
 
 def _cleanup_cancelled(n: int, project: str) -> None:
+    step_admission.wake(project)
     with _guard:
         for key, proc in RUNNING.items():
-            if (key[0] if isinstance(key, tuple) else key) == n:
+            if (key[0] if isinstance(key, tuple) else key) == n and proc.returncode is None:
                 _kill_group(proc.pid)
     _stop_verification(n)
     try:

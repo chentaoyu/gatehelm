@@ -1,12 +1,12 @@
 """质量-效率-成本计分板：北极星指标与模型 × 额度池 × 类型 × 风险矩阵。"""
 import math
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import coordinator_usage
+from . import coordinator_usage, metrics_query, review_policy
 from .core import CLOSED, Actor, command, get, review_gap
-from .db import Dispatch, Project, Task, now, read
+from .db import Project, Task, now, read
+from .metrics_query import DispatchMetrics, TaskMetrics
 from .routing import pool_of
 
 DAY_MS = 86_400_000
@@ -26,7 +26,7 @@ def _percentile(values: list[float], pct: float) -> float | None:
     return round(s[idx], 2)
 
 
-def _net_tokens(d: Dispatch) -> int | None:
+def _net_tokens(d: DispatchMetrics) -> int | None:
     if isinstance(d.usage, dict) and ("input" in d.usage or "output" in d.usage):
         return int(d.usage.get("input", 0)) + int(d.usage.get("output", 0))
     return d.tokens
@@ -38,33 +38,49 @@ def compute(s: Session, project: str | None = None, since_days: int | None = Non
         get(s, Project, project, "项目")
     cutoff = now() - since_days * DAY_MS if since_days and since_days > 0 else 0
 
-    tasks = list(s.scalars(select(Task).order_by(Task.id)))
-    if project:
-        tasks = [t for t in tasks if t.project == project]
-    task_map = {t.id: t for t in tasks}
+    return _aggregate(s, *metrics_query.query(s, project, cutoff), project, since_days, cutoff)
 
-    all_dispatches = list(s.scalars(select(Dispatch).order_by(Dispatch.n)))
-    by_task_all: dict[str, list[Dispatch]] = {}
+
+def dashboard(s: Session, tasks: list[dict]) -> dict:
+    return _aggregate(s, *metrics_query.dashboard(s, tasks), None, None, 0)
+
+
+def _accepted(t: TaskMetrics | Task) -> bool:
+    return bool(t.verified and t.criteria and all(c.get("state") == "pass" and c.get("evidence") for c in t.criteria))
+
+
+def _trusted_count(s: Session, closed, by_task_all, cutoff: int) -> int:
+    legacy_count = 0
+    independent = []
+    for t in closed:
+        if not _accepted(t):
+            continue
+        # 只有 v2 关闭判定需要完整的提交、审查绑定及执行身份。
+        if t.project == review_policy.GATEHELM and (t.delivery or {}).get("reviewPolicy") in review_policy.GATEHELM_RULES:
+            independent.append(t.id)
+        elif not review_gap(by_task_all.get(t.id, []), t):
+            legacy_count += 1
+
+    return legacy_count + sum(
+        t.status in CLOSED and t.updated_at >= cutoff and _accepted(t) and not review_gap(ds, t)
+        for t, ds in metrics_query.review_records(s, independent).values()
+    )
+
+
+def _aggregate(s: Session, tasks, all_dispatches, project, since_days, cutoff):
+    task_map = {t.id: t for t in tasks}
+    by_task_all: dict[str, list[DispatchMetrics]] = {}
     for d in all_dispatches:
         if d.task in task_map:
             by_task_all.setdefault(d.task, []).append(d)
 
     # 窗口过滤：任务按 updated_at，派工按 started_at
-    scoped_tasks = [t for t in tasks if t.updated_at >= cutoff]
     scoped_dispatches = [d for d in all_dispatches if d.task in task_map and d.started_at >= cutoff]
 
-    closed = [t for t in scoped_tasks if t.status in CLOSED]
-    trusted_closed = [
-        t for t in closed
-        if t.verified
-        and t.criteria
-        and all(c.get("state") == "pass" and c.get("evidence") for c in t.criteria)
-        and not review_gap(by_task_all.get(t.id, []), t)
-    ]
+    closed = [t for t in tasks if t.status in CLOSED and t.updated_at >= cutoff]
+    trusted_closed = _trusted_count(s, closed, by_task_all, cutoff)
 
-    finished = [d for d in scoped_dispatches if d.state == "finished"]
-    outcome_recorded = [d for d in finished if d.outcome]
-    usage_covered = [d for d in finished if d.tokens is not None]
+    finished = outcome_recorded = usage_covered = 0
 
     # 识别每个任务的“首次实现派工”，避免返修污染首交率分母
     first_impl_ids: set[int] = set()
@@ -75,6 +91,10 @@ def compute(s: Session, project: str | None = None, since_days: int | None = Non
 
     groups: dict[tuple[str, str, str, str], dict] = {}
     for d in scoped_dispatches:
+        if d.state == "finished":
+            finished += 1
+            outcome_recorded += bool(d.outcome)
+            usage_covered += d.tokens is not None
         t = task_map[d.task]
         pool = d.pool or pool_of(d.tool, "" if d.model in ("默认", "未提供") else d.model)
         role_kind = "审查" if d.kind == "审查" else "实现"
@@ -155,13 +175,13 @@ def compute(s: Session, project: str | None = None, since_days: int | None = Non
         "coordinator": coordinator_usage.summary(project, cutoff, sum(r["netTokens"] for r in rows)),
         "northStar": {
             "closedTasks": len(closed),
-            "trustedClosedTasks": len(trusted_closed),
-            "trustedCompletionRate": round(len(trusted_closed) / len(closed), 4) if closed else None,
-            "finishedDispatches": len(finished),
-            "outcomeRecorded": len(outcome_recorded),
-            "dispatchOutcomeRate": round(len(outcome_recorded) / len(finished), 4) if finished else None,
-            "usageCovered": len(usage_covered),
-            "usageCoverageRate": round(len(usage_covered) / len(finished), 4) if finished else None,
+            "trustedClosedTasks": trusted_closed,
+            "trustedCompletionRate": round(trusted_closed / len(closed), 4) if closed else None,
+            "finishedDispatches": finished,
+            "outcomeRecorded": outcome_recorded,
+            "dispatchOutcomeRate": round(outcome_recorded / finished, 4) if finished else None,
+            "usageCovered": usage_covered,
+            "usageCoverageRate": round(usage_covered / finished, 4) if finished else None,
         },
         "rows": rows,
     }

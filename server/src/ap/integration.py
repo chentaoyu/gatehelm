@@ -32,6 +32,7 @@ from . import deploy as dp
 from . import git as g
 from . import pipeline as pl
 from . import precheck, queue_limits
+from . import verification_scope as vs
 from .config import DATA, Refused, in_window
 from .core import CLOSED, Actor, command, config_hash, get, number, require_active, require_manager, trusted_config
 from .db import (
@@ -51,7 +52,7 @@ from .db import (
     read,
     tx,
 )
-from .deploy_gates import ancestor, tested_run
+from .deploy_gates import ancestor
 from .redact import redact
 
 ACTIVE_INT = ("合并中", "验证中", "待合入")
@@ -344,7 +345,7 @@ def settle_integration(s: Session, run_n: int, ok: bool, failures: list[dict]) -
             category="管理", actor="流水线")
     else:
         item.status = "验证失败"
-        first = failures[0] if failures else {}
+        first = failures[-1] if failures else {}
         item.error = f"{first.get('name', '验证')}：{first.get('message', '未通过')}"[:400] if first else "交叉验证未通过"
         log(s, item.project, f"INT-{item.n}（{item.topic}）交叉验证失败：{item.error[:120]}",
             category="管理", actor="流水线")
@@ -431,6 +432,7 @@ def _integrate(actor: Actor, topic: str, skip_reason: str) -> dict | None:
         if missing:
             raise Refused(f"{tp.id} 尚未达到集成条件", missing)
         s.expunge_all()
+    target = _resolve_target_env(cfg, tp) if not tp.target_env or tp.target_env in (cfg.get("environments") or {}) else None
     main_ref = f"origin/{branch}"
     base_sha = g.git(g.repo(pid), "rev-parse", "--verify", f"{main_ref}^{{commit}}")
     todo = _unmerged_closed_tasks(pid, base_sha, scoped)
@@ -459,7 +461,12 @@ def _integrate(actor: Actor, topic: str, skip_reason: str) -> dict | None:
                 _recover(s, old)
             if old.status not in ACTIVE_INT:
                 continue
-            if not same and old.base_commit == base_sha and not _drift(pid, old, todo) and (skip_reason or not _notes(old)):
+            prior = s.get(Run, old.run) if old.run else None
+            prior_steps = vs.steps_for(s, prior.n) if prior else []
+            stable = prior and vs.fresh(s, prior, prior_steps, passed=prior.status != "运行中")
+            if stable and cfg.get("services"):
+                stable = prior_steps[0].spec["verification"].get("targetEnvironment") == target
+            if not same and old.base_commit == base_sha and not _drift(pid, old, todo) and (skip_reason or stable and not _notes(old)):
                 same = old  # 基线、任务和提交都没变，直接用它
             else:
                 old.status, old.updated_at = "已取消", t_now
@@ -491,8 +498,6 @@ def _integrate(actor: Actor, topic: str, skip_reason: str) -> dict | None:
         int_n = item.n
 
     try:
-        # 无效的主题目标仍在请求合入并部署时报告。
-        target = _resolve_target_env(cfg, tp) if not tp.target_env or tp.target_env in (cfg.get("environments") or {}) else None
         return _merge_and_verify(actor, cfg, pid, tp.id, int_n, base_sha, todo, skip_reason, target)
     except WriteTimeout:
         raise  # 下一次拿到主题锁时会收尾“合并中”的记录
@@ -521,12 +526,14 @@ def _merge_and_verify(actor: Actor, cfg: dict, pid: str, topic: str, int_n: int,
         return {"integration": f"INT-{int_n}", "topic": topic, "status": "合并冲突", "conflicts": conflicts, "error": err}
 
     # 检查是否可复用已通过验证（仅当单分支快进且提交/测试均已绿灯）或发起 DBOS 集成交叉验证
-    changed = set(g.git(g.repo(pid), "diff", "--no-renames", "--name-only", base_sha, int_sha).splitlines())
+    changed = g.changed_between(pid, base_sha, int_sha)
     max_risk = "high" if any(t.risk == "high" for t in todo) else ("medium" if any(t.risk == "medium" for t in todo) else "low")
-    prof_name, picked, _ = pl.select_profile(cfg, max_risk, changed)
+    prof_name, picked, reason = pl.select_profile(cfg, max_risk, changed)
     guarded = pl.guard_runtime(cfg, pid, base_sha, int_sha, picked)
     verify_steps, builds = precheck.checks(pid, cfg, None if skip_reason else target, base_sha, int_sha, guarded)
-    prof_name = prof_name if [x["name"] for x in verify_steps] == [x["name"] for x in picked] else "default"
+    if [x["name"] for x in verify_steps] != [x["name"] for x in picked]:
+        prof_name, reason = "default", "集成范围与目标环境要求补齐检查"
+    verify_steps = vs.selection(pid, cfg, base_sha, int_sha, verify_steps)
     tests_h = g.tests_hash(pid, cfg, int_sha) or ""
     todo_ids = [t.id for t in todo]
 
@@ -534,32 +541,39 @@ def _merge_and_verify(actor: Actor, cfg: dict, pid: str, topic: str, int_n: int,
         item = s.get(Integration, int_n)
         p = s.get(Project, pid)
         item.commit, item.updated_at = int_sha, now()
-        reused = tested_run(s, pid, int_sha, tests_h, verify_steps, passed_only=True) if (not skip_reason and tests_h and len(todo) == 1) else None
+        if trusted_config(p) != cfg:
+            raise Refused("计算集成计划时项目配置已变化，请重新集成")
         if skip_reason or not tests_h:
             item.error = f"{UNVERIFIED}（跳过集成验证：{skip_reason}）" if skip_reason else f"{UNVERIFIED}（项目没有测试代码）"
-        if not builds and (skip_reason or reused or not tests_h):
+        if not builds and (skip_reason or not tests_h):
             item.status = "待合入"
-            if reused:
-                item.run = number(reused, "RUN")
-            log(s, pid, f"INT-{int_n}（{topic}）集成提交 {int_sha[:7]} 就绪（{'复用 ' + reused if reused else item.error + '，待确认合入主线'}）",
+            log(s, pid, f"INT-{int_n}（{topic}）集成提交 {int_sha[:7]} 就绪（{item.error}，待确认合入主线）",
                 category="管理", source=actor.source, actor=actor.label)
             res = {"integration": f"INT-{int_n}", "topic": topic, "status": "待合入", "commit": int_sha[:7],
-                   "tasks": todo_ids, **({"run": reused, "reused": True} if reused else {"warning": item.error}),
-                   "next": f"确认合入原仓库主线并触发部署：ap topic merge {topic}"}
+                   "tasks": todo_ids, "warning": item.error, "next": f"确认合入原仓库主线并触发部署：ap topic merge {topic}"}
         else:
-            selected = [] if reused or not tests_h else verify_steps
-            steps = pl.plan(cfg, selected)
+            selected = [{**x, "reuse": True} for x in verify_steps] if len(todo) == 1 else verify_steps
+            selected = selected if tests_h else []
+            steps = pl.plan(cfg, selected, base=base_sha)
             steps[0]["tests"] = cfg["tests"] if tests_h else "project"
-            if reused:
-                steps[0]["verify_run"] = number(reused, "RUN")
             steps[-1:-1] = builds
             run = Run(project=pid, task=None, release=None, phase="集成", commit=int_sha, tests_hash=tests_h,
                       config_hash=pl.profile_hash(config_hash(p), cfg, selected), trial=False, trigger=f"{actor.label}（{topic} 集成）",
                       status="运行中", started_at=now(), failures=[])
-            s.add(run); s.flush()  # noqa: E702
+            s.add(run)
+            s.flush()
+            previous = s.scalar(select(Integration).where(Integration.topic == topic, Integration.n < int_n)
+                                .order_by(Integration.n.desc()).limit(1))
+            first = s.scalar(select(Integration.base_commit).where(Integration.topic == topic).order_by(Integration.n).limit(1))
+            vs.freeze(run, steps, cfg, base=base_sha, phase="integration", purpose="integration",
+                      risk=max_risk, profile=prof_name, reason=reason, integration=f"INT-{int_n}",
+                      history={"initialBase": first or base_sha, "previousBase": previous.base_commit if previous else None,
+                               "previousIntegration": f"INT-{previous.n}" if previous else None, "targetMain": base_sha,
+                               "targetEnvironment": target})
+            vs.refuse_unknown(s, run, steps)
             s.add_all(Step(run=run.n, i=i, name=x["name"], spec=x, state="pending", attempts=0) for i, x in enumerate(steps))
             item.run, item.status = run.n, "验证中"
-            detail = f"复用 {reused}，只构建" if reused else item.error or prof_name
+            detail = item.error or prof_name
             log(s, pid, f"INT-{int_n}（{topic}）已合并 {len(todo_ids)} 个分支 → {int_sha[:7]}，启动交叉验证 RUN-{run.n}（{detail}）",
                 category="管理", source=actor.source, actor=actor.label)
             res = {"integration": f"INT-{int_n}", "topic": topic, "status": "验证中", "commit": int_sha[:7],
@@ -659,15 +673,18 @@ def _fast_forward(actor: Actor, topic: str, pid: str, n: int, sha: str | None, a
                 raise Refused(f"拉取的提交和 INT-{n} 不一致，没有合入", next=f"ap topic integrate {topic}")
             tp, p = get(s, Topic, topic, "需求主题"), get(s, Project, item.project, "项目")
             require_active(p)
+            src, branch, cfg = Path(p.path), p.branch, trusted_config(p)
+            target = _resolve_target_env(cfg, tp, env) if auto_deploy and tp.auto_deploy else None
             run = s.get(Run, item.run) if item.run else None
             skipped = not item.run and _notes(item)  # GH-41 明确标注的未验证提交仍受生产门禁约束
-            if not skipped and (not run or run.project != pid or run.status != "通过" or run.trial or run.commit != sha):
+            if not skipped and (not run or run.project != pid or run.trial or run.commit != sha
+                                or not vs.fresh(s, run, vs.steps_for(s, run.n))):
                 raise Refused(f"INT-{n} 缺少当前提交通过的集成验证", next=f"ap topic integrate {topic}")
-            src, branch, cfg = Path(p.path), p.branch, trusted_config(p)
+            if not skipped and target and cfg.get("services") and s.get(Step, (run.n, 0)).spec["verification"].get("targetEnvironment") != target:
+                raise Refused(f"目标环境 {target} 与已验证环境不同，请重新集成")
             scoped = list(s.scalars(select(Task).where(Task.topic == topic, Task.status != "cancelled")))
             if stale := _topic_gate_issues(scoped) or _drift(p.id, item, _unmerged_closed_tasks(p.id, item.base_commit, scoped)):
                 raise Refused(f"INT-{n} 集成之后主题有变化，请重新集成", stale, f"ap topic integrate {topic}")
-            target = _resolve_target_env(cfg, tp, env) if auto_deploy and tp.auto_deploy else None
             _check_source(src, branch, item.base_commit, topic)
             item.merged_by, item.updated_at, item.error = actor.label, now(), _notes(item, _plan_after(target, env))
             warning = _notes(item)

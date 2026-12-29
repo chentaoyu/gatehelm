@@ -73,6 +73,8 @@ def plan(cfg: dict, verify_steps: list[dict] | None = None, base: str | None = N
     for s in selected:
         item = {**s, "do": "run", "test": bool(s.get("use") or s.get("report"))}
         if s.get("use") == "hygiene" and base:
-            item["base"] = base
+            item.setdefault("base", base)
+        if item.get("target") and not item.get("scope_env"):
+            item.setdefault("group", f"target:{item['target']}")
         steps.append(item)
     return [*steps, {"name": "保存结果", "do": "collect"}]

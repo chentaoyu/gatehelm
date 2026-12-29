@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
-APP_NAME, APP_VERSION = "Gatehelm", "1.5.6"
+APP_NAME, APP_VERSION = "Gatehelm", "1.5.7"
 REPO_SLUG = "chentaoyu/gatehelm"
 REPO_URL = "https://github.com/chentaoyu/gatehelm"
 WEBSITE_URL = "https://chentaoyu.github.io/gatehelm/"
@@ -69,6 +69,7 @@ SCHEMA_GUIDE = """project.yaml 的字段：
   可选 group（非空字符串，如 web）：任务和集成验证中，同组按列表顺序执行，失败后跳过本组后续步骤；不同组同时执行，互不取消。
   未写 group 的步骤共用一个串行组，失败仍继续；全部省略时保持原行为。安装依赖和使用它的步骤须同组且安装在前，各档位都要选齐依赖。
   各组共享检出目录，请勿并发写同一文件（包括 report 路径）。检出、准备测试框架在各组之前，收集结果在全部组结束后。
+- verification_scope：可选目标映射（knownTargets、rules、max_parallel），verify 步骤可用 target 绑定检查
 - risk_high、instructions：路径列表
 - services：{名称: {image（不带标签）, context, file, target, paths}}
 - environments：merge_only 不写。每个环境有 use（docker、kubernetes、command）
@@ -122,6 +123,7 @@ def _parsed_config(text: str) -> dict:
         raise Refused("测试代码在项目里时，须用 test_files 写明测试文件")
     check_rules(cfg)
     check_verify_profiles(cfg)
+    check_verification_scope(cfg)
     check_delivery(cfg)
     check_delivery_mode(cfg)
     return cfg
@@ -301,6 +303,33 @@ def check_rules(cfg: dict) -> None:
                 inside(p, f"{what} 的 read")
         if r.get("notes") is not None:
             check_paths(r.get("notes"), f"{what} 的 notes")
+
+
+def check_verification_scope(cfg: dict) -> None:
+    from .change_scope import hash_target_rules
+
+    settings = cfg.get("verification_scope", {})
+    check_keys(settings, {"knownTargets", "rules", "max_parallel"}, "verification_scope")
+    limit = settings.get("max_parallel", 8)
+    if type(limit) is not int or not 1 <= limit <= 8:
+        raise Refused("verification_scope.max_parallel 须为 1 到 8 的整数")
+    targets = settings.get("knownTargets", [])
+    if "rules" in settings or "knownTargets" in settings:
+        hash_target_rules({"trusted": True, "source": "project.yaml/verification_scope",
+                           "knownTargets": targets, "rules": settings.get("rules")})
+    names = set()
+    for step in cfg["verify"]:
+        if "retry_once" in step and type(step["retry_once"]) is not bool:
+            raise Refused("verify 步骤的 retry_once 须为布尔值")
+        if "target" in step:
+            t = step["target"]
+            if not isinstance(t, str) or t not in targets:
+                raise Refused("verify 步骤的 target 须在 verification_scope.knownTargets 中声明")
+            names.add(t)
+    if missing := set(targets) - names:
+        raise Refused("目标缺少 verify 步骤", sorted(missing))
+    if targets and all(step.get("target") for step in cfg["verify"]):
+        raise Refused("配置目标验证时须保留适用于空范围的通用检查")
 
 
 def check_verify_profiles(cfg: dict) -> None:

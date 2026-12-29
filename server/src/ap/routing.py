@@ -2,12 +2,13 @@
 from datetime import UTC, datetime
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .config import Refused
 from .core import Actor, command, dispatches, get
-from .db import PoolPolicy, Project, Task, bump, log, now, read, tx
+from .db import Dispatch, PoolPolicy, Project, Task, bump, log, now, read, tx
+from .dispatch_quota import Snapshot, snapshot
 from .review_policy import Who, advice, builder_families, builders, named, objections, rule_for
 
 POOLS = ("claude", "codex", "antigravity:gemini", "antigravity:claude/gpt")
@@ -57,7 +58,7 @@ def pool_of(agent: str, model: str = "") -> str:
     a = agent.lower()
     if a != "antigravity":
         return a
-    return "antigravity:gemini" if model_family(a, model) == "gemini" else "antigravity:claude/gpt"
+    return "antigravity:gemini" if (named(model) or model_family(a, model)) == "gemini" else "antigravity:claude/gpt"
 
 
 def validate_model_guard(model: str | None, risk: str, s: Session | None = None) -> None:
@@ -132,6 +133,9 @@ def evaluate_pool(name: str, policy: dict, quota_windows: list[dict] | None, now
     elif not checked:
         available = False
         reason = f"查不到 {name} 的额度"
+    elif any(_resets_hours(w.get("resetsAt"), t) == 0 for w in checked):
+        available = False
+        reason = f"{name} 的额度窗口已过期，请刷新"
     elif min_rem is not None and min_rem < floor:
         available = False
         reason = f"{name} 的额度已用 {max_used:g}%（剩余 {min_rem:g}% < 下限 {floor:g}%）"
@@ -158,8 +162,11 @@ def evaluate_all(s: Session, quota_pools: list[dict], now_ms: int | None = None)
 
 def check_quota(s: Session, agent: str, model: str, quota_pools: list[dict], now_ms: int | None = None) -> tuple[str, list[str]] | None:
     """供派工前硬校验使用。返回 (拒绝原因, 可用池列表) 或 None。"""
-    target = pool_of(agent, model)
-    evals = {e["pool"]: e for e in evaluate_all(s, quota_pools, now_ms)}
+    return quota_failure(pool_of(agent, model), evaluate_all(s, quota_pools, now_ms))
+
+
+def quota_failure(target, evaluations):
+    evals = {e["pool"]: e for e in evaluations}
     info = evals.get(target)
     if info is None:
         return f"未知额度池 {target}", [f"{e['pool']} 已用 {e['maxUsedPct']:g}%" for e in evals.values() if e["available"]]
@@ -169,51 +176,71 @@ def check_quota(s: Session, agent: str, model: str, quota_pools: list[dict], now
     return info["reason"] or f"{target} 不可用", left
 
 
+def require_model(s, agent, model, pool, risk):
+    from .models import supports_override
+
+    if agent.lower() not in ("codex", "claude", "antigravity") or pool not in POOLS or pool_of(agent, model) != pool:
+        raise Refused("执行器和最终模型对应的额度池不一致或未知")
+    if model in ("", "默认", "未提供"):
+        return
+    validate_model_guard(model, risk, s)
+    if not supports_override(s, pool, model, named(model)):
+        raise Refused("此池不提供指定模型，请检查 ap models list")
+
+
 def recommend(s: Session, task_id: str, *, review: bool = False, role: str = "general",
-              quota_pools: list[dict] | None = None, now_ms: int | None = None, override: str | None = None) -> dict:
-    """按 pace 策略与异构约束推荐最佳派工候选。"""
+              quota_pools: list[dict] | None = None, now_ms: int | None = None, override: str | None = None,
+              quota: Snapshot | None = None, trace: dict | None = None) -> dict:
+    """按原有顺序推荐。即使全部剔除也保留候选和策略，负载只用于解释。"""
     from . import models as mod_cat
     from .workers import model_family
 
     t = get(s, Task, task_id, "任务")
     ds = dispatches(s, task_id)
-    rule = rule_for(s.get(Project, t.project), t)
-    families = builders(ds)[0] if rule and review else builder_families(ds)
     tier = "lead" if (review or t.risk in ("medium", "high")) else "sub"
     pref_key = "qa" if review else (role if role in ROLE_PREFERENCE else "general")
     order = {p: i for i, p in enumerate(ROLE_PREFERENCE[pref_key])}
-    evals = evaluate_all(s, quota_pools or [], now_ms)
-
+    when = now() if now_ms is None else now_ms
+    quota = quota or snapshot(quota_pools or [], when)
+    if trace is None:
+        trace = {}
+    trace.update(policy="pace-v1", evaluatedAt=when, quota=quota.describe(when),
+                 risk=t.risk, role=pref_key, tier=tier, candidates=[], recommendation=None)
+    rule = rule_for(s.get(Project, t.project), t)
+    families = builders(ds)[0] if rule and review else builder_families(ds)
+    evals = quota.evaluate(s, when)
+    trace.update(reviewPolicy=rule, candidates=evals)
+    load = dict(s.execute(select(Dispatch.pool, func.count()).where(
+        Dispatch.state == "running", Dispatch.pool.in_(POOLS)).group_by(Dispatch.pool)).all())
     eligible = []
     for e in evals:
+        pool = e["pool"]
+        agent, model, effort, source = mod_cat.resolve_tier(s, pool, tier)
+        if override:
+            model, source = override, "override"
+        fam = named(model) if rule else named(model) or model_family(agent, model)
+        same_family = bool(review and fam in families)
+        e.update(agent=agent, model=model, effort=effort, family=fam, modelSource=source, running=load.get(pool, 0),
+                 preference=order[pool], sameFamily=same_family, eligible=False)
         if not e["available"]:
             continue
-        agent, model, effort, _src = mod_cat.resolve_tier(s, e["pool"], tier)
-        if rule and override:
-            model = override
-        fam = named(model) if rule else model_family(agent, model)
-        # 普通项目保留原有推荐顺序；高风险仍排除同族，清单另在派出、核收和关闭时硬校验。
-        why = objections(rule, t, ds, Who(agent, model, fam)) if review and (rule or t.risk == "high") else []
-        if rule and not why:
-            if not fam:
-                why = ["家族未知，请用 --model 写明完整模型名"]
-            elif override and not mod_cat.supports_override(s, e["pool"], model, fam):
-                why = ["此池不提供指定模型，请检查 ap models list"]
-            else:
-                try:
-                    validate_model_guard(model, t.risk, s)
-                except Refused as exc:
-                    why = [exc.message]
+        why = objections(rule, t, ds, Who(agent, model, fam)) if review else []
+        if rule and not fam:
+            why.append("家族未知，请用 --model 写明完整模型名")
+        try:
+            require_model(s, agent, model, pool, t.risk)
+        except Refused as exc:
+            why.append(exc.message)
         if why:
-            e["eligible"] = False
-            e["skipReason"] = f"{model} 不合格：{'；'.join(why)}" if rule else f"高风险审查不能与实现者同族（{fam}）"
+            e["reason"] = f"{model} 不合格：{'；'.join(why)}"
+            if same_family:
+                e["reason"] += "（同族）"
             continue
-        same_family = bool(review and fam in families)
         e["eligible"] = True
         eligible.append((e, agent, model, effort, fam, same_family))
 
     if not eligible:
-        reasons = [f"{e['pool']}：{e.get('skipReason') or e['reason']}" for e in evals]
+        reasons = [f"{e['pool']}：{e['reason']}" for e in evals]
         if rule and review:
             raise Refused("没有合格的跨模型审查者", [*reasons, f"适用规则：{rule}"],
                           f"{advice(task_id, ds)}。额度不足或已暂停的池，等额度重置或用 ap pool resume 恢复后重试")
@@ -228,6 +255,8 @@ def recommend(s: Session, task_id: str, *, review: bool = False, role: str = "ge
         -(item[0]["minRemaining"] if item[0]["minRemaining"] is not None else -1.0),
         order.get(item[0]["pool"], 99),
     ))
+    for rank, item in enumerate(eligible, 1):
+        item[0]["rank"] = rank
     best_e, agent, model, effort, fam, same_family = eligible[0]
     why = (f"临期优先（剩 {best_e['weeklyLeftHours']}h，余 {best_e['weeklyRemaining']}%）" if best_e["expiryBoost"]
            else f"pace 均衡（余 {best_e['minRemaining']}%，松弛 {best_e['slackPct']}%）" if best_e["slackPct"] is not None
@@ -236,6 +265,7 @@ def recommend(s: Session, task_id: str, *, review: bool = False, role: str = "ge
         why += f" · 同族兜底（{fam}）" if same_family else f" · 异构避开 {','.join(sorted(families))}"
     if rule:
         why += f" · {rule}"
+    trace["recommendation"] = dict(agent=agent, model=model, family=fam, effort=effort, pool=best_e["pool"], reason=why)
     return {
         "task": task_id,
         "review": review,
@@ -247,9 +277,7 @@ def recommend(s: Session, task_id: str, *, review: bool = False, role: str = "ge
         "family": fam,
         "pool": best_e["pool"],
         "reason": why,
-        "pools": [{"pool": e["pool"], "available": e["available"], "eligible": e.get("eligible", False),
-                   "minRemaining": e["minRemaining"], "paused": e["paused"],
-                   "reason": e.get("skipReason") or e["reason"]} for e in evals],
+        "pools": evals, "quota": trace["quota"], "policy": trace["policy"], "evaluatedAt": when,
     }
 
 
@@ -261,36 +289,35 @@ def _check_pool_name(pool: str) -> None:
 @command
 def pool_list(actor: Actor, quota_pools: list[dict] | None = None) -> dict:
     """查看全部额度池策略与实时余量。"""
-    from . import monitor
-
-    live = quota_pools if quota_pools is not None else (monitor.quota.get("pools") or [])
+    quota = snapshot(quota_pools, cache=True)
+    when = now()
     with read() as s:
-        return {"pools": evaluate_all(s, live), "quotaAt": monitor.quota.get("at", 0), "quotaError": monitor.quota.get("error")}
+        return {"pools": quota.evaluate(s, when), "quotaAt": quota.at, "quota": quota.describe(when),
+                "quotaError": None if quota.status(when) == "fresh" else quota.status(when)}
 
 
 @command
-def check_quota_cmd(actor: Actor, agent: str, model: str = "", task: str | None = None, quota_pools: list[dict] | None = None) -> dict:
+def check_quota_cmd(actor: Actor, agent: str, model: str = "", task: str | None = None, quota_pools: list[dict] | None = None,
+                    quota_at: int | None = None, quota_failed: bool = False) -> dict:
     """派工前按数据库池策略校验额度、暂停状态与模型守卫。"""
-    from . import monitor
-
-    live = quota_pools if quota_pools is not None else (monitor.quota.get("pools") or [])
+    quota = snapshot(quota_pools, quota_at, quota_failed, cache=True)
     with read() as s:
-        if task:
-            t = get(s, Task, task, "任务")
-            validate_model_guard(None if model in ("", "默认", "未提供") else model, t.risk, s)
-        else:
-            validate_model_guard(None if model in ("", "默认", "未提供") else model, "low", s)
-        bad = check_quota(s, agent, model, live)
+        pool = pool_of(agent, model)
+        require_model(s, agent, model, pool, get(s, Task, task, "任务").risk if task else "low")
+        when = now()
+        bad = quota_failure(pool, quota.evaluate(s, when))
         if bad:
-            return {"ok": False, "error": bad[0], "available": bad[1]}
-        return {"ok": True, "pool": pool_of(agent, model)}
+            return {"ok": False, "error": bad[0], "available": bad[1], "quota": quota.describe(when)}
+        return {"ok": True, "pool": pool, "quota": quota.describe(when)}
 
 
 @command
 def pool_pause(actor: Actor, pool: str, reason: str = "") -> dict:
     """暂停指定额度池，立即阻止后续自动和手动派工。"""
+    from .report import _clean
+
     _check_pool_name(pool)
-    clean_reason = reason.strip()[:200] or None
+    clean_reason = _clean(reason).strip()[:200] or None
     with tx() as s:
         row = s.get(PoolPolicy, pool) or PoolPolicy(pool=pool, min_remaining_pct=DEFAULT_MIN_REMAINING, window_policy="all")
         row.paused = True
@@ -344,17 +371,8 @@ def pool_config(actor: Actor, pool: str, min_remaining_pct: float | None = None,
 
 @command
 def route(actor: Actor, task: str, review: bool = False, role: str = "general", quota_pools: list[dict] | None = None,
-          model: str | None = None) -> dict:
+          model: str | None = None, quota_at: int | None = None, quota_failed: bool = False) -> dict:
     """只读试算最佳模型与额度池。"""
-    from . import monitor
-
-    live_pools = quota_pools if quota_pools is not None else (monitor.quota.get("pools") or [])
-    if not live_pools:
-        from .workers import pools as fetch_pools
-
-        try:
-            live_pools = fetch_pools()
-        except Exception:
-            live_pools = []
+    quota = snapshot(quota_pools, quota_at, quota_failed, cache=True)
     with read() as s:
-        return recommend(s, task, review=review, role=role, quota_pools=live_pools, override=model)
+        return recommend(s, task, review=review, role=role, quota=quota, override=model)

@@ -30,6 +30,7 @@ from . import (  # noqa: F401
     routing,
     scorecard,
     services,
+    state_cache,
     timing,
     topics,
     updater,
@@ -260,13 +261,13 @@ def get_state():
     for e in data["environments"]:
         got = services.found.get(tuple(e["id"].split("/", 1)))
         e["services"], e["servicesAt"], e["servicesError"], e["head"] = (got["items"], got["at"], got["error"], got["head"]) if got else (None, 0, None, "")
+    quota = monitor.quota
     with read() as s:
-        pool_policies = routing.evaluate_all(s, monitor.quota.get("pools") or [])
-        leases = lease.list_leases(s)
-        doc = lease.doctor_snapshot(s, Actor("user"), quota_pools=monitor.quota.get("pools") or [])
-        score = scorecard.compute(s)
+        doc = lease.doctor_snapshot(s, Actor("user"), quota_pools=quota.get("pools") or [])
+        leases = [{k: v for k, v in row.items() if k != "mine"} for row in doc["leases"]]
+        score = scorecard.dashboard(s, data["tasks"])
         catalog = models.snapshot(s)
-    return {**data, "quota": monitor.quota, "poolPolicies": pool_policies, "leases": leases,
+    return {**data, "quota": quota, "poolPolicies": doc["pools"], "leases": leases,
             "doctorChecks": doc["checks"], "scorecard": score, "models": catalog, "seq": last_seq()}
 
 
@@ -276,15 +277,15 @@ def get_inbox():
 
 
 @app.get("/api/stream")
-async def stream(request: Request):
+async def stream():
     async def gen():
         seen = ""
-        while not await request.is_disconnected():
-            seq = await asyncio.to_thread(version)
+        # EventSourceResponse 在断开时取消生成器，不再由每个连接逐秒读取断开消息。
+        while True:
+            seq = await state_cache.next_version() if seen else await asyncio.to_thread(version)
             if seq != seen:
                 seen = seq
                 yield {"event": "change", "data": seq}
-            await asyncio.sleep(1)
     return EventSourceResponse(gen(), ping=15)
 
 

@@ -1,4 +1,5 @@
 """主会话归属与用量。请求只追加操作，后台独占游标和回复缓存，看板只读已发布的快照。"""
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,7 @@ TARGETS = {"task": "task_edit", "topic": "topic_edit", "dispatch": "prepare_work
 _scan = threading.Lock()
 # 各项目按时间排序的累计值。未知会话只记录各项目最后一次操作时间和原因。
 _snapshot: tuple[dict, list] = ({}, [])
+_inputs: bytes | None = None
 
 
 def validate(client: str) -> None:
@@ -101,21 +103,66 @@ def _timelines() -> dict:
     return timelines
 
 
-def _files(tool: str, sid: str) -> list[Path]:
+def _files(tool: str, ids: set[str]) -> dict[str, list[Path]]:
+    """一次扫描收齐同一工具的会话。先匹配已登记的编号，再访问文件或子会话。"""
+    prefix = "rollout-????-??-??T??-??-??-"
     root, pattern = {
-        "claude": (usage.CLAUDE, f"*/{sid}.jsonl"),
-        "codex": (usage.CODEX, f"*/*/*/rollout-????-??-??T??-??-??-{sid}.jsonl"),
-        "antigravity": (usage.AGY, f"*/brain/{sid}/.system_generated/logs/transcript_full.jsonl"),
+        "claude": (usage.CLAUDE, "*/*.jsonl"),
+        "codex": (usage.CODEX, f"*/*/*/{prefix}*.jsonl"),
+        "antigravity": (usage.AGY, "*/brain"),
     }[tool]
     base = root.resolve()
-    paths = []
-    for p in root.glob(pattern):
-        if not p.resolve().is_relative_to(base):
+    paths = defaultdict(list)
+    matches = root.glob(pattern)
+    if tool == "antigravity":
+        candidates = ((session.name, session / ".system_generated/logs/transcript_full.jsonl")
+                      for brain in matches for session in brain.glob("*") if session.name in ids)
+    else:
+        candidates = ((p.stem[len(prefix):] if tool == "codex" else p.stem, p) for p in matches)
+    for sid, p in candidates:
+        if sid not in ids or not p.resolve().is_relative_to(base):
             continue
         for part in usage.claude_parts(p) if tool == "claude" else [p]:
             if part.resolve().is_relative_to(base) and part.is_file():
-                paths.append(part)
+                paths[f"{tool}-{sid}"].append(part)
     return paths
+
+
+def _sources(timelines: dict) -> dict:
+    groups = defaultdict(set)
+    for client in timelines:
+        if match := CLIENT.fullmatch(client):
+            groups[match[1]].add(match[2])
+    paths = {}
+    for tool, ids in groups.items():
+        try:
+            paths.update(_files(tool, ids))
+        except (OSError, RuntimeError):
+            # 一个目录读取失败不能丢掉同类的其他会话。
+            for sid in ids:
+                try:
+                    paths.update(_files(tool, {sid}))
+                except (OSError, RuntimeError):
+                    paths[f"{tool}-{sid}"] = None
+    return paths
+
+
+def _signature(timelines: dict, sources: dict) -> bytes | None:
+    """只保留一个摘要。每轮重新发现路径，换代、追加、删除、用量缓存或归属变化均重算。"""
+    key = hashlib.sha256()
+    try:
+        for client, ops in timelines.items():
+            key.update(repr((client, ops)).encode())
+            paths = sources.get(client, [])
+            if paths is None:
+                return None
+            if paths:
+                for p in [*paths, ROOT / f"{client}.json"]:
+                    st = p.stat()
+                    key.update(repr((p, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)).encode())
+    except OSError:
+        return None
+    return key.digest()
 
 
 def _timestamp(value) -> int:
@@ -187,13 +234,14 @@ def _advance(path: Path, tool: str, cache: dict) -> bool:
         return True
 
 
-def _collect(client: str) -> tuple[list, str]:
+def _collect(client: str, paths: list[Path] | None) -> tuple[list, str]:
     if client.startswith("unknown-"):
         return [], "客户端不支持或未提供会话编号"
     if not (match := CLIENT.fullmatch(client)):
         return [], "会话编号格式不正确"
-    tool, sid = match.groups()
-    paths = _files(tool, sid)
+    tool = match[1]
+    if paths is None:
+        raise OSError("会话路径不可读")
     if not paths:
         return [], "未找到会话文件"
     path = ROOT / f"{client}.json"
@@ -224,16 +272,22 @@ def _collect(client: str) -> tuple[list, str]:
 
 def refresh() -> None:
     """有且仅有一个后台写者。大文件 I/O 不持数据库锁，也不阻塞请求线程。"""
-    global _snapshot
+    global _snapshot, _inputs
     if not _scan.acquire(blocking=False):
         return
     try:
+        timelines = _timelines()
+        sources = _sources(timelines)
+        signature = _signature(timelines, sources)
+        if signature is not None and signature == _inputs:
+            return
         measured, missing = defaultdict(list), []
-        for client, ops in _timelines().items():
+        for client, ops in timelines.items():
             ops.sort(key=lambda op: op[0])
             try:
-                calls, reason = _collect(client)
+                calls, reason = _collect(client, sources.get(client, []))
             except (OSError, ValueError, RuntimeError):
+                signature = None
                 calls, reason = [], "无法读取会话或用量缓存"
             if reason:
                 missing.append(({pid: at for at, pid in ops}, reason))
@@ -254,6 +308,7 @@ def refresh() -> None:
         if _snapshot != (measured, missing):
             _snapshot = measured, missing
             db.bump()
+        _inputs = signature
     finally:
         _scan.release()
 

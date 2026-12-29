@@ -302,10 +302,17 @@ def task_edit(actor: Actor, task: str, goal: str | None = None, non_goals: str |
 
 @command
 def dispatch(actor: Actor, task: str, tool: str, model: str = "未提供", family: str = "",
-             pool: str = "", effort: str = "", role: str = "", route_reason: str = "", retry_of: str | None = None) -> dict:
-    """检查条件并建立独立工作目录。已在执行时返回原来的派工，不会重复建立。"""
-    from .routing import pool_of, validate_model_guard
-    from .workers import check_retry, fetch_main, model_family, prepare_worktree
+             pool: str = "", effort: str = "", role: str = "", route_reason: str = "", retry_of: str | None = None,
+             auto: bool = False, manual: bool = False, reason: str | None = None, quota_waived: str | None = None,
+             quota_pools: list[dict] | None = None, quota_at: int | None = None, quota_failed: bool = False) -> dict:
+    from .dispatch_decision import Request
+
+    req = Request(tool, model, family, pool, effort, role, route_reason, retry_of, auto, manual, reason, quota_waived, False)
+    return req.perform(_dispatch, actor, task, quota_pools, quota_at, quota_failed)
+
+
+def _dispatch(actor, task, req):
+    from .workers import check_retry, fetch_main, prepare_worktree
 
     with read() as s:
         t = get(s, Task, task, "任务")
@@ -315,36 +322,33 @@ def dispatch(actor: Actor, task: str, tool: str, model: str = "未提供", famil
             return {"task": task, "dispatch": f"D-{running.n}", "path": str(g.worktree(task)), "existing": True}
         if t.status != "ready":
             raise Refused(f"任务是“{LABEL[t.status]}”，只有就绪任务可以派工")
-        validate_model_guard(None if model in ("", "默认", "未提供") else model, t.risk, s)
         missing = missing_for_dispatch(s, t)
         pid, p = t.project, s.get(Project, t.project)
-        family = policy.check_builder(policy.rule_for(p, t), policy.Who(tool, model, family))
         seen = task_admin.edit_digest(t)
     if missing:
-        refuse(pid, task, "派工", missing)
+        raise Refused("不能派工", missing)
     baseline = admission.snapshot(pid, parse_config(p.config)) if not ds else None
     main = fetch_main(p)
     wt = prepare_worktree(pid, task, main)
     base = g.git(wt, "merge-base", "HEAD", main)
-    eff_pool = pool or pool_of(tool.lower(), "" if model in ("默认", "未提供") else model)
     with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
         task_admin.check_write(s, actor, t, seen)
-        if retry_of:
-            check_retry(dispatches(s, task), retry_of)
+        if req.retry_of:
+            check_retry(dispatches(s, task), req.retry_of)
         if t.status != "ready":
             raise Refused("任务刚被其他会话派出", next=f"ap show {task}")
         if gaps := missing_for_dispatch(s, t):
             raise Refused("不能派工", gaps)
-        d = Dispatch(task=task, kind="返修" if ds else "实现", tool=tool, model=model, family=family or model_family(tool.lower(), model),
-                     pool=eff_pool, effort=effort or None, role=role or None, route_reason=route_reason[:300] if route_reason else None,
+        d = Dispatch(task=task, kind="返修" if ds else "实现", **req.choose(s, t),
                      tests_hash=baseline, state="running", action="工作目录已建立", started_at=now(), last_beat=now())
         s.add(d)
         s.flush()
+        req.record(t, d)
         t.base = base
-        move(s, t, "running", actor, f"派工 D-{d.n}：{tool}，独立工作目录已建立", "Worker")
+        move(s, t, "running", actor, f"派工 D-{d.n}：{d.tool}，独立工作目录已建立", "Worker")
         cfg = trusted_config(s.get(Project, pid))
-        return {"task": task, "dispatch": f"D-{d.n}", "path": str(wt), "branch": f"ap/{task}",
+        return {"task": task, "dispatch": f"D-{d.n}", **req.receipt(d), "path": str(wt), "branch": f"ap/{task}",
                 "read_first": [str(wt / f) for f in cfg.get("instructions", [])],
                 "tests_dir": str(PROJECTS / pid / "tests") if cfg["tests"] == "platform" else "项目内",
                 "next": f"改完并提交后运行 ap submit {task} --summary …"}
@@ -476,6 +480,8 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
             done_at = now()
             d.state, d.action, d.last_beat, d.finished_at, d.outcome, d.problem = "finished", note[:200] or "审查完成", done_at, done_at, "已核收", None
             claim(d, tokens, no_tokens)
+            from .dispatch_decision import reviewed
+            reviewed(t, d, verdict)
             s.add(d)
             s.flush()
             by = f"{tool} · D-{d.n}"

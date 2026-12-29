@@ -37,6 +37,8 @@ ALLOWED = {"实现": COMMON | {"submit"}, "返修": COMMON | {"submit"}, "审查
 
 
 STARTING = "正在启动"
+START_UNKNOWN = "启动结果不明，需要核实"
+PREPARE_FAILED = "没有准备好任务书"
 
 
 def folder(n: int) -> Path:
@@ -57,7 +59,8 @@ def check_worker(actor: Actor, name: str, args: dict) -> None:
             raise Refused(f"{d.kind} Worker 不能执行这个操作", next="需要时用 ap ask 交给主会话决定")
         task = args.get("task")
         if name == "run_status":
-            task = get(s, Run, number(str(args.get("run")), "RUN"), "运行").task
+            reference = str(args.get("reference") or args.get("run") or "")
+            task = get(s, Run, number(reference, "RUN"), "运行").task if reference.startswith("RUN-") else reference
         elif name == "excerpt":
             task = get(s, Run, get(s, Artifact, number(str(args.get("artifact")), "A"), "文件").run, "运行").task
         if task != d.task:
@@ -145,56 +148,83 @@ def brief(s, d: Dispatch, t: Task) -> str:
 @command
 def prepare_worker(actor: Actor, dispatch: str, quota_waived: str | None = None) -> dict:
     """生成令牌、专用命令和任务书。令牌只写在权限为 600 的文件里，不出现在任务书中。"""
-    import secrets
+    from .dispatch_decision import check_start
+
     with tx() as s:
         d = get(s, Dispatch, number(dispatch, "D"), "派工")
         t = get(s, Task, d.task, "任务")
-        if d.state != "running" or d.ref:
-            raise Refused("这次派工已经启动或结束")
-        if quota_waived is not None:
-            if not quota_waived.strip():
-                raise Refused("跳过额度检查须写明原因")
-            log(s, t.project, f"D-{d.n} 未做额度检查，原因：{quota_waived.strip()[:200]}", task=t.id, source=actor.source, actor=actor.label)
-        token = secrets.token_urlsafe(32)
-        d.token_hash, d.action = digest(token.encode()), STARTING
-        home = folder(d.n)
-        home.mkdir(parents=True, exist_ok=True, mode=0o700)
-        (home / "token").touch(mode=0o600)
-        (home / "token").write_text(token)
-        script = home / "ap"
-        # 流水线可能复用装有旧版 ap 的解释器。专用命令要与生成任务书的服务同版，也不要从任务目录导入同名模块。
-        modules = shlex.quote(str(Path(__file__).resolve().parents[1]))
-        guard = UPDATE_GUARD if install_mode() == "installed" else ""
-        script.write_text(f"#!/bin/sh\nexport AP_TOKEN_FILE={shlex.quote(str(home / 'token'))} AP_HOME={shlex.quote(str(DATA.parent))} "
-                          f"AP_PORT={PORT} PYTHONPATH={modules}\n"
-                          'export PYTHONPYCACHEPREFIX="$AP_HOME/pycache"\n'
-                          f"{guard}exec {shlex.quote(sys.executable)} -P -m ap \"$@\"\n")
-        script.chmod(0o700)
-        (home / "brief.md").write_text(brief(s, d, t))
-        return {"dispatch": dispatch, "brief": str(home / "brief.md"), "title": f"{t.id} {d.kind}：{t.title}"[:80], "path": str(g.worktree(t.id)),
-                "repo": str(g.repo(t.project))}
+        refusal = check_start(s, t, d, quota_waived)
+        if refusal is None:
+            if d.token_hash:
+                return {**_brief_info(t, d, dispatch), "existing": True}
+            return _issue_worker(s, actor, t, d, dispatch, quota_waived)
+    raise refusal
+
+
+def _brief_info(t, d, dispatch):
+    return {"dispatch": dispatch, "brief": str(folder(d.n) / "brief.md"), "title": f"{t.id} {d.kind}：{t.title}"[:80],
+            "path": str(g.worktree(t.id)), "repo": str(g.repo(t.project))}
+
+
+def _issue_worker(s, actor, t, d, dispatch, quota_waived):
+    import secrets
+
+    from .dispatch_decision import clean
+
+    task_brief = brief(s, d, t)
+    if quota_waived is not None:
+        log(s, t.project, f"D-{d.n} 未做额度检查，原因：{clean(quota_waived)}", task=t.id, source=actor.source, actor=actor.label)
+    token = secrets.token_urlsafe(32)
+    d.token_hash, d.action = digest(token.encode()), STARTING
+    home = folder(d.n)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (home / "token").touch(mode=0o600)
+    (home / "token").write_text(token)
+    script = home / "ap"
+    # 流水线可能复用装有旧版 ap 的解释器。专用命令要与生成任务书的服务同版，也不要从任务目录导入同名模块。
+    modules = shlex.quote(str(Path(__file__).resolve().parents[1]))
+    guard = UPDATE_GUARD if install_mode() == "installed" else ""
+    script.write_text(f"#!/bin/sh\nexport AP_TOKEN_FILE={shlex.quote(str(home / 'token'))} AP_HOME={shlex.quote(str(DATA.parent))} "
+                      f"AP_PORT={PORT} PYTHONPATH={modules}\n"
+                      'export PYTHONPYCACHEPREFIX="$AP_HOME/pycache"\n'
+                      f"{guard}exec {shlex.quote(sys.executable)} -P -m ap \"$@\"\n")
+    script.chmod(0o700)
+    (home / "brief.md").write_text(task_brief)
+    return _brief_info(t, d, dispatch)
 
 
 @command
-def worker_started(actor: Actor, dispatch: str, result: Literal["started", "failed", "unknown"], ref: str | None = None, detail: str = "") -> dict:
+def worker_started(actor: Actor, dispatch: str, result: Literal["started", "failed", "unknown"], ref: str | None = None, detail: str = "",
+                   undelivered: bool = False) -> dict:
     """登记启动结果。确认没启动才退回；结果不明时保留，不自动重派，避免两个 Worker 同时修改。"""
     with tx() as s:
         d = get(s, Dispatch, number(dispatch, "D"), "派工")
         t = get(s, Task, d.task, "任务")
+        from .dispatch_decision import clean, launched, prepare_rejected
+        ref = clean(ref, 128)
+        prepare_failed = result == "failed" and detail == PREPARE_FAILED and not (ref or undelivered)
+        # CLI 只知道本次没能拿到任务书，不能据此撤销早先的发放或启动回执。
+        preserve = (prepare_failed and (d.state != "running" or d.token_hash or d.ref or d.action == START_UNKNOWN)
+                    or d.action == START_UNKNOWN and d.ref and ref and d.ref != ref)
+        if preserve or not launched(t, d, result, ref, undelivered):
+            return {"dispatch": dispatch, "state": d.action if d.state == "running" else d.state}
         d.last_beat = now()
         if d.state != "running":  # Worker 可能在登记前就已经完成
-            d.ref = d.ref or ref
+            d.ref = (ref or d.ref) if result == "started" else (d.ref or ref)
             return {"dispatch": dispatch, "state": d.state}
         if result == "failed":
+            recorded = prepare_failed and prepare_rejected(t, d)
             d.state, d.action, d.outcome, d.finished_at, d.token_hash, d.tokens_missing = "finished", "没有启动", "未启动", now(), None, "没有启动"
+            d.problem = None
             if d.kind != "审查":
                 t.status, t.updated_at = "ready", now()
-            log(s, t.project, f"D-{d.n} 启动失败：{detail[:300]}", task=t.id, category="Worker")
+            message = "发放前核验拒绝后结束" if recorded else f"启动失败：{clean(detail, 300) or '未提供原因'}"
+            log(s, t.project, f"D-{d.n} {message}", task=t.id, category="Worker")
         else:
-            d.ref = ref
-            d.action = "已启动" if result == "started" else "启动结果不明，需要核实"
+            d.ref = ref or d.ref
+            d.action = "已启动" if result == "started" else START_UNKNOWN
             d.problem = None if result == "started" else "启动结果不明"
-            log(s, t.project, f"D-{d.n} {d.action}，执行器编号 {ref or '未知'}", task=t.id, category="Worker")
+            log(s, t.project, f"D-{d.n} {d.action}，执行器编号 {d.ref or '未知'}", task=t.id, category="Worker")
         return {"dispatch": dispatch, "state": d.action}
 
 
@@ -204,6 +234,7 @@ def worker_ended(actor: Actor, dispatch: str, reason: str) -> dict:
     if actor.kind == "worker":
         raise Refused("由主会话登记")
     from .monitor import ensure_stopped
+    from .report import _clean
     n = number(dispatch, "D")
     with read() as s:
         if get(s, Dispatch, n, "派工").state != "running":
@@ -214,6 +245,7 @@ def worker_ended(actor: Actor, dispatch: str, reason: str) -> dict:
         if d.state != "running":
             raise Refused("这次派工已经结束")
         t = get(s, Task, d.task, "任务")
+        reason = _clean(reason)
         d.state, d.outcome, d.action, d.finished_at, d.token_hash, d.problem = "finished", "未交付", reason[:200], now(), None, None
         if d.tokens is None:
             d.tokens_missing = PENDING if d.ref else "没有交付"
@@ -253,17 +285,23 @@ def check_retry(ds: list[Dispatch], retry_of: str) -> None:
 
 @command
 def dispatch_review(actor: Actor, task: str, tool: str, model: str = "未提供", family: str = "",
-                    pool: str = "", effort: str = "", role: str = "qa", route_reason: str = "", retry_of: str | None = None) -> dict:
-    """派出独立审查者。"""
-    from .routing import pool_of, validate_model_guard
+                    pool: str = "", effort: str = "", role: str = "qa", route_reason: str = "", retry_of: str | None = None,
+                    auto: bool = False, reason: str | None = None, quota_waived: str | None = None,
+                    quota_pools: list[dict] | None = None, quota_at: int | None = None, quota_failed: bool = False) -> dict:
+    from .dispatch_decision import Request
 
+    req = Request(tool, model, family, pool, effort, role, route_reason, retry_of, auto, False, reason, quota_waived, True)
+    return req.perform(_dispatch_review, actor, task, quota_pools, quota_at, quota_failed)
+
+
+def _dispatch_review(actor, task, req):
     with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
         if t.status not in ("review", "accept"):
             raise Refused(f"任务是“{LABEL[t.status]}”，交付后才能审查")
         ds = dispatches(s, task)
-        if retry_of:
-            check_retry(ds, retry_of)
+        if req.retry_of:
+            check_retry(ds, req.retry_of)
         p = s.get(Project, t.project)
         rule = review_policy.rule_for(p, t)
         old = next((d for d in ds if d.kind == "审查" and d.state == "running"), None)
@@ -273,22 +311,15 @@ def dispatch_review(actor: Actor, task: str, tool: str, model: str = "未提供"
             if rule:
                 review_policy.check_reviewer(rule, t, ds, old)
             return {"task": task, "dispatch": f"D-{old.n}", "existing": True}
-        validate_model_guard(None if model in ("", "默认", "未提供") else model, t.risk, s)
-        family = family or (review_policy.named(model) if rule else model_family(tool.lower(), model))
-        review_policy.check_reviewer(rule, t, ds, review_policy.Who(tool, model, family))
-        if rule:  # 随派工保存，事后能查到当时按哪条规则派出
-            family = review_policy.named(model)
-            route_reason = " · ".join(x for x in (route_reason.removesuffix(f" · {rule}")[:200], rule) if x)
         require_active(p)
         trusted_config(p)
-        eff_pool = pool or pool_of(tool.lower(), "" if model in ("默认", "未提供") else model)
-        d = Dispatch(task=task, kind="审查", tool=tool, model=model, family=family,
-                     pool=eff_pool, effort=effort or None, role=role or "qa", route_reason=route_reason[:300] if route_reason else None,
+        d = Dispatch(task=task, kind="审查", **req.choose(s, t),
                      state="running", action="准备审查", started_at=now(), last_beat=now(), tests_hash=current_tests(s, t))
         s.add(d)
         s.flush()
-        log(s, t.project, f"派工 D-{d.n}：{tool} 独立审查{f'，{rule}' if rule else ''}", task=task, category="Worker", source=actor.source, actor=actor.label)
-        return {"task": task, "dispatch": f"D-{d.n}", "path": str(g.worktree(task))}
+        req.record(t, d)
+        log(s, t.project, f"派工 D-{d.n}：{d.tool} 独立审查{f'，{rule}' if rule else ''}", task=task, category="Worker", source=actor.source, actor=actor.label)
+        return {"task": task, "dispatch": f"D-{d.n}", **req.receipt(d), "path": str(g.worktree(task))}
 
 
 # ---------- 以下在命令行进程里执行 ----------
@@ -325,22 +356,40 @@ def find(data, *names: str):
 
 def pools() -> list[dict]:
     """各额度池在每个时间窗口的已用百分比和重置时间。查不到的池不返回。"""
-    _, r = orca("account", "list")
+    code, r = orca("account", "list")
+    if code or not isinstance(r, dict) or r.get("ok") is False:
+        return []
     limits = ((r.get("result") or {}).get("rateLimits") or {}) if isinstance(r.get("result"), dict) else {}
 
-    def windows(items: list) -> list[dict]:
-        return [{"name": "5 小时" if x.get("windowMinutes") == 300 else "本周", "used": x["usedPercent"], "resetsAt": x.get("resetsAt")}
-                for x in items if isinstance(x, dict) and isinstance(x.get("usedPercent"), (int, float))]
+    def windows(items: list, *, paired=False) -> list[dict]:
+        rows = []
+        for index, item in enumerate(items):
+            if item is None:
+                continue
+            if not isinstance(item, dict) or type(item.get("usedPercent")) not in (float, int) or not 0 <= item["usedPercent"] <= 100:
+                return []  # 不得漏掉坏窗口后只按余量充足的另一个窗口派工
+            short = item.get("windowMinutes") == 300 or (paired and index == 0) or str(item.get("id")).endswith("-5h")
+            rows.append({"name": "5 小时" if short else "本周", "used": item["usedPercent"], "resetsAt": item.get("resetsAt")})
+        return rows
 
     def part(name: str) -> dict:
         x = limits.get(name) or {}
         return x if x.get("status") == "ok" else {}
     buckets = part("antigravity").get("buckets") or []
-    found = {"claude": windows([part("claude").get("session"), part("claude").get("weekly")]),
-             "codex": windows([part("codex").get("session"), part("codex").get("weekly")]),
+    found = {"claude": windows([part("claude").get("session"), part("claude").get("weekly")], paired=True),
+             "codex": windows([part("codex").get("session"), part("codex").get("weekly")], paired=True),
              "antigravity:gemini": windows([b for b in buckets if str(b.get("id")).startswith("gemini")]),
              "antigravity:claude/gpt": windows([b for b in buckets if str(b.get("id")).startswith("3p")])}
     return [{"name": k, "windows": v} for k, v in found.items() if v]
+
+
+def live_quota() -> dict:
+    """刷新失败也交给服务端按同一条派工路径记录，绝不隐式回落到缓存。"""
+    try:
+        live = pools()
+    except (OSError, subprocess.TimeoutExpired, TypeError, AttributeError, ValueError):
+        live = []
+    return {"quota_pools": live, "quota_at": now(), "quota_failed": not live}
 
 
 def launch(info: dict, agent: str, model: str | None, effort: str | None) -> tuple[str, str | None, str]:
@@ -384,24 +433,12 @@ def launch(info: dict, agent: str, model: str | None, effort: str | None) -> tup
     return "failed", ref, detail
 
 
-def _choose(task: str, agent: str | None, model: str | None, effort: str | None, auto: bool, role: str,
-            review: bool, manual: bool, skip_quota: str | None) -> tuple[str, str | None, str | None, dict]:
-    from .cli import call, out
+def _dispatch_error(data, code):
+    from .cli import out
 
-    pool, route_reason = "", ""
-    if auto:
-        rec = call("route", task=task, review=review, role=role, quota_pools=pools(), model=model)
-        agent, model, effort = rec["agent"], model or rec["model"], effort or rec["effort"]
-        pool, route_reason = rec["pool"], rec["reason"]
-    elif not manual and not skip_quota:
-        qchk = call("check_quota_cmd", agent=agent, model=model or "", task=task, quota_pools=pools())
-        if not qchk.get("ok"):
-            out({"error": f"没有派工：{qchk['error']}", "available": qchk.get("available", []),
-                 "next": "换一个 --agent 或 --model，或用 ap pool list 检查额度池"}, 2)
-        pool = qchk.get("pool", "")
-    who = {"tool": {"codex": "Codex", "claude": "Claude", "antigravity": "Antigravity"}.get(agent, agent), "model": model or "默认",
-           "pool": pool, "effort": effort or "", "role": role, "route_reason": route_reason}
-    return agent, model, effort, who
+    if data.get("error", "").startswith("没有派工："):
+        data["available"] = data.pop("missing", [])
+    out(data, code)
 
 
 def _release(ref: str) -> None:
@@ -412,15 +449,19 @@ def _release(ref: str) -> None:
 
 
 def dispatch_cli(task: str, agent: str | None, model: str | None, effort: str | None, auto: bool, role: str,
-                 review: bool, manual: bool, skip_quota: str | None) -> None:
+                 review: bool, manual: bool, skip_quota: str | None, reason: str | None = None) -> None:
     """仅对 Orca 确认未送达的启动重试一次。每次从原始选项重新选池、检查派工条件。"""
     from .cli import call, out
 
-    requested = agent, model, effort
+    requested = dict(tool=agent or "", model=model or "默认", effort=effort or "", role=role, auto=auto,
+                     reason=reason, quota_waived=skip_quota)
+    if not review:
+        requested["manual"] = manual
     retry_of = None
     for attempt in range(2):
-        agent, model, effort, who = _choose(task, *requested, auto, role, review, manual, skip_quota)
-        r = call("dispatch_review" if review else "dispatch", task=task, retry_of=retry_of, **who)
+        live = {} if (manual and not auto) or skip_quota else live_quota()
+        r = call("dispatch_review" if review else "dispatch", task=task, retry_of=retry_of, fail=_dispatch_error,
+                 **requested, **live)
         if manual or r.get("existing"):
             if retry_of:
                 out({**r, "retry_of": retry_of, "state": "等待期间任务已被派出，停止重试"})
@@ -428,14 +469,16 @@ def dispatch_cli(task: str, agent: str | None, model: str | None, effort: str | 
         dispatch = r["dispatch"]
         try:
             info = call("prepare_worker", dispatch=dispatch, quota_waived=skip_quota)
-        except typer.Exit:  # 还没有调用 Orca，可以确认没启动
-            call("worker_started", dispatch=dispatch, result="failed", detail="没有准备好任务书")
+        except typer.Exit:  # 补记本次准备失败，服务端核对是否曾发放任务书
+            call("worker_started", dispatch=dispatch, result="failed", detail=PREPARE_FAILED)
             raise
-        result, ref, detail = launch(info, agent, model, effort)
+        if info.get("existing"):
+            out({**r, "existing": True, "state": "已发放任务书，先核实启动结果", "next": f"ap worker {dispatch}"})
+        result, ref, detail = launch(info, r["agent"], r.get("model"), r.get("effort"))
         undelivered = result == "undelivered"
         if undelivered:
             result = "failed"
-        saved = call("worker_started", dispatch=dispatch, result=result, ref=ref, detail=detail)
+        saved = call("worker_started", dispatch=dispatch, result=result, ref=ref, detail=detail, undelivered=undelivered)
         if undelivered and saved["state"] == "没有启动":
             if ref:
                 _release(ref)
@@ -450,6 +493,6 @@ def dispatch_cli(task: str, agent: str | None, model: str | None, effort: str | 
             error = "Worker 尝试两次仍没有启动" if retry_of else "Worker 没有启动"
             out({"error": error, "dispatch": dispatch, "detail": detail[:300], **previous}, 1)
         out({"task": task, "dispatch": dispatch, "orca": ref, **previous,
-             **({"agent": agent, "model": model, "effort": effort, "pool": who["pool"], "route_reason": who["route_reason"]} if auto else {}),
+             **{k: r.get(k) for k in ("agent", "model", "effort", "pool", "route_reason")},
              "state": "已启动" if result == "started" else "启动结果不明，先核实，不要重派",
              "next": f"结束本轮，完成后 Orca 会唤醒你；需要时用 ap worker {dispatch} 查看"})

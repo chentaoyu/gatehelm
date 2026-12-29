@@ -11,14 +11,16 @@ from . import coordinator_usage, models, routing, usage
 from . import git as g
 from .config import Refused
 from .core import Actor, command, get, number, trusted_config
-from .db import Dispatch, Project, Release, Task, bump, log, now, read, tx
+from .db import Dispatch, Lease, ModelCatalog, Project, Release, Task, bump, log, now, read, tx
 from .deploy import probe
-from .workers import find, orca, pools
+from .dispatch_decision import verify_running
+from .workers import START_UNKNOWN, find, orca, pools
 
 EVERY = int(os.environ.get("AP_CHECK_SECONDS", "60"))
 QUIET = 20  # 分钟。超过这么久没有任何动静才提醒，正常的长命令不受影响
 UNSEEN = 10  # 分钟。Orca 查不到状态时，超过这么久没有动静才提醒
 quota: dict = {"pools": [], "at": 0, "error": None}
+_last_quota_phase: list[tuple[bool, bool]] = []
 health: dict[tuple[str, str], str] = {}
 _misses: dict[tuple[str, str], int] = {}
 _stop = threading.Event()
@@ -47,9 +49,11 @@ def look(ref: str) -> dict | None:
         code, r = orca("orchestration", "worker-show", "--dispatch", ref)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if code or not isinstance(r.get("result"), dict):
+    if code or not isinstance(r, dict) or r.get("ok") is False or not isinstance(r.get("result"), dict):
         return None
     x = r["result"]
+    if any(key in x and x[key] != ref for key in ("dispatchId", "dispatch_id")):
+        return None
     return {"liveness": x["liveness"] if isinstance(x.get("liveness"), str) else find(x.get("liveness"), "verdict"), "state": x.get("state"),
             "waitingOnHuman": x.get("waitingOnHuman")}
 
@@ -58,16 +62,19 @@ def check(n: int) -> dict | None:
     """核实一次派工，返回 Orca 状态。读取在事务外进行，写入前重新确认派工没有变化。"""
     with _check:
         with read() as s:
-            d = s.get(Dispatch, n)
-            ref, tool, cwd, since = d.ref, d.tool, str(g.worktree(d.task)), d.started_at
+            ref, tool, task, since = s.execute(select(Dispatch.ref, Dispatch.tool, Dispatch.task, Dispatch.started_at)
+                                                .where(Dispatch.n == n)).one()
         if not ref:
             return None
         seen = look(ref)
-        u = usage.collect(tool, ref, cwd, since)
+        u = usage.collect(tool, ref, str(g.worktree(task)), since)
         with tx() as s:
             d = s.get(Dispatch, n)
-            t = s.get(Task, d.task)
-            before = (d.tokens, d.problem, d.settled, d.last_beat)
+            if not d or (d.ref, d.tool, d.task, d.started_at) != (ref, tool, task, since):
+                return None
+            if (d.state == "running" and d.action == START_UNKNOWN and seen
+                    and seen.get("liveness") == "live" and seen.get("state") == "running"):
+                verify_running(s.get(Task, d.task), d)
             if u:
                 if d.state == "running":
                     d.last_beat = max(d.last_beat, u.active_at)
@@ -77,6 +84,7 @@ def check(n: int) -> dict | None:
             problem = judge(seen, int((now() - d.last_beat) / 60000)) if d.state == "running" else None
             if problem != d.problem:
                 if d.state == "running":
+                    t = s.get(Task, d.task)
                     log(s, t.project, f"D-{n} {problem}，需要核实" if problem else f"D-{n} 恢复正常", task=t.id, category="Worker")
                 d.problem = problem
             # 交付后 Worker 还会写完最后的报告，确认退出或 10 分钟不再变化后才停止采集
@@ -85,8 +93,10 @@ def check(n: int) -> dict | None:
                 d.settled = True
                 if d.tokens is None:
                     d.tokens_missing = "会话里没有用量记录" if u else "没有找到会话记录"
-            if before != (d.tokens, d.problem, d.settled, d.last_beat):
-                bump()
+            changed = s.is_modified(d)
+        # 用量拆分或实际模型变化时总数可能相同。提交完成后才通知，避免看板先读到旧值。
+        if changed:
+            bump()
         return seen
 
 
@@ -127,41 +137,92 @@ def check_health() -> None:
         if before or error:
             with tx() as s:
                 log(s, key[0], f"{e.get('name') or key[1]}环境{f'异常：{error}' if error else '恢复正常'}", category="系统")
+    for gone in set(_misses) - set(found):
+        del _misses[gone]
     for gone in set(health) - set(found):
         del health[gone]
+        bump()
+
+
+def _quota_phase(pools: list[dict], at: int) -> list[tuple[bool, bool]]:
+    # 百分比未变也可能跨过临期或重置点，仍需让看板重新计算。
+    return [(left == 0, left <= routing.EXPIRY_BOOST_HOURS)
+            for pool in pools for window in pool["windows"]
+            if (left := routing._resets_hours(window.get("resetsAt"), at)) is not None]
 
 
 def refresh_quota() -> None:
-    global quota
+    global quota, _last_quota_phase
     try:
         found, error = pools(), None
     except (OSError, subprocess.TimeoutExpired):
         found, error = [], "Orca 没有响应"
     if not found:
         error = error or "没有查到额度"
-    quota = {"pools": found or quota["pools"], "at": now() if found else quota["at"], "error": error}
-    bump()
+    previous = quota
+    sampled_at = now()
+    quota = {"pools": found or previous["pools"], "at": sampled_at if found else previous["at"], "error": error}
+    # 查询失败时保留最后成功时间，额度阶段仍随本次采样时间推进。
+    previous_phase, _last_quota_phase = _last_quota_phase, _quota_phase(quota["pools"], sampled_at)
+    if quota["pools"] != previous["pools"] or error != previous["error"] or _last_quota_phase != previous_phase:
+        bump()
+
+
+def refresh_models() -> None:
+    """周期同步只在目录内容变化时写库。仍向 Orca 实查，手动刷新沿用原路径。"""
+    entries, error = models.fetch_orca_models()
+    if error or not entries:
+        error = error or "未发现可用模型"
+        if error != models.meta["error"]:
+            models.meta["error"] = error
+            bump()
+        return
+
+    # 与 sync_entries 一样，只比较本次成功返回的 agent，不覆盖手动禁用标记。
+    agents = {e["agent"] for e in entries}
+    fields = ("agent", "model_id", "pool", "family", "label", "efforts", "is_small")
+    with read() as s:
+        rows = s.execute(select(*(getattr(ModelCatalog, k) for k in fields)).where(
+            ModelCatalog.agent.in_(agents), ModelCatalog.available.is_(True)))
+        current = {(r.agent, r.model_id): tuple(r) for r in rows}
+    incoming = {(e["agent"], e["model_id"]): tuple(e.get(k) for k in fields) for e in entries}
+    if incoming != current or len(incoming) != len(entries):
+        models.sync_entries(entries)
+        return
+    recovered = models.meta["error"] is not None
+    models.meta.update(at=now(), error=None)
+    if recovered:
+        bump()
 
 
 def _loop():
     tried = 0.0
     tried_models = 0.0
+    active_leases = None
     while not _stop.is_set():
         try:
             with read() as s:
-                todo = [(d.n, d.state) for d in s.scalars(select(Dispatch).where(Dispatch.ref.is_not(None), or_(Dispatch.state == "running", Dispatch.settled.is_(False))))]
-            for n, _ in todo:
+                todo = s.execute(select(Dispatch.n, Dispatch.state, Dispatch.ref.is_not(None)).where(
+                    or_(Dispatch.state == "running", Dispatch.ref.is_not(None) & Dispatch.settled.is_(False)))).all()
+                leases = dict(s.execute(select(Lease.project, Lease.expires_at).where(Lease.expires_at > now())).all())
+            # 续租和自然失效不一定有事件，不能依赖无变化的额度采样捎带刷新。
+            if active_leases is not None and leases != active_leases:
+                bump()
+            active_leases = leases
+            for n, _, registered in todo:
                 if _stop.is_set():
                     return
-                check(n)
-            unregistered()
+                if registered:
+                    check(n)
+            if any(not registered for _, _, registered in todo):
+                unregistered()
             check_health()
-            if time.monotonic() - tried > (600 if any(state == "running" for _, state in todo) else 1800) or not tried:
+            if time.monotonic() - tried > (600 if any(state == "running" and registered for _, state, registered in todo) else 1800) or not tried:
                 tried = time.monotonic()
                 refresh_quota()
             if time.monotonic() - tried_models > 21600 or not tried_models:
                 tried_models = time.monotonic()
-                models.refresh_models()
+                refresh_models()
         except Exception:  # 核实失败不能影响平台本身，写入日志后下一轮再试
             traceback.print_exc()
         _stop.wait(EVERY)
@@ -210,7 +271,8 @@ def usage_summary(actor: Actor, task: str | None = None) -> dict:
     with read() as s:
         if task:
             get(s, Task, task, "任务")
-        ds = [d for d in s.scalars(select(Dispatch).order_by(Dispatch.n)) if not task or d.task == task]
+        query = select(Dispatch.n, Dispatch.task, Dispatch.model, Dispatch.tokens, Dispatch.usage).order_by(Dispatch.n)
+        ds = s.execute(query.where(Dispatch.task == task) if task else query).all()
         by: dict[str, dict] = {}
         for d in ds:
             if d.tokens is None:

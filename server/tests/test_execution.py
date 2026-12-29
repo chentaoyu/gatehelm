@@ -52,16 +52,16 @@ def test_killed_service_resumes_without_repeating_finished_work(p, repo):
     p.kill()
     (p.home / "pids").unlink()
     p.ap("up")
-    assert not any(map(alive, old))  # 上次的进程连同子进程都已结束，不会和续跑的同时写文件
-    pids(p)
+    assert not any(map(alive, old))
     (p.home / "go").touch()
-    assert ended(p, run)["status"] == "通过"
-    assert marks.read_text().split() == ["first", "slow", "slow", "slow-end", "last"]
+    got = ended(p, run)
+    # 未确认的占用不重放，独立检查照常收集，整次验证不能通过。
+    assert got["status"] == "失败" and "结果未知" in got["failures"][0]["message"]
+    assert marks.read_text().split() == ["first", "slow", "last"]
 
     # 声明不能重复的步骤：中断后停下等人处理
     marks.unlink()
     (p.home / "go").unlink()
-    (p.home / "pids").unlink()
     p.config("demo-app", verify=[script("只能一次", held(p, "once"), repeatable=False)])
     p.do("trust", project="demo-app", reason="可以")
     run = trial(p, t)
@@ -70,7 +70,7 @@ def test_killed_service_resumes_without_repeating_finished_work(p, repo):
     p.ap("up")
     (p.home / "go").touch()
     got = ended(p, run)
-    assert got["status"] == "失败" and "不能重复执行" in got["failures"][0]["message"]
+    assert got["status"] == "失败" and "停止重放" in got["failures"][0]["message"]
     assert marks.read_text().split() == ["once"]
 
     # 每一步都已写进业务库、引擎还没记下结果时断电：不重做，也不改结论
@@ -82,10 +82,13 @@ def test_killed_service_resumes_without_repeating_finished_work(p, repo):
     run = trial(p, t)
     pids(p)
     p.kill()
-    p.sql("update step set state='pass' where run=? and state='running'", int(run[4:]))
     engine(p, "delete from operation_outputs where workflow_uuid=?", run)
     (p.home / "go").touch()
     p.until(lambda: "wait-end" in marks.read_text())  # 命令已经做完，只差引擎的记录
+    # 模拟业务库已提交的成功回执，保留该次执行的真实清单与文件摘要。
+    p.sql("""update step set state='pass', exit_code=0, process=null,
+             spec=json_set(spec, '$.scope_attempts[#-1].status', 'passed', '$.scope_attempts[#-1].exitCode', 0)
+             where run=? and state='running'""", int(run[4:]))
     p.ap("up")
     assert ended(p, run)["status"] == "通过" and marks.read_text().split() == ["x", "wait", "wait-end"]
 
@@ -159,7 +162,11 @@ def test_queue_limits_priority_and_released_slots(p, repo):
     p.ap("up")
     got = ended(p, first)
     assert got["status"] == "失败" and "ERROR" in got["failures"][0]["message"]
-    assert [ended(p, x)["status"] for x in (second, newer)] == ["通过", "通过"]
+    # second 在停机前已经启动，newer 还在排队。前者不重放，后者正常接手空位。
+    interrupted = ended(p, second)
+    assert interrupted["status"] == "失败" and "结果未知" in interrupted["failures"][0]["message"]
+    assert ended(p, newer)["status"] == "通过"
+    assert order() == [first, formal, second, newer]
 
 
 def test_failed_or_lost_workers_are_reported_once_and_never_duplicated(p, repo):

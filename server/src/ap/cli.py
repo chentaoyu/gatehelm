@@ -288,6 +288,7 @@ def dispatch(task: str, agent: Annotated[Text, typer.Option(help="codex、claude
              role: Annotated[str, typer.Option(help="角色偏好：general/backend/frontend/jobs/algo/qa")] = "general",
              review: Annotated[bool, typer.Option("--review", help="派独立审查者")] = False,
              manual: Annotated[bool, typer.Option("--manual", help="只建立工作目录，由当前会话自己做")] = False,
+             reason: Annotated[Text, typer.Option(help="指定执行器或覆盖自动模型的理由")] = None,
              skip_quota: Annotated[Text, typer.Option(help="不检查额度，须填写原因")] = None):
     """检查条件、建立工作目录，并通过 Orca 启动 Worker。"""
     if skip_quota is not None and (not skip_quota.strip() or auto or manual):
@@ -299,7 +300,7 @@ def dispatch(task: str, agent: Annotated[Text, typer.Option(help="codex、claude
     if review and manual:
         out({"error": "审查须由独立的 Worker 完成，不能用 --manual"}, 2)
     from . import workers
-    workers.dispatch_cli(task, agent, model, effort, auto, "qa" if review else role, review, manual, skip_quota)
+    workers.dispatch_cli(task, agent, model, effort, auto, "qa" if review else role, review, manual, skip_quota, reason)
 
 
 pool_app = typer.Typer(no_args_is_help=True, rich_markup_mode=None, help="管理模型额度池暂停、下限与窗口策略。")
@@ -389,7 +390,7 @@ def route_cmd(task: str,
               role: Annotated[str, typer.Option(help="角色偏好：general/backend/frontend/jobs/algo/qa")] = "general"):
     """只读试算最佳额度池与模型。"""
     from . import workers
-    out(call("route", task=task, review=review, role="qa" if review else role, quota_pools=workers.pools()))
+    out(call("route", task=task, review=review, role="qa" if review else role, **workers.live_quota()))
 
 
 @app.command("claim")
@@ -652,6 +653,12 @@ def test(task: str, trial: Annotated[bool, typer.Option("--trial", help="试跑�
 def run(run: str, wait: Annotated[bool, typer.Option("--wait")] = False, seconds: int = 900):
     """查看一次运行的回执，排队中显示项目内位次。"""
     out(wait_for(run, seconds) if wait else call("run_status", run=run))
+
+
+@app.command("scope")
+def scope_cmd(reference: str, preview: bool = False, step: int | None = None, attempt: int | None = None):
+    """读取任务、集成或发布准备的验证范围，或只读预演。"""
+    out(call("run_status", reference=reference, preview=preview, step=step, attempt=attempt), keep_empty=True)
 
 
 @app.command("cancel-run")

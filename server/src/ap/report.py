@@ -2,8 +2,6 @@
 import re
 from collections import Counter, defaultdict
 from datetime import datetime
-from ipaddress import ip_address
-from urllib.parse import urlsplit
 
 from sqlalchemy import and_, func, or_, select
 
@@ -12,65 +10,12 @@ from .config import Refused
 from .core import CLOSED, LABEL, Actor, command, get, require_manager
 from .db import Checkpoint, Decision, Dispatch, Event, Integration, Project, Release, Run, Task, now, tx
 from .deploy_gates import LIVE, MIGRATION
-from .redact import MASK, redact
+from .dispatch_redaction import _clean
 
 MARK = "汇报位置"
 RELEASE_FAILURE = re.compile("准备失败|部署失败|退回失败|已退回|已回退")
 STAGES = {"test": "验证", "queue": "排队", "review": "审查", "rework": "返修", "development": "开发",
           "userWait": "等主会话处理", "handoff": "交接", "mergeWait": "等合入"}
-# 先切出候选，再解析主机。保留 URL 中的 IPv6 方括号和 redact 写入的 [已遮盖]。
-LOCAL = r"(?:localhost|(?:[a-z0-9_-]+\.)+(?:localhost|local|internal|lan|svc|intranet|home\.arpa))"
-DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]", re.I)
-IPV6 = r"(?:[a-f0-9]{1,4}:[a-f0-9]{0,4}:|::)[a-f0-9:.]{0,43}+(?:%[a-z0-9_-]+)?"
-PRIVATE = re.compile(
-    r"""(?i)(?<![a-z0-9+.-])(?P<url>[a-z][a-z0-9+.-]{0,15}://(?:\[[^\s\[\]]+\]|[^\s，。；：、（）【】“”‘’<>\]`"',;()])*)"""
-    r"|(?<![a-z0-9_./-])(?:[a-z]:[\\/]|~/|\\\\|/(?:users|home|root|private|var|tmp|opt|volumes|mnt|srv|etc|usr|applications)/)[^\s，。；）、]*"
-    rf"|(?<![a-z0-9_.-]){LOCAL}(?![a-z0-9_-]|\.[a-z0-9_-])(?::\d+)?"
-    r"|(?P<ip>(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?"
-    rf"|\[(?P<bracket>{IPV6})\](?::\d+)?"
-    rf"|(?<![a-z0-9_./])(?P<v6>{IPV6})(?![a-z0-9_.:]|/(?!\d))"
-)
-
-
-def _public_url(value):
-    try:
-        url = urlsplit(value)
-        host = (url.hostname or "").rstrip(".")
-        _ = url.port  # urlsplit 直到读取端口时才检查格式和范围
-        if not host or url.scheme == "file" or url.username is not None or re.fullmatch(LOCAL, host, re.I):
-            return False
-        return bool(DOMAIN.fullmatch(host)) or ip_address(host).is_global
-    except ValueError:
-        return False
-
-
-def _address(match):
-    if value := match["url"]:
-        candidate = value.rstrip(".:")
-        if candidate.endswith("://"):
-            return MASK
-        return value if _public_url(candidate) else MASK + value[len(candidate):]
-    host = match["ip"] or match["bracket"] or match["v6"]
-    if not host:
-        return MASK
-    # 裸地址末尾的句号、单个冒号可能是标点，IPv6 结尾的双冒号属于地址。
-    candidate = host.rstrip(".")
-    if match["v6"] and (not candidate.endswith("::") or candidate.endswith(":::")):
-        candidate = candidate.removesuffix(":")
-    try:
-        return match[0] if ip_address(candidate).is_global else MASK + host[len(candidate):]
-    except ValueError:
-        return match[0]  # 形似地址的时间等普通文本
-
-
-def _clean(value):
-    if isinstance(value, str):
-        return PRIVATE.sub(_address, redact(value))
-    if isinstance(value, list):
-        return [_clean(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _clean(v) for k, v in value.items()}
-    return value
 
 
 def _start(s, pid, since, at):
@@ -153,6 +98,29 @@ def _delivery(s, project, events, data):
         row["resolvedBy"] = _resolved_by(row["event"], row["services"] or [None], releases[row["env"]])
 
 
+def _dispatch_row(e, task, d, data):
+    from .dispatch_decision import report_row
+
+    audit = report_row(task, d)
+    why = d.route_reason or "没有数据，未记录选择理由"
+    if audit and audit["mode"] == "directory":
+        data["directories"].append(_row(e, f"D-{d.n} 主会话仅建工作目录，{why}", dispatch=f"D-{d.n}", decision=audit))
+        return
+    text = f"D-{d.n} {d.kind}交给 {d.tool} {d.model}，{why}"
+    if audit:
+        rec = audit.get("beforeOverride", audit["recommendation"])
+        result = audit["result"]
+        original = f"推荐 {rec['agent']} {rec['model']}" if rec else "无可用推荐"
+        state = result["outcome"] or result["problem"] or ("运行中" if result["executor"] else "尚无启动证据")
+        if result["verdict"]:
+            state = "要求返修" if result["verdict"] == "changes" else "审查通过"
+        kind = f"重试 {audit['retryOf']}" if audit["retryOf"] else d.kind
+        why = audit["manualReason"] or audit["quotaWaived"] or why
+        text = f"D-{d.n} {kind}，{original}，实选 {d.tool} {d.model}（{d.pool}），{state}，{why}"
+    data["decisions"].append(_row(e, text, dispatch=f"D-{d.n}", kind=d.kind, reason=why,
+                                  routeReason=d.route_reason, tool=d.tool, decision=audit))
+
+
 def _classify(s, e, task, data):
     text = e.text
     if e.category == "Worker":
@@ -161,10 +129,7 @@ def _classify(s, e, task, data):
         if m := re.match(r"派工 D-(\d{1,18})：", text):
             d = s.get(Dispatch, int(m[1]))
             if d and d.task == e.task:
-                why = d.route_reason or "没有数据，未记录选择理由"
-                data["decisions"].append(_row(e, f"D-{d.n} {d.kind}交给 {d.tool} {d.model}，{why}",
-                                              dispatch=f"D-{d.n}", kind=d.kind, reason=why,
-                                              routeReason=d.route_reason, tool=d.tool))
+                _dispatch_row(e, task, d, data)
         elif m := re.match(r"D-(\d+) .*(启动失败|未交付就结束|需要核实)", text):
             d = s.get(Dispatch, int(m[1]))
             recovered = bool(d and d.task == e.task and not d.problem and d.outcome not in ("未交付", "未启动"))
@@ -176,6 +141,17 @@ def _classify(s, e, task, data):
         return
     if e.category not in ("任务", "管理"):
         return
+    if text.startswith("拒绝派工"):
+        from .dispatch_decision import entries
+
+        dispatch = re.match(r"拒绝派工 (D-\d+) 发放前核验：", text)
+        key = f"{dispatch[1]}:prepare:E-{e.seq}" if dispatch else f"E-{e.seq}"
+        if decision := entries(task).get(key):
+            row = _row(e, text, decision=decision, reason=decision["rejection"])
+            if dispatch:
+                row.update(dispatch=dispatch[1], stage=decision["stage"])
+            data["failures"].append(row)
+            return
     if e.category == "管理" and " → " in text and e.task:
         for q in s.scalars(select(Decision).where(Decision.project == e.project, Decision.task == e.task,
                                                   Decision.answer.is_not(None))):
@@ -361,6 +337,8 @@ def _task_failure(rows):
         text = r["text"]
         if "run" in r:
             kind = "试跑失败" if "试跑" in text else "验证失败"
+        elif r.get("stage") == "prepare_worker":
+            kind = "发放前拒绝"
         elif "dispatch" in r:
             kind = "启动失败" if "启动失败" in text else "Worker 失联"
         else:
@@ -370,6 +348,8 @@ def _task_failure(rows):
     why = last.get("reason") or last["text"].partition("：")[2] or last["text"]
     if last["text"].startswith("拒绝") and ("在看板上" in why or "授权单" in why):
         why = "旧流程权限限制"
+    if last.get("stage") == "prepare_worker":
+        why = f"{last['dispatch']} {why}"
     details.append(f"最近原因：{_one(why, 35)}")
     run = next((r for r in rows if "run" in r and r["reason"]), None)
     if run and run is not last:
@@ -411,7 +391,8 @@ def _failures(rows):
             if "分钟没有动静" in text and r.get("recovered"):
                 continue
             # 同一次退出可能先报告失联，再由主会话登记未交付。
-            tasks[r["task"]].setdefault(r.get("dispatch", r["event"]), r)
+            key = r["event"] if r.get("stage") == "prepare_worker" else r.get("dispatch", r["event"])
+            tasks[r["task"]].setdefault(key, r)
         else:
             yield False, _line(r)
     for topic, items in topics.items():
@@ -462,13 +443,13 @@ def _decisions(rows):
                 text = f"{text.split('：')[0]}，迁移{proof}"
         yield _line(r, _one(text, 52 if short else 180))
     if dispatches:
-        kinds = Counter(r["kind"] for r in dispatches.values())
-        counts = "、".join(f"{k} {kinds[k]}" for k in ("实现", "审查", "返修") if kinds[k])
+        kinds = Counter("重试" if (r.get("decision") or {}).get("retryOf") else r["kind"] for r in dispatches.values())
+        counts = "、".join(f"{k} {kinds[k]}" for k in ("实现", "审查", "返修", "重试") if kinds[k])
         missing = sum(not r["routeReason"] and d not in overrides for d, r in dispatches.items())
         latest = next(iter(dispatches.values()))
         yield f"E-{latest['event']} 派工 {len(dispatches)} 次（{counts}），其中 {missing} 次未记录理由"
         for d, r in dispatches.items():
-            if d not in overrides and (r["routeReason"] or "").startswith(("指定", "手动指定")):
+            if d not in overrides and (r.get("decision") or (r["routeReason"] or "").startswith(("指定", "手动指定"))):
                 yield _line(r)
     for d, r in overrides.items():
         tool = dispatches.get(d, {}).get("tool")
@@ -520,6 +501,7 @@ def _brief(data):
         "失败和回退": pending,
         "上线和关闭": list(_deliveries(delivered)),
         "自主决定和理由": list(_decisions(recent("decisions"))),
+        "主会话仅建目录": [_line(r) for r in recent("directories")],
         "剩余风险": [_risk(r, len(data["risks"]) > 4) for r in
                      sorted(recent("risks"), key=lambda r: not r.get("blocking"))],
         "正在做和下一步": [_progress_line(r) for r in data["next"]],
@@ -562,7 +544,7 @@ def _build(s, p, since, at):
     data = {"project": p.id, "window": label, "sinceMs": start, "afterEvent": seq,
             "untilMs": max((e.time for e in events), default=start) if since is not None else at,
             "firstEvent": events[0].seq if events else None, "lastEvent": events[-1].seq if events else None,
-            "empty": not events, "delivered": [], "failures": [], "decisions": [], "risks": [], "next": [],
+            "empty": not events, "delivered": [], "failures": [], "decisions": [], "directories": [], "risks": [], "next": [],
             "metrics": {"rework": []}}
     if events:
         tasks = {t.id: t for t in s.scalars(select(Task).where(Task.project == p.id,

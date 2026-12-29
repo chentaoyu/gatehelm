@@ -55,7 +55,8 @@ class Task(Base):
     blocked: Mapped[str | None]
     topic: Mapped[str | None] = mapped_column(index=True, default=None)
     standalone: Mapped[bool] = mapped_column(default=False)
-    approval: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), default=None)  # 旧版派工记录，仅保留历史
+    # 保留旧派工记录的原有键。新审计仅追加到独立键，列表和看板查询不加载。
+    approval: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), default=None, deferred=True)
     updated_at: Mapped[int]
 
 
