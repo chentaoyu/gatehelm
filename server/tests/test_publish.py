@@ -114,7 +114,7 @@ def desk(tmp_path):
     def run(*args, ok=True):
         env = os.environ | SH | {"PATH": f"{home}/bin:{os.environ['PATH']}", "GATEHELM_GIT_URL": str(public),
                                  "GATEHELM_RETRY_SECONDS": "0", "HOME": str(home)}
-        for name in ("AP_COMMIT", "AP_BASE_COMMIT", "AP_CHANGE_MANIFEST"):
+        for name in ("AP_COMMIT", "AP_BASE_COMMIT", "AP_CHANGE_MANIFEST", "AP_VERSION"):
             env.pop(name, None)
         r = subprocess.run(["/bin/bash", str(dev / "scripts/publish.sh"), "v9.0.0", *args], capture_output=True, text=True, timeout=60,
                            env=env)

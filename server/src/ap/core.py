@@ -9,7 +9,7 @@ from pydantic import validate_call
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import config, limits
+from . import config, limits, outcome
 from . import git as g
 from . import proofs as evidence
 from . import review_policy as policy
@@ -340,17 +340,18 @@ def _dispatch(actor, task, req):
             raise Refused("任务刚被其他会话派出", next=f"ap show {task}")
         if gaps := missing_for_dispatch(s, t):
             raise Refused("不能派工", gaps)
-        d = Dispatch(task=task, kind="返修" if ds else "实现", **req.choose(s, t),
+        d = Dispatch(task=task, kind="返修" if outcome.has_prior_impl(t, ds) else "实现", **req.choose(s, t),
                      tests_hash=baseline, state="running", action="工作目录已建立", started_at=now(), last_beat=now())
         s.add(d)
         s.flush()
+        req.trace["kind"], t.base = d.kind, base
         req.record(t, d)
-        t.base = base
         move(s, t, "running", actor, f"派工 D-{d.n}：{d.tool}，独立工作目录已建立", "Worker")
-        cfg = trusted_config(s.get(Project, pid))
+        cfg, rb = trusted_config(s.get(Project, pid)), rework.repeat_alert(s, t)
         return {"task": task, "dispatch": f"D-{d.n}", **req.receipt(d), "path": str(wt), "branch": f"ap/{task}",
                 "read_first": [str(wt / f) for f in cfg.get("instructions", [])],
                 "tests_dir": str(PROJECTS / pid / "tests") if cfg["tests"] == "platform" else "项目内",
+                **({"repeatBlocker": rb} if rb["triggered"] else {}),
                 "next": f"改完并提交后运行 ap submit {task} --summary …"}
 
 
@@ -374,7 +375,7 @@ def claim(d: Dispatch, tokens: int | None, missing: str | None) -> None:
 
 @command
 def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_tokens: str | None = None,
-           cases: str | list | None = None, proofs: list[str] = []) -> dict:
+           cases: str | list | None = None, proofs: list[str] = [], experiment: dict | None = None) -> dict:
     """交付。提交号、改动文件和范围由平台检查，不采用自述。"""
     from .workers import fetch_main
     limits.check(("--summary", summary, limits.SUMMARY))
@@ -417,25 +418,28 @@ def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_
         admitted = admission.admit(s, t, actor, scan, cases)
         if rule := policy.rule_for(s.get(Project, t.project), t):
             admitted["reviewPolicy"] = rule
-        t.delivery = {"branch": f"ap/{task}", "commit": commit, "files": len(files), "merged": False, "summary": summary, **admitted, **records}
+        t.delivery = {"branch": f"ap/{task}", "commit": commit, "files": len(files), "merged": False, "summary": summary, **handoff.carry(t), **admitted, **records}
         receipt = evidence.publish(t, stage, actor.kind == "worker", undo)
+        done_d = None
         for d in dispatches(s, task):
             if d.state == "running" and d.kind != "审查":
-                done_at = now()
+                done_at, done_d = now(), d
                 d.state, d.action, d.last_beat, d.finished_at, d.problem = "finished", "等待审查", done_at, done_at, None
                 claim(d, tokens, no_tokens or PENDING)
+        exp = rework.record_submit_experiment(s, t, actor, experiment, done_d)
         if high and t.risk != "high":
             t.risk = "high"
             log(s, pid, f"改动了高风险文件，风险等级自动调为高：{sorted(high)[0]}", task=task)
         move(s, t, "review", actor, f"交付提交 {commit[:7]}，改动 {len(files)} 个文件")
         return {"task": task, "commit": commit[:7], "files": len(files), "risk": t.risk, "tests": tests[:8], **admitted,
-                "next": f"派独立审查：ap dispatch {task} --review --agent …", **receipt}
+                **({"experiment": exp} if exp else {}), "next": f"派独立审查：ap dispatch {task} --review --agent …", **receipt}
 
 
 @command
 def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: str = "", family: str = "", model: str = "未提供",
            note: str = "", finding: list[str] = [], resolved: list[int] = [], exempt: str | None = None,
-           tokens: int | None = None, no_tokens: str | None = None) -> dict:
+           tokens: int | None = None, no_tokens: str | None = None, suggestions: list[str] = [],
+           blocker_key: str | None = None, experiment: dict | None = None) -> dict:
     """登记审查。通过时同时锁定当前测试代码，之后测试再改动，查验失效。"""
     limits.check(("--note", note, limits.REVIEW_NOTE), *((f"第 {i} 条 --finding", f, limits.FINDING) for i, f in enumerate(finding, 1)))
     with tx(bounded=True) as s:
@@ -451,8 +455,7 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
                 raise Refused(f"没有第 {i} 条问题")
             findings[i - 1]["resolution"] = note or "已处理"
         t.findings = findings = [*findings, *({"text": f, "blocking": True} for f in finding)]
-        mine = s.get(Dispatch, actor.dispatch) if actor.kind == "worker" else None
-        floor, _ = task_admin.evidence_floor(s, task)
+        mine, (floor, _) = s.get(Dispatch, actor.dispatch) if actor.kind == "worker" else None, task_admin.evidence_floor(s, task)
         if floor and (not mine or mine.n <= floor):
             raise Refused("要求已修订，须由修订后派出的审查 Worker 重新审查", next=f"核实旧审查已结束后，运行 ap dispatch {task} --review --auto")
         if mine and (mine.tests_hash != current_tests(s, t) or g.git(g.worktree(task), "status", "--porcelain")):
@@ -462,22 +465,14 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
             policy.check_verdict(rule, t, ds, mine, exempt)
         if not mine and not exempt and t.risk != "low":
             raise Refused("中、高风险任务的审查须由平台派出的 Worker 登记", next=f"ap dispatch {task} --review --agent …")
-        if exempt:
-            if mine:
-                raise Refused("审查者不能豁免审查")
-            if t.risk != "low" or verdict != "pass":
-                raise Refused("只有低风险任务可以豁免审查")
-            t.exempt, by = exempt, f"豁免：{exempt[:80]}"
-        else:
+        if not exempt:
             if mine:
                 tool, family, model, no_tokens = mine.tool, mine.family, mine.model, no_tokens or PENDING
             if not tool:
                 raise Refused("请用 --tool 写明由谁审查")
             if tokens is None and not no_tokens:
                 raise Refused("没有用量，也没写原因", next="加 --tokens 数字，或 --no-tokens 原因")
-            fam = family or tool.lower()
-            d = mine or Dispatch(task=task, kind="审查", tool=tool, model=model, family=fam, started_at=now())
-            done_at = now()
+            d, done_at = mine or Dispatch(task=task, kind="审查", tool=tool, model=model, family=family or tool.lower(), started_at=now()), now()
             d.state, d.action, d.last_beat, d.finished_at, d.outcome, d.problem = "finished", note[:200] or "审查完成", done_at, done_at, "已核收", None
             claim(d, tokens, no_tokens)
             from .dispatch_decision import reviewed
@@ -485,28 +480,33 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
             s.add(d)
             s.flush()
             by = f"{tool} · D-{d.n}"
+        else:
+            if mine:
+                raise Refused("审查者不能豁免审查")
+            if t.risk != "low" or verdict != "pass":
+                raise Refused("只有低风险任务可以豁免审查")
+            t.exempt, by = exempt, f"豁免：{exempt[:80]}"
         if note.strip():
             log(s, t.project, f"审查说明：{note}", task=task, category="任务", source=actor.source, actor=actor.label)
         opened = [f["text"] for f in findings if f["blocking"] and not f.get("resolution")]
         last = next((d for d in reversed(ds) if d.kind != "审查"), None)
+        rec = lambda: rework.record_review(s, t, actor, verdict, finding, resolved, None if exempt else d, last,  # noqa: E731
+                                           suggestions=suggestions, blocker_key=blocker_key, experiment=experiment, note=note)
         if verdict == "changes":
             if not opened:
                 raise Refused("要求返修时，须用 --finding 写明问题")
             if last:
                 last.outcome = "需返修"
-            t.test_review = t.verified = None
-            t.criteria = [{"text": c["text"], "state": "pending"} for c in t.criteria]
+            t.test_review, t.verified, t.criteria = None, None, [{"text": c["text"], "state": "pending"} for c in t.criteria]
             move(s, t, "ready", actor, f"审查要求返修：{'；'.join(opened)[:300]}")
-            return {"task": task, "status": LABEL["ready"], "next": f"ap dispatch {task} --tool …"}
+            return {"task": task, "status": LABEL["ready"], "next": f"ap dispatch {task} --tool …", **rec()}
         if opened:
             raise Refused("还有阻断问题没处理", opened, next="用 --resolved 序号 标明已处理的问题")
         if last:
             last.outcome = "通过"
-        t.test_review = {"by": by, "hash": current_tests(s, t), "commit": t.delivery["commit"]}
-        if rule:
-            t.test_review["dispatch"] = mine.n
+        t.test_review = {"by": by, "hash": current_tests(s, t), "commit": t.delivery["commit"], **({"dispatch": mine.n} if rule else {})}
         move(s, t, "accept", actor, f"审查通过（{by}），测试代码已锁定{f'，{rule}' if rule else ''}")
-        return {"task": task, "status": LABEL["accept"], "next": f"ap test {task} --wait"}
+        return {"task": task, "status": LABEL["accept"], "next": f"ap test {task} --wait", **rec()}
 
 
 @command
@@ -554,7 +554,9 @@ def close(actor: Actor, task: str, risk_left: str | None = None) -> dict:
 
 
 @command
-def send_back(actor: Actor, task: str, reason: str) -> dict:
+def send_back(actor: Actor, task: str, reason: str, category: str | None = None, blocker_key: str | None = None,
+              evidence: str | None = None, run: str | None = None, suggestions: list[str] = [],
+              experiment: dict | None = None) -> dict:
     if not reason.strip():
         raise Refused("请填写退回原因")
     with tx() as s:
@@ -564,10 +566,11 @@ def send_back(actor: Actor, task: str, reason: str) -> dict:
         last = next((d for d in reversed(dispatches(s, task)) if d.kind != "审查"), None)
         if last:
             last.outcome = "需返修"
-        t.test_review = t.verified = None
-        t.criteria = [{"text": c["text"], "state": "pending"} for c in t.criteria]
+        t.test_review, t.verified, t.criteria = None, None, [{"text": c["text"], "state": "pending"} for c in t.criteria]
         move(s, t, "ready", actor, f"退回返修：{reason.strip()}", "管理")
-        return {"task": task, "status": LABEL["ready"]}
+        return {"task": task, "status": LABEL["ready"],
+                **rework.record_send_back(s, t, actor, reason, last, category=category, blocker_key=blocker_key,
+                                          evidence=evidence, run=run, suggestions=suggestions, experiment=experiment)}
 
 
 @command
@@ -628,62 +631,60 @@ def pending_decisions():
 def next_steps(actor: Actor, project: str | None = None) -> dict:
     """现在该做什么。最多 5 项，按紧急程度排列。"""
     from .clients import first_project_steps
+    from .next_steps import assemble
     from .topics import topic_steps
 
-    out = []
+    urgent, accept_items, review_items, other = [], [], [], []
     with read() as s:
         ps = {p.id: p for p in s.scalars(select(Project)) if not project or p.id == project}
         if not ps and project is None:
             return {"next": first_project_steps()}
-        ts = list(s.scalars(select(Task).where(Task.project.in_(ps)).order_by(Task.updated_at)))
+        ts = list(s.scalars(select(Task).where(Task.project.in_(ps)).order_by(Task.updated_at, Task.id)))
         for d in s.scalars(pending_decisions()):
             if not project or d.project == project:
-                out.append({"do": f"ap answer Q-{d.n} … --reason …", "why": d.question[:60]})
+                urgent.append({"do": f"ap answer Q-{d.n} … --reason …", "why": d.question[:60]})
         configs, releases, actions = task_admin.project_steps(s, ps)
-        out += actions
+        urgent += actions
         mine = {t.id for t in ts}
         lost = {d.task: d for d in s.scalars(select(Dispatch).where(Dispatch.state == "running", Dispatch.problem.is_not(None))) if d.task in mine}
-        out += [{"do": f"ap worker D-{d.n}", "why": f"{d.task} 的 Worker {d.problem}"} for d in lost.values()]
+        urgent += [{"do": f"ap worker D-{d.n}", "why": f"{d.task} 的 Worker {d.problem}"} for d in lost.values()]
         closing, plans = topic_steps(s, ps, ts, releases, configs)
-        out += closing
         for t in ts:
             if t.status == "accept" and t.delivery:
                 gaps = missing_for_verify(t, current_tests(s, t))
                 if gaps:
                     if ps[t.project].paused:
                         continue
-                    out.append({"do": f"ap dispatch {t.id} --review --agent …", "why": gaps[0]})
+                    accept_items.append({"do": f"ap dispatch {t.id} --review --agent …", "why": gaps[0]})
                 elif not t.verified:
                     r = s.scalar(select(Run).where(Run.task == t.id, Run.trial.is_(False)).order_by(Run.n.desc()))
                     if r and r.status == "运行中":
-                        out.append({"wait": f"RUN-{r.n} 运行中", "do": f"ap run RUN-{r.n} --wait"})
+                        accept_items.append({"wait": f"RUN-{r.n} 运行中", "do": f"ap run RUN-{r.n} --wait"})
                     elif r and r.status == "失败" and r.commit == t.delivery["commit"]:
-                        out.append({"do": f"ap run RUN-{r.n}", "why": f"{t.id} 测试失败，决定返修还是重跑"})
+                        accept_items.append({"do": f"ap run RUN-{r.n}", "why": f"{t.id} 测试失败，决定返修还是重跑"})
                     else:
-                        out.append({"do": f"ap test {t.id} --wait", "why": "已查验，还没运行测试"})
+                        accept_items.append({"do": f"ap test {t.id} --wait", "why": "已查验，还没运行测试"})
                 elif any(c["state"] != "pass" for c in t.criteria):
-                    out.append({"do": f"ap accept {t.id} <序号> --run {t.verified['run']}", "why": "测试已通过，还没逐条验收"})
+                    accept_items.append({"do": f"ap accept {t.id} <序号> --run {t.verified['run']}", "why": "测试已通过，还没逐条验收"})
                 else:
-                    out.append({"do": f"关闭 {t.id}：ap close {t.id} --risk-left …"})
+                    accept_items.append({"do": f"关闭 {t.id}：ap close {t.id} --risk-left …"})
         for t in (t for t in ts if t.status == "review" and t.id not in lost):
             on = next((d for d in dispatches(s, t.id) if d.kind == "审查" and d.state == "running"), None)
             if on or not ps[t.project].paused:
-                out.append({"wait": f"{t.id} 审查中 D-{on.n}"} if on else {"do": f"ap dispatch {t.id} --review --agent …", "why": f"{t.id} 等待审查"})
-        out += [{"wait": f"{t.id} 执行中"} for t in ts if t.status == "running" and t.id not in lost]
-        out += [{"wait": f"{t.id} 依赖已取消：{d}", "do": f"ap restore {d}"} for t in ts if t.status == "ready"
-                for d in t.depends_on if (dep := s.get(Task, d)) and dep.status == "cancelled"]
-        out += [{"do": f"ap dispatch {t.id}", "why": t.title[:40]} for t in ts if t.status == "ready" and not missing_for_dispatch(s, t)]
-        out += [{"do": f"ap edit {t.id}", "why": (missing_for_ready(t) or ["请确认任务要求"])[0]} for t in ts if t.status == "clarify"]
+                review_items.append({"wait": f"{t.id} 审查中 D-{on.n}"} if on else {"do": f"ap dispatch {t.id} --review --agent …", "why": f"{t.id} 等待审查"})
+        other += [{"wait": f"{t.id} 执行中"} for t in ts if t.status == "running" and t.id not in lost]
+        other += [{"wait": f"{t.id} 依赖已取消：{d}", "do": f"ap restore {d}"} for t in ts if t.status == "ready"
+                  for d in t.depends_on if (dep := s.get(Task, d)) and dep.status == "cancelled"]
+        ready_alerts = rework.batch_alerts(s, [t for t in ts if t.status == "ready"])
+        other += [{"do": f"ap show {t.id}" if (ready_alerts.get(t.id) or {}).get("triggered") else f"ap dispatch {t.id}",
+                   "why": rework.ready_why(t, ready_alerts)} for t in ts if t.status == "ready" and not missing_for_dispatch(s, t)]
+        other += [{"do": f"ap edit {t.id}", "why": (missing_for_ready(t) or ["请确认任务要求"])[0]} for t in ts if t.status == "clarify"]
         empty = configs.keys() - {t.project for t in ts}
         if empty:
             empty.difference_update(s.scalars(select(Topic.project).where(Topic.project.in_(empty))))
             plans.extend({"do": f"ap topic add {pid} 名称 --goal 目标 --non-goals 边界 --design 设计 --plan 步骤 --exit 达成条件",
                           "why": "先问用户想做什么，复述目标和不做什么，再立项"} for pid in sorted(empty))
-    out += plans
-    out.sort(key=lambda item: "wait" in item)
-    if not out:
-        return {"next": "没有待办"}
-    return {"next": out[:5], **({"more": len(out) - 5} if len(out) > 5 else {})}
+    return assemble(urgent, accept_items, review_items, closing, other, plans)
 
 
 def inbox() -> list[dict]:
@@ -692,7 +693,7 @@ def inbox() -> list[dict]:
 
 
 @command
-def show(actor: Actor, task: str) -> dict:
+def show(actor: Actor, task: str, rework_threshold: int = 2) -> dict:
     with read() as s:
         t = get(s, Task, task, "任务")
         r = s.scalar(select(Run).where(Run.task == task).order_by(Run.n.desc()))
@@ -703,7 +704,8 @@ def show(actor: Actor, task: str) -> dict:
                 **({"proofs": files} if (files := evidence.rows(t)) else {}),
                 "commit": t.delivery["commit"][:7] if t.delivery else None, "last_run": f"RUN-{r.n} {r.status}" if r else None,
                 "open_findings": [f["text"] for f in t.findings if f["blocking"] and not f.get("resolution")],
-                "missing_for_close": missing_for_close(s, t)[:8] if t.status == "accept" else None, "url": f"{URL}/#/task/{t.id}"}
+                "missing_for_close": missing_for_close(s, t)[:8] if t.status == "accept" else None,
+                **handoff.show_fields(t), **rework.show_fields(s, t, rework_threshold), "url": f"{URL}/#/task/{t.id}"}
 
 
 @command
@@ -720,17 +722,14 @@ def state(health: dict | None = None) -> dict:
     with read() as s:
         ps, ts = list(s.scalars(select(Project))), list(s.scalars(select(Task).order_by(Task.updated_at.desc())))
         ds, rs = list(s.scalars(select(Dispatch))), list(s.scalars(select(Run).order_by(Run.n.desc()).limit(200)))
-        steps, arts = {}, {}
-        for x in s.scalars(select(Step).where(Step.run.in_([r.n for r in rs])).order_by(Step.i)):
+        steps, arts, rids = {}, {}, [r.n for r in rs]
+        for x in s.scalars(select(Step).where(Step.run.in_(rids)).order_by(Step.i)):
             steps.setdefault(x.run, []).append(x)
-        for a in s.scalars(select(Artifact).where(Artifact.run.in_([r.n for r in rs])).order_by(Artifact.n)):
+        for a in s.scalars(select(Artifact).where(Artifact.run.in_(rids)).order_by(Artifact.n)):
             arts.setdefault(a.run, []).append(a)
         from .lease import list_checkpoints, list_leases
-        active_leases = {x["project"]: x for x in list_leases(s)}
-        recent_cps = list_checkpoints(s, limit=30)
-        latest_cp_by_project: dict[str, dict] = {}
-        for cp in recent_cps:
-            latest_cp_by_project.setdefault(cp["project"], cp)
+        active_leases, recent_cps = {x["project"]: x for x in list_leases(s)}, list_checkpoints(s, limit=30)
+        latest_cp_by_project = {cp["project"]: cp for cp in reversed(recent_cps)}
         projects, parsed = [], {}
         for p in ps:
             text = config_path(p.id).read_text() if config_path(p.id).exists() else ""
@@ -738,21 +737,17 @@ def state(health: dict | None = None) -> dict:
                 cfg = parse_config(text)
             except Refused:
                 cfg = None
-            trusted = bool(cfg and p.config == text)
-            parsed[p.id] = cfg
-            cur_lease = active_leases.get(p.id)
-            cur_cp = latest_cp_by_project.get(p.id)
-            projects.append(drop({"id": p.id, "name": p.name, "path": p.path, "branch": p.branch, "trusted": trusted, "mode": "手动", "paused": p.paused,
+            parsed[p.id], cur_lease, cur_cp = cfg, active_leases.get(p.id), latest_cp_by_project.get(p.id)
+            projects.append(drop({"id": p.id, "name": p.name, "path": p.path, "branch": p.branch, "trusted": bool(cfg and p.config == text), "mode": "手动", "paused": p.paused,
                                   "controller": f"{cur_lease['actor']}（{cur_lease['sessionId'][:12]}）" if cur_lease else None,
                                   "doing": cur_cp["doing"] if cur_cp else None,
                                   "testCommand": "；".join(f"{x['name']}（{x.get('use') or ' '.join(x['cmd'])}{'，安装 ' + x['requirements'] if x.get('requirements') else ''}）" for x in cfg["verify"]) if cfg else None,
                                   "configHash": digest(text.encode()), **state_fields(text, cfg),
                                   "configDiff": config_diff(p.config, text) if p.config and p.config != text else None}))
-        tasks = []
-        live_tasks = {t.id for t in ts if t.status != "cancelled"}
-        cancelled = {t.id for t in ts if t.status == "cancelled"}
+        tasks, live_tasks, cancelled = [], {t.id for t in ts if t.status != "cancelled"}, {t.id for t in ts if t.status == "cancelled"}
+        alerts = rework.batch_alerts(s, [t for t in ts if t.status not in (*CLOSED, "cancelled")])
         for t in ts:
-            own = [d for d in ds if d.task == t.id]
+            own, rb = [d for d in ds if d.task == t.id], alerts.get(t.id)
             cur = current_tests(s, t) if t.delivery and t.status in ("review", "accept") else (t.test_review or {}).get("hash")
             tasks.append(drop({
                 "id": t.id, "project": t.project, "title": t.title, "goal": t.goal, "nonGoals": t.non_goals, "status": t.status, "risk": t.risk,
@@ -760,6 +755,7 @@ def state(health: dict | None = None) -> dict:
                 "milestone": t.topic, "standalone": True if t.standalone else None,
                 "scope": t.scope, "criteria": t.criteria, "findings": t.findings, "reviewExempt": t.exempt, "remainingRisk": t.risk_left,
                 "dependsOn": t.depends_on, "blockedReason": t.blocked, "updatedAt": t.updated_at,
+                "repeatBlocker": rb if rb and rb["triggered"] else None,
                 "delivery": {**t.delivery, "commit": t.delivery["commit"][:7]} if t.delivery else None,
                 "testReview": {"by": t.test_review["by"], "reviewedHash": t.test_review["hash"], "currentHash": cur or ""} if t.test_review else None,
                 "verified": {"run": t.verified["run"], "commit": t.verified["commit"][:7]} if t.verified else None,
@@ -775,8 +771,7 @@ def state(health: dict | None = None) -> dict:
         from .deploy import views
         from .queue_limits import positions
         from .topics import topic_views
-        queued = positions(s)
-        environments, releases = views(s, parsed, health or {})
+        queued, (environments, releases) = positions(s), views(s, parsed, health or {})
         return {
             "projects": projects, "tasks": tasks, "milestones": topic_views(s, parsed, ps, ts), "environments": environments, "releases": releases,
             "decisions": [drop({"id": f"Q-{d.n}", "project": d.project, "task": d.task, "question": d.question, "why": d.why, "options": d.options,
@@ -795,4 +790,4 @@ def blob(sha: str) -> Path:
 def config_hash(p: Project) -> str:
     return digest((p.config or "").encode())
 
-from . import task_admin  # noqa: E402  放在末尾借此登记命令。只取模块不取名称，先导入哪一个都可以
+from . import handoff, rework, task_admin  # noqa: E402  放在末尾借此登记命令。只取模块不取名称，先导入哪一个都可以

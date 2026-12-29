@@ -20,9 +20,11 @@ FIELDS = {"case", "rule", "impact", "gap", "merge", "mutation"}
 LIMIT = 10000
 
 
-def hint(actor, task):
+def hint(actor, task, action: str = "submit"):
     if actor.kind == "worker":
         return "移除上列新增用例，把建议写进交付说明，由主会话设计和写入新用例。"
+    if action == "handoff":
+        return f"主会话补齐清单后运行 ap handoff {task} --cases-file 清单.json --summary …"
     return f"主会话补齐清单后运行 ap submit {task} --cases-file 清单.json --summary … --no-tokens 原因"
 
 
@@ -411,7 +413,7 @@ def inspect_delivery(t, cfg, commit, tests) -> Scan:
     return Scan(t, cfg, commit, tests, additions, warnings, shared)
 
 
-def admit(s, t, actor, scan, cases):
+def admit(s, t, actor, scan, cases, *, action: str = "submit"):
     from .core import trusted_config
     from .lease import check_writer
 
@@ -428,11 +430,11 @@ def admit(s, t, actor, scan, cases):
         additions = [*additions, *(Counter(shared) - registered).elements()]
     result = {"testWarnings": warnings} if warnings else {}
     if cases is not None and actor.kind != "agent":
-        raise Refused("只有主会话能附上用例清单", additions, "去掉 --cases-file。" + (hint(actor, t.id) if additions else ""))
+        raise Refused("只有主会话能附上用例清单", additions, "去掉 --cases-file。" + (hint(actor, t.id, action) if additions else ""))
     rows = manifest(cases) if cases is not None else (t.delivery or {}).get("testCases", [])
     outside = Counter(additions) - Counter(c["case"] for c in rows)
     if outside:
-        raise Refused("新增用例不在交付清单内", list(outside.elements()), hint(actor, t.id))
+        raise Refused("新增用例不在交付清单内", list(outside.elements()), hint(actor, t.id, action))
     if rows:
         result["testCases"] = rows
     return result

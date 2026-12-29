@@ -5,7 +5,7 @@ from collections import Counter
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from . import config, limits
+from . import config, limits, rework
 from . import git as g
 from .config import Refused
 from .core import Actor, command, get, pending_decisions, trusted_config
@@ -19,6 +19,7 @@ from .db import (
     Run,
     Task,
     bump,
+    content_digest,
     log,
     now,
     read,
@@ -31,7 +32,7 @@ MIN_TTL, MAX_TTL = 60, 86400
 
 # 需要受主控租约保护的写操作，以及如何解析其目标项目
 PROJECT_ARG_WRITES = {"task_add", "pause", "release", "checkpoint_save", "topic_add", "trust", "project_config_save"}
-TASK_ARG_WRITES = {"task_edit", "task_cancel", "task_amend", "dispatch", "dispatch_review", "submit", "review", "accept", "close", "send_back", "archive", "test", "ask", "progress"}
+TASK_ARG_WRITES = {"task_edit", "task_cancel", "task_amend", "dispatch", "dispatch_review", "submit", "review", "accept", "close", "send_back", "archive", "test", "ask", "progress", "rework_record"}
 TOPIC_ARG_WRITES = {"topic_edit", "topic_plan_check", "topic_exit_check", "topic_recheck", "topic_integrate", "topic_merge"}
 DISPATCH_ARG_WRITES = {"prepare_worker", "worker_started", "worker_ended"}
 RELEASE_ARG_WRITES = {"deploy", "rollback", "release_cancel"}
@@ -257,6 +258,21 @@ def doctor_snapshot(s: Session, actor: Actor, project: str | None = None, quota_
         q_parts.append(f"受限：{'、'.join(low[:3])}")
     checks.append({"name": "模型额度池", "state": q_state, "detail": " · ".join(q_parts)})
 
+    active_tasks = list(s.scalars(select(Task).where(
+        Task.project.in_(pids), Task.status.not_in(("done", "archived", "cancelled"))
+    ))) if pids else []
+    repeat_alerts = [
+        f"{tid}({a['consecutiveCount']}次: {a['blockerLabel'][:24]})"
+        for tid, a in rework.batch_alerts(s, active_tasks).items()
+        if a.get("triggered")
+    ]
+    if repeat_alerts:
+        checks.append({
+            "name": "重复阻断核查",
+            "state": "warn",
+            "detail": f"同一阻断项连续出现，建议核查方案、拆分或换人：{'、'.join(repeat_alerts[:4])}",
+        })
+
     ok = not any(c["state"] == "block" for c in checks)
     return {"ok": ok, "checks": checks, "leases": leases, "pools": evals, "stalledWorkers": stalled}
 
@@ -383,6 +399,7 @@ def task_amend(actor: Actor, task: str, reason: str, goal: str | None = None, no
             if overlap:
                 raise Refused("扩权范围与在途任务冲突", overlap)
         before = [c["text"] for c in t.criteria]
+        old_req = content_digest(t)
         if accept is not None and (not accept or any(not a.strip() for a in accept)):
             raise Refused("请保留至少一条验收标准，每条都要写明内容")
         old = {"目标": t.goal, "不做": t.non_goals, "范围": t.scope, "验收标准": before}
@@ -430,6 +447,9 @@ def task_amend(actor: Actor, task: str, reason: str, goal: str | None = None, no
             invalidated = True
         if note.strip():
             changed.append(f"裁决（{len(note)} 字，全文另记）")
+        new_req = content_digest(t)
+        if new_req != old_req:
+            rework.record_requirement_change(s, t, actor, old_req, new_req, reason, changed_fields=changed, source="task_amend")
         t.updated_at = now()
         text = f"运行中口径修订（依据：{reason}）：{'；'.join(changed)}"
         log(s, t.project, text, task=t.id, category="管理", source=actor.source, actor=actor.label)
@@ -466,8 +486,11 @@ def resume(actor: Actor, project: str, claim: bool = False, takeover: bool = Fal
             cfg = None
         cur = _active_lease(s, p.id, t)
         cps = list_checkpoints(s, project=p.id, limit=4)
+        open_objs = list(s.scalars(select(Task).where(Task.project == p.id, Task.status.not_in(("done", "archived", "cancelled"))).order_by(Task.updated_at.desc()).limit(10)))
+        open_alerts = rework.batch_alerts(s, open_objs)
         open_tasks = []
-        for x in s.scalars(select(Task).where(Task.project == p.id, Task.status.not_in(("done", "archived", "cancelled"))).order_by(Task.updated_at.desc()).limit(10)):
+        for x in open_objs:
+            rb = open_alerts.get(x.id)
             open_tasks.append({
                 "id": x.id,
                 "title": x.title[:60],
@@ -476,7 +499,9 @@ def resume(actor: Actor, project: str, claim: bool = False, takeover: bool = Fal
                 "commit": x.delivery["commit"][:7] if x.delivery else None,
                 "openFindings": sum(1 for f in x.findings if f.get("blocking") and not f.get("resolution")),
                 "criteriaLeft": sum(1 for c in x.criteria if c.get("state") != "pass"),
+                **({"repeatBlocker": rb} if rb and rb.get("triggered") else {}),
             })
+        repeat_blockers = [{"task": tid, **a} for tid, a in open_alerts.items() if a.get("triggered")]
         running = [
             {"dispatch": f"D-{d.n}", "task": d.task, "kind": d.kind, "model": d.model, "pool": d.pool, "action": d.action, "problem": d.problem}
             for d in s.scalars(select(Dispatch).join(Task, Dispatch.task == Task.id).where(Task.project == p.id, Dispatch.state == "running"))
@@ -525,6 +550,7 @@ def resume(actor: Actor, project: str, claim: bool = False, takeover: bool = Fal
         "instructions": (cfg or {}).get("instructions") or [],
         "verifyProfiles": sorted(((cfg or {}).get("verify_profiles") or {}).keys()),
         "openTasks": open_tasks,
+        "repeatBlockers": repeat_blockers,
         "runningWorkers": running,
         "pendingDecisions": pending_q,
         "recentDecisions": recent_q,
@@ -548,10 +574,14 @@ def project_context(actor: Actor, project: str) -> dict:
             cfg = None
         trusted = bool(cfg and p.config == text)
         cur = _active_lease(s, p.id, t)
+        ctx_objs = list(s.scalars(select(Task).where(Task.project == p.id, Task.status.not_in(("done", "archived", "cancelled"))).order_by(Task.updated_at.desc()).limit(10)))
+        ctx_alerts = rework.batch_alerts(s, ctx_objs)
         open_tasks = [
-            {"id": x.id, "title": x.title[:60], "status": LABEL[x.status], "risk": x.risk}
-            for x in s.scalars(select(Task).where(Task.project == p.id, Task.status.not_in(("done", "archived", "cancelled"))).order_by(Task.updated_at.desc()).limit(10))
+            {"id": x.id, "title": x.title[:60], "status": LABEL[x.status], "risk": x.risk,
+             **({"repeatBlocker": a} if (a := ctx_alerts.get(x.id)) and a.get("triggered") else {})}
+            for x in ctx_objs
         ]
+        repeat_blockers = [{"task": tid, **a} for tid, a in ctx_alerts.items() if a.get("triggered")]
         running = [
             {"dispatch": f"D-{d.n}", "task": d.task, "kind": d.kind, "model": d.model, "problem": d.problem}
             for d in s.scalars(select(Dispatch).join(Task, Dispatch.task == Task.id).where(Task.project == p.id, Dispatch.state == "running"))
@@ -572,6 +602,7 @@ def project_context(actor: Actor, project: str) -> dict:
         "rulesCount": len((cfg or {}).get("rules") or []),
         "verifyProfiles": sorted(((cfg or {}).get("verify_profiles") or {}).keys()),
         "openTasks": open_tasks,
+        "repeatBlockers": repeat_blockers,
         "runningWorkers": running,
         "pendingDecisions": pending_q,
         "next": nxt.get("next"),

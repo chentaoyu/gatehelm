@@ -5,7 +5,7 @@ from datetime import datetime
 
 from sqlalchemy import and_, func, or_, select
 
-from . import coordinator_usage, lease, proofs, recheck, scorecard, timing
+from . import coordinator_usage, lease, outcome, proofs, recheck, rework_report, scorecard, timing
 from .config import Refused
 from .core import CLOSED, LABEL, Actor, command, get, require_manager
 from .db import Checkpoint, Decision, Dispatch, Event, Integration, Project, Release, Run, Task, now, tx
@@ -98,38 +98,52 @@ def _delivery(s, project, events, data):
         row["resolvedBy"] = _resolved_by(row["event"], row["services"] or [None], releases[row["env"]])
 
 
-def _dispatch_row(e, task, d, data):
+def _dispatch_row(e, task, d, data, ctx=None):
     from .dispatch_decision import report_row
 
     audit = report_row(task, d)
     why = d.route_reason or "没有数据，未记录选择理由"
     if audit and audit["mode"] == "directory":
-        data["directories"].append(_row(e, f"D-{d.n} 主会话仅建工作目录，{why}", dispatch=f"D-{d.n}", decision=audit))
+        label = "主会话用例交接" if d.outcome == outcome.HANDOFF_OUTCOME else "主会话仅建工作目录"
+        data["directories"].append(_row(e, f"D-{d.n} {label}，{why}", dispatch=f"D-{d.n}", outcome=d.outcome, decision=audit))
         return
     text = f"D-{d.n} {d.kind}交给 {d.tool} {d.model}，{why}"
+    review_verdict = None
     if audit:
         rec = audit.get("beforeOverride", audit["recommendation"])
         result = audit["result"]
         original = f"推荐 {rec['agent']} {rec['model']}" if rec else "无可用推荐"
         state = result["outcome"] or result["problem"] or ("运行中" if result["executor"] else "尚无启动证据")
         if result["verdict"]:
+            review_verdict = result["verdict"]
             state = "要求返修" if result["verdict"] == "changes" else "审查通过"
+        elif d.kind == "审查" and d.outcome == "已核收":
+            review_verdict, _ = outcome.review_verdict(d, ctx.entries(d.task) if ctx else {}, ctx.review_pass_dispatches if ctx else set())
+            state = "审查通过" if review_verdict == "pass" else "要求返修" if review_verdict == "changes" else "已核收（结论未知）"
         kind = f"重试 {audit['retryOf']}" if audit["retryOf"] else d.kind
         why = audit["manualReason"] or audit["quotaWaived"] or why
         text = f"D-{d.n} {kind}，{original}，实选 {d.tool} {d.model}（{d.pool}），{state}，{why}"
+    elif d.kind == "审查" and d.outcome == "已核收":
+        review_verdict, _ = outcome.review_verdict(d, ctx.entries(d.task) if ctx else {}, ctx.review_pass_dispatches if ctx else set())
+        state = "审查通过" if review_verdict == "pass" else "要求返修" if review_verdict == "changes" else "已核收（结论未知）"
+        text = f"D-{d.n} {d.kind}交给 {d.tool} {d.model}，{state}，{why}"
     data["decisions"].append(_row(e, text, dispatch=f"D-{d.n}", kind=d.kind, reason=why,
-                                  routeReason=d.route_reason, tool=d.tool, decision=audit))
+                                  routeReason=d.route_reason, tool=d.tool, decision=audit,
+                                  **({"reviewVerdict": review_verdict} if review_verdict else {})))
 
 
-def _classify(s, e, task, data):
+def _classify(s, e, task, data, by_task=None, ctx=None):
     text = e.text
+    if e.category == "要求修订":
+        data["metrics"]["manualAmendments"].append(_row(e, text))
+        return
     if e.category == "Worker":
         if e.actor.startswith("Worker D-"):
             return  # Worker 的自由进度说明不能作为派工、启动失败等证据
         if m := re.match(r"派工 D-(\d{1,18})：", text):
             d = s.get(Dispatch, int(m[1]))
             if d and d.task == e.task:
-                _dispatch_row(e, task, d, data)
+                _dispatch_row(e, task, d, data, ctx)
         elif m := re.match(r"D-(\d+) .*(启动失败|未交付就结束|需要核实)", text):
             d = s.get(Dispatch, int(m[1]))
             recovered = bool(d and d.task == e.task and not d.problem and d.outcome not in ("未交付", "未启动"))
@@ -164,8 +178,17 @@ def _classify(s, e, task, data):
         counts = Counter(r["kind"] for r in proofs.rows(task))
         data["delivered"].append(_row(e, f"已关闭 {task.title}", topic=task.topic, **({"proofs": dict(counts)} if counts else {})))
         data["risks"].append(_row(e, task.risk_left or "没有数据，关闭记录未填剩余风险"))
-    elif text.startswith(("审查要求返修：", "退回返修：")):
-        data["metrics"]["rework"].append(_row(e, text))
+    elif e.category == "任务" and text.startswith(outcome.HANDOFF_EVENT_PREFIX):
+        row = _row(e, text)
+        data["handoffs"].append(row)
+        data["metrics"]["handoffs"].append(row)
+    elif text.startswith("审查要求返修："):
+        data["metrics"]["rework"].append(_row(e, text, source="review_changes", confidence="high"))
+    elif text.startswith("退回返修："):
+        if ctx is not None and outcome.is_low_confidence_return(e, (by_task or {}).get(e.task, []), ctx):
+            data["metrics"]["unknownRework"].append(_row(e, text, source="unknown", confidence="low"))
+        else:
+            data["metrics"]["rework"].append(_row(e, text, source="manual_return", confidence="high"))
     elif m := re.match(r"RUN-(\d+)(?:（试跑）|（集成）)? 失败", text):
         run = s.get(Run, int(m[1]))
         failures = run.failures if run and run.project == e.project else []
@@ -214,7 +237,7 @@ def _progress(s, events, tasks, data):
                 data["risks"].append(_row(e, f["text"], blocking=True))
 
 
-def _metrics(s, events, tasks, data):
+def _metrics(s, events, tasks, data, by_task=None, ctx=None):
     m = data["metrics"]
     pid, start, end = data["project"], data["sinceMs"], data["untilMs"]
     # 审查派工的“已核收”只表示收到结论。以全历史中每个任务第一条实际结论为准。
@@ -224,20 +247,43 @@ def _metrics(s, events, tasks, data):
                                                         ~Event.text.startswith("审查通过（豁免：")))).group_by(Event.task)))
     reviews = [_row(e, "通过" if e.text.startswith("审查通过") else "返修") for e in events if e.seq in first]
     passed = sum(r["text"] == "通过" for r in reviews)
+    m["metricVersion"] = outcome.METRIC_VERSION
     m["firstReview"] = {"passed": passed, "evaluated": len(reviews), "items": reviews,
                         "rate": round(passed / len(reviews), 4) if reviews else None}
     m["reworkCount"] = len(m["rework"])
+    m["handoffCount"] = len(m["handoffs"])
+    m["manualAmendmentCount"] = len(m["manualAmendments"])
+    m["unknownReworkCount"] = len(m["unknownRework"])
     times = timing.report_times(s, [t for t in tasks if t.status != "cancelled"], start, end)
     m["tasks"] = times
     m["partsMs"] = {k: sum(t["partsMs"][k] for t in times) for k in timing.PARTS} if times else None
-    # 以本期派工事件为准，复用计分板净用量和主会话采集快照。
+    # 以本期派工事件为准，复用计分板净用量、主会话采集快照与 v2 分母归类。
     ids = [int(row["dispatch"][2:]) for row in data["decisions"] if "dispatch" in row]
+    dir_ids = [int(row["dispatch"][2:]) for row in data["directories"] if "dispatch" in row]
+    window_ids = sorted(set(ids) | set(dir_ids))
+    window_dispatches = list(s.scalars(select(Dispatch).where(Dispatch.n.in_(window_ids)).order_by(Dispatch.n))) if window_ids else []
     usage = []
-    for d in s.scalars(select(Dispatch).where(Dispatch.n.in_(ids)).order_by(Dispatch.n)):
-        usage.append({"dispatch": f"D-{d.n}", "task": d.task, "netTokens": scorecard._net_tokens(d),
-                      "reason": d.tokens_missing or ("未采集到派工用量" if d.tokens is None else None)})
+    for d in window_dispatches:
+        if d.n in ids:
+            usage.append({"dispatch": f"D-{d.n}", "task": d.task, "netTokens": scorecard._net_tokens(d),
+                          "reason": d.tokens_missing or ("未采集到派工用量" if d.tokens is None else None)})
     m["workerUsage"] = usage
     m["coordinator"] = coordinator_usage.summary(pid, start, sum(d["netTokens"] or 0 for d in usage))
+    task_map = {t.id: t for t in tasks}
+    agg = outcome.aggregate_v2(task_map, by_task or {}, window_dispatches, ctx or outcome.OutcomeContext())
+    m["denominators"] = agg["denominators"]
+    m["comparison"] = {
+        "baselineVersion": outcome.LEGACY_METRIC_VERSION,
+        "currentVersion": outcome.METRIC_VERSION,
+        "eventReworkV1": m["reworkCount"] + m["unknownReworkCount"],
+        "eventReworkV2": m["reworkCount"],
+        "unknownRework": m["unknownReworkCount"],
+        "dispatches": agg["comparison"],
+    }
+    breakdown = rework_report.project_breakdown(s, tasks, start, end, by_task=by_task, ctx=ctx)
+    rework_report.enrich_rework_rows(m["rework"], breakdown)
+    m["reworkBreakdown"] = breakdown
+    m["repeatBlockerAlerts"] = breakdown["repeatBlockerAlerts"]
 
 
 def _flow(data):
@@ -257,6 +303,13 @@ def _flow(data):
         usage += f"（{c['reason']}）"
     ref = f"E-{data['firstEvent']} 至 E-{data['lastEvent']}"
     yield f"{ref} 首次审查通过率 {result}，返工 {m['reworkCount']} 次。任务累计用时 {duration or '0 秒'}"
+    den = m.get("denominators") or {}
+    unknown_n = m.get("unknownReworkCount", 0) + den.get("reviewVerdictUnknown", 0)
+    if m.get("handoffCount") or m.get("manualAmendmentCount") or unknown_n:
+        yield (f"{ref} 口径 {m.get('metricVersion', outcome.METRIC_VERSION)}：用例交接 {m.get('handoffCount', 0)} 次，"
+               f"人工修订 {m.get('manualAmendmentCount', 0)} 次，低可信历史未知 {unknown_n} 条")
+    if breakdown := m.get("reworkBreakdown"):
+        yield from rework_report.brief_lines(ref, breakdown)
     if stats := m.get("firstResolution"):
         yield f"{ref} {recheck.line(stats)}"
     yield f"{ref} 主会话净用量 {usage}"
@@ -500,6 +553,7 @@ def _brief(data):
     sections = {
         "失败和回退": pending,
         "上线和关闭": list(_deliveries(delivered)),
+        "用例交接": [_line(r) for r in recent("handoffs")],
         "自主决定和理由": list(_decisions(recent("decisions"))),
         "主会话仅建目录": [_line(r) for r in recent("directories")],
         "剩余风险": [_risk(r, len(data["risks"]) > 4) for r in
@@ -544,14 +598,19 @@ def _build(s, p, since, at):
     data = {"project": p.id, "window": label, "sinceMs": start, "afterEvent": seq,
             "untilMs": max((e.time for e in events), default=start) if since is not None else at,
             "firstEvent": events[0].seq if events else None, "lastEvent": events[-1].seq if events else None,
-            "empty": not events, "delivered": [], "failures": [], "decisions": [], "directories": [], "risks": [], "next": [],
-            "metrics": {"rework": []}}
+            "empty": not events, "delivered": [], "handoffs": [], "failures": [], "decisions": [], "directories": [], "risks": [], "next": [],
+            "metrics": {"metricVersion": outcome.METRIC_VERSION, "rework": [], "handoffs": [], "manualAmendments": [], "unknownRework": []}}
     if events:
         tasks = {t.id: t for t in s.scalars(select(Task).where(Task.project == p.id,
                                                                Task.id.in_({e.task for e in events if e.task})).order_by(Task.id))}
+        by_task: dict[str, list[Dispatch]] = defaultdict(list)
+        if tasks:
+            for d in s.scalars(select(Dispatch).where(Dispatch.task.in_(list(tasks))).order_by(Dispatch.n)):
+                by_task[d.task].append(d)
+        ctx = outcome.load_context(s, list(tasks), start) if tasks else outcome.OutcomeContext()
         _delivery(s, p.id, events, data)
         for e in events:
-            _classify(s, e, tasks.get(e.task), data)
+            _classify(s, e, tasks.get(e.task), data, by_task, ctx)
         # RUN 事件本身没有主题。按运行编号精确关联，不能靠相邻事件或时间推测。
         runs = [int(r["run"][4:]) for r in data["failures"] if "run" in r and not r["task"]]
         links = {item.run: item for item in s.scalars(select(Integration).where(
@@ -563,7 +622,7 @@ def _build(s, p, since, at):
                 row.update(topic=item.topic, integration=f"INT-{item.n}", tasks=item.tasks or [])
         _integration_results(s, data)
         _progress(s, events, tasks.values(), data)
-        _metrics(s, events, list(tasks.values()), data)
+        _metrics(s, events, list(tasks.values()), data, by_task, ctx)
     if stats := recheck.metrics(s, p, events):
         data["metrics"]["firstResolution"] = stats
     return _clean(data)

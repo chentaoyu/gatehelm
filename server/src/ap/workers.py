@@ -13,7 +13,7 @@ import typer
 from sqlalchemy import select
 
 from . import git as g
-from . import limits, proofs, review_policy
+from . import handoff, limits, proofs, review_policy
 from .clients import UPDATE_GUARD
 from .config import DATA, PORT, PROJECTS, Refused, digest, install_mode, scope_matches
 from .core import (
@@ -116,6 +116,7 @@ def brief(s, d: Dispatch, t: Task) -> str:
         "验收标准：", *[f"{i}. {c['text']}" for i, c in enumerate(t.criteria, 1)], "",
         *([] if not revisions else ["## 要求修订（按时间先后）", "", *revisions, ""]),
         *([] if not decided else ["## 主会话裁决", "", "按时间先后排列。", "", *[f"{i}. {x}" for i, x in enumerate(decided, 1)], ""]),
+        *handoff.brief_lines(t, d.kind == "审查"),
         *([] if d.kind != "审查" or not summary else ["## 交付说明", "", "实现者自述，须核实，不是裁决。", "", fence, summary, fence, ""]),
         *([] if not t.findings else ["之前提出的问题：", *[f"{i}. {f['text']}{'（已处理）' if f.get('resolution') else ''}" for i, f in enumerate(t.findings, 1)], ""]),
         *attachments,

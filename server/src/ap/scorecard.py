@@ -1,35 +1,14 @@
-"""质量-效率-成本计分板：北极星指标与模型 × 额度池 × 类型 × 风险矩阵。"""
-import math
+"""质量-效率-成本计分板：北极星指标与模型 × 额度池 × 类型 × 风险矩阵（口径 v2，含 v1 对比）。"""
 
 from sqlalchemy.orm import Session
 
-from . import coordinator_usage, metrics_query, review_policy
+from . import coordinator_usage, metrics_query, outcome, review_policy
 from .core import CLOSED, Actor, command, get, review_gap
 from .db import Project, Task, now, read
 from .metrics_query import DispatchMetrics, TaskMetrics
-from .routing import pool_of
 
 DAY_MS = 86_400_000
-
-
-def _percentile(values: list[float], pct: float) -> float | None:
-    if not values:
-        return None
-    s = sorted(values)
-    if len(s) == 1:
-        return round(s[0], 2)
-    if pct == 50:
-        mid = len(s) // 2
-        val = s[mid] if len(s) % 2 else (s[mid - 1] + s[mid]) / 2.0
-        return round(val, 2)
-    idx = max(0, min(len(s) - 1, math.ceil(len(s) * pct / 100.0) - 1))
-    return round(s[idx], 2)
-
-
-def _net_tokens(d: DispatchMetrics) -> int | None:
-    if isinstance(d.usage, dict) and ("input" in d.usage or "output" in d.usage):
-        return int(d.usage.get("input", 0)) + int(d.usage.get("output", 0))
-    return d.tokens
+_net_tokens = outcome._net_tokens
 
 
 def compute(s: Session, project: str | None = None, since_days: int | None = None) -> dict:
@@ -79,97 +58,13 @@ def _aggregate(s: Session, tasks, all_dispatches, project, since_days, cutoff):
 
     closed = [t for t in tasks if t.status in CLOSED and t.updated_at >= cutoff]
     trusted_closed = _trusted_count(s, closed, by_task_all, cutoff)
-
-    finished = outcome_recorded = usage_covered = 0
-
-    # 识别每个任务的“首次实现派工”，避免返修污染首交率分母
-    first_impl_ids: set[int] = set()
-    for ds in by_task_all.values():
-        first_impl = next((d for d in ds if d.kind != "审查"), None)
-        if first_impl:
-            first_impl_ids.add(first_impl.n)
-
-    groups: dict[tuple[str, str, str, str], dict] = {}
-    for d in scoped_dispatches:
-        if d.state == "finished":
-            finished += 1
-            outcome_recorded += bool(d.outcome)
-            usage_covered += d.tokens is not None
-        t = task_map[d.task]
-        pool = d.pool or pool_of(d.tool, "" if d.model in ("默认", "未提供") else d.model)
-        role_kind = "审查" if d.kind == "审查" else "实现"
-        key = (d.model or "未提供", pool, role_kind, t.risk)
-        g = groups.setdefault(key, {
-            "model": key[0],
-            "family": d.family,
-            "pool": pool,
-            "kind": role_kind,
-            "risk": t.risk,
-            "attempts": 0,
-            "firstEvaluated": 0,
-            "firstPass": 0,
-            "reworkCount": 0,
-            "incompleteCount": 0,
-            "deliveries": 0,
-            "durations": [],
-            "netTokens": 0,
-            "totalTokens": 0,
-            "usageKnown": 0,
-            "usageMissing": 0,
-        })
-        g["attempts"] += 1
-        if d.outcome == "需返修":
-            g["reworkCount"] += 1
-        elif d.outcome in ("未交付", "未启动"):
-            g["incompleteCount"] += 1
-        if d.outcome in ("通过", "已核收"):
-            g["deliveries"] += 1
-
-        # 首交口径：实现类仅统计任务首次实现派工；审查类统计每次独立审查
-        is_first_candidate = (d.kind == "审查") or (d.n in first_impl_ids)
-        if is_first_candidate and d.outcome in ("通过", "需返修", "未交付", "已核收"):
-            g["firstEvaluated"] += 1
-            if d.outcome in ("通过", "已核收"):
-                g["firstPass"] += 1
-
-        if d.finished_at and d.finished_at >= d.started_at:
-            g["durations"].append((d.finished_at - d.started_at) / 1000.0)
-
-        nt = _net_tokens(d)
-        if nt is not None and d.tokens is not None:
-            g["usageKnown"] += 1
-            g["netTokens"] += nt
-            g["totalTokens"] += d.tokens
-        elif d.state == "finished":
-            g["usageMissing"] += 1
-
-    rows = []
-    for g in sorted(groups.values(), key=lambda x: (-x["attempts"], x["pool"], x["model"], x["kind"], x["risk"])):
-        deliv = g["deliveries"]
-        rows.append({
-            "model": g["model"],
-            "family": g["family"],
-            "pool": g["pool"],
-            "kind": g["kind"],
-            "risk": g["risk"],
-            "attempts": g["attempts"],
-            "firstEvaluated": g["firstEvaluated"],
-            "firstPass": g["firstPass"],
-            "firstPassRate": round(g["firstPass"] / g["firstEvaluated"], 4) if g["firstEvaluated"] else None,
-            "reworkCount": g["reworkCount"],
-            "incompleteCount": g["incompleteCount"],
-            "deliveries": deliv,
-            "durationP50s": _percentile(g["durations"], 50),
-            "durationP95s": _percentile(g["durations"], 95),
-            "netTokens": g["netTokens"],
-            "totalTokens": g["totalTokens"],
-            "netTokensPerDelivery": round(g["netTokens"] / deliv) if (deliv and g["usageKnown"]) else None,
-            "totalTokensPerDelivery": round(g["totalTokens"] / deliv) if (deliv and g["usageKnown"]) else None,
-            "usageKnown": g["usageKnown"],
-            "usageMissing": g["usageMissing"],
-        })
+    ctx = outcome.load_context(s, list(task_map), cutoff)
+    agg = outcome.aggregate_v2(task_map, by_task_all, scoped_dispatches, ctx)
+    finished = agg["finished"]
+    rows = agg["rows"]
 
     return {
+        "metricVersion": outcome.METRIC_VERSION,
         "project": project,
         "sinceDays": since_days,
         "coordinator": coordinator_usage.summary(project, cutoff, sum(r["netTokens"] for r in rows)),
@@ -178,17 +73,21 @@ def _aggregate(s: Session, tasks, all_dispatches, project, since_days, cutoff):
             "trustedClosedTasks": trusted_closed,
             "trustedCompletionRate": round(trusted_closed / len(closed), 4) if closed else None,
             "finishedDispatches": finished,
-            "outcomeRecorded": outcome_recorded,
-            "dispatchOutcomeRate": round(outcome_recorded / finished, 4) if finished else None,
-            "usageCovered": usage_covered,
-            "usageCoverageRate": round(usage_covered / finished, 4) if finished else None,
+            "outcomeRecorded": agg["outcomeRecorded"],
+            "dispatchOutcomeRate": round(agg["outcomeRecorded"] / finished, 4) if finished else None,
+            "usageCovered": agg["usageCovered"],
+            "usageCoverageRate": round(agg["usageCovered"] / finished, 4) if finished else None,
         },
+        "denominators": agg["denominators"],
+        "comparison": agg["comparison"],
         "rows": rows,
     }
 
 
 def to_markdown(data: dict) -> str:
     ns = data["northStar"]
+    den = data.get("denominators") or {}
+    cmp = data.get("comparison") or {}
     pct = lambda v: "—" if v is None else f"{v * 100:.1f}%"  # noqa: E731
     title_suffix = f"（{data['project']}）" if data.get("project") else ""
     c = data.get("coordinator") or {}
@@ -203,19 +102,37 @@ def to_markdown(data: dict) -> str:
     lines = [
         f"# 绩效计分板{title_suffix}",
         "",
+        f"- 指标口径：{data.get('metricVersion', outcome.METRIC_VERSION)}",
         f"- 可信完成率：{pct(ns['trustedCompletionRate'])}（{ns['trustedClosedTasks']}/{ns['closedTasks']}）",
         f"- 派工结果登记率：{pct(ns['dispatchOutcomeRate'])}（{ns['outcomeRecorded']}/{ns['finishedDispatches']}）",
         f"- 用量覆盖率：{pct(ns['usageCoverageRate'])}（{ns['usageCovered']}/{ns['finishedDispatches']}）",
         f"- 主会话用量：{detail}",
+    ]
+    if den:
+        lines.append(
+            f"- 归类明细：首次实现 {den.get('firstImplPassed', 0)}/{den.get('firstImplEvaluated', 0)}（{pct(den.get('firstImplRate'))}），"
+            f"返修 {den.get('defectRework', 0)}，用例交接 {den.get('caseHandoffs', 0)}，人工修订 {den.get('manualAmendments', 0)}，"
+            f"未启动 {den.get('notStarted', 0)}，审查核收 {den.get('reviewAcknowledged', 0)}"
+            f"（通过 {den.get('reviewPassed', 0)} / 要求修改 {den.get('reviewChanges', 0)} / 未知 {den.get('reviewVerdictUnknown', 0)}），"
+            f"低可信历史未知 {den.get('lowConfidenceUnknown', 0)}"
+        )
+    if cmp.get("v1"):
+        v1 = cmp["v1"]
+        lines.append(
+            f"- 旧口径对比（v1）：首交 {v1['firstPass']}/{v1['firstEvaluated']}（{pct(v1['firstPassRate'])}），"
+            f"返修 {v1['reworkCount']}，交付 {v1['deliveries']}"
+        )
+    lines += [
         "",
-        "| 模型 | 额度池 | 类型 | 风险 | 次数 | 首交通过 | 返修 | 未交付 | P50(s) | P95(s) | 净Token/交付 | 总Token/交付 |",
-        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 模型 | 额度池 | 类型 | 风险 | 次数 | 首交通过 | 返修 | 未交付 | 核收/未知 | P50(s) | P95(s) | 净Token/交付 | 总Token/交付 |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in data["rows"]:
         fp = f"{r['firstPass']}/{r['firstEvaluated']} ({pct(r['firstPassRate'])})" if r["firstEvaluated"] else "—"
+        ack_col = f"{r.get('acknowledgedCount', 0)}/{r.get('unknownCount', 0)}" if (r.get("acknowledgedCount") or r.get("unknownCount")) else "—"
         lines.append(
             f"| {r['model']} | {r['pool']} | {r['kind']} | {r['risk']} | {r['attempts']} | {fp} | "
-            f"{r['reworkCount']} | {r['incompleteCount']} | {r['durationP50s'] if r['durationP50s'] is not None else '—'} | "
+            f"{r['reworkCount']} | {r['incompleteCount']} | {ack_col} | {r['durationP50s'] if r['durationP50s'] is not None else '—'} | "
             f"{r['durationP95s'] if r['durationP95s'] is not None else '—'} | "
             f"{r['netTokensPerDelivery'] if r['netTokensPerDelivery'] is not None else '—'} | "
             f"{r['totalTokensPerDelivery'] if r['totalTokensPerDelivery'] is not None else '—'} |"

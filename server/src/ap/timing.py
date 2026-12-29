@@ -10,10 +10,12 @@ from pathlib import Path
 
 from sqlalchemy import func, select
 
+from . import rework_report
 from .config import APP_VERSION, Refused, parse_config, pkg_root
 from .core import CLOSED, get, review_gap
 from .db import Dispatch, Event, Grant, Integration, Project, Release, Run, Step, Task, Topic, log, now, read, tx
 from .deploy_gates import ancestor
+from .outcome import HANDOFF_OUTCOME
 
 INTEGRATED = "集成通过"  # 历史主题的耗时统计
 START = "平台启动 "
@@ -136,7 +138,7 @@ def _task(h, end, batch, grants, merge_wait, *, since=0):
     spans = []
     for d in h.dispatches:
         stop = d.finished_at or (end if d.state == "running" and not d.problem else d.last_beat)
-        key = {"审查": "review", "返修": "rework"}.get(d.kind, "development")
+        key = "handoff" if d.outcome == HANDOFF_OUTCOME else {"审查": "review", "返修": "rework"}.get(d.kind, "development")
         spans.append((key, d.started_at, stop, False))
     for run, first in h.runs:
         stop = run.finished_at or (end if run.status == "运行中" else first or run.started_at)
@@ -330,6 +332,8 @@ class Snapshot:
     starts: list | None
     releases: list
     cancelled: list[str]
+    rework_tasks: dict[str, dict] = field(default_factory=dict)
+    rework_summary: dict = field(default_factory=dict)
 
 
 def _snapshot(topic):
@@ -358,9 +362,10 @@ def _snapshot(topic):
         starts = list(_starts(s)) if _is_platform(p) else None
         releases = s.execute(select(Release.n, Release.env, Release.commit, Release.tasks, Release.deployed_at)
                              .where(Release.project == p.id).order_by(Release.deployed_at, Release.n)).all()
+        rework_tasks, rework_summary = rework_report.timing_breakdown(s, [t for t in tasks if t.topic == topic and t.status != "cancelled"])
         s.expunge_all()
     cancelled = sorted(t.id for t in tasks if t.topic == topic and t.status == "cancelled")
-    return Snapshot(tp, p, as_of, groups, histories, ready, passed, envs, grants, starts, releases, cancelled)
+    return Snapshot(tp, p, as_of, groups, histories, ready, passed, envs, grants, starts, releases, cancelled, rework_tasks, rework_summary)
 
 
 def _batch(snap, index, group, cutoff, default_env, tasks):
@@ -379,7 +384,10 @@ def _batch(snap, index, group, cutoff, default_env, tasks):
     if gate is not None and item.merged_by != "主线已包含" and not (item.merged_by and not merged):
         waits = list(_user_wait(gate, task_end, snap.grants[owner], integration=f"INT-{item.n}", verified=item.run in snap.passed))
     for tid in ids:
-        tasks.append(_task(snap.histories[tid], task_end, index, snap.grants[tid], waits))
+        row = _task(snap.histories[tid], task_end, index, snap.grants[tid], waits)
+        if rw := snap.rework_tasks.get(tid):
+            row["reworkBreakdown"] = rw
+        tasks.append(row)
     effect = (_effect(item, snap.starts, snap.releases, snap.envs.get(owner) or default_env) if item
               else {"mode": "pending", "status": "未合入"})
     end = effect.get("at") or (merged if effect["status"] == "未记录" else cutoff)
@@ -426,4 +434,4 @@ def topic_timing(topic: str):
             break
         del summary[optional]
     return {"topic": topic, "status": tp.status, "asOf": snap.as_of, "batches": batches,
-            "tasks": tasks, "cancelled": snap.cancelled, "summary": summary}
+            "tasks": tasks, "cancelled": snap.cancelled, "reworkBreakdown": snap.rework_summary, "summary": summary}

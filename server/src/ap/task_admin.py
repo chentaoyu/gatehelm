@@ -139,8 +139,15 @@ def edit(s: Session, actor: Actor, t: Task, title, goal, non_goals, scope, accep
         return {"task": t.id, "preview": True, "digest": edit_digest(t), "changed": list(changes),
                 **proofs.hint(changes.get("scope", t.scope), changes.get("criteria", t.criteria))}
     if changes:
+        old_req = content_digest(t)
         for k, v in changes.items():
             setattr(t, k, v)
+        new_req = content_digest(t)
+        if new_req != old_req:
+            from . import rework
+
+            rework.record_requirement_change(s, t, actor, old_req, new_req, reason or "修改任务要求",
+                                             changed_fields=list(changes), source="task_edit")
     missing = missing_for_ready(t)
     status = t.status if t.status in CLOSED else "clarify" if missing else "ready"
     if changes or status != t.status:
@@ -359,6 +366,8 @@ def attention(snapshot):
             why = f"连续失败 {len(runs)} 次" if len(runs) > 1 else "失败"
             issues.append(f"{runs[0]['id']} 验证{why}")
             at = max(at, runs[0]["startedAt"])
+        if (rb := t.get("repeatBlocker")) and rb.get("triggered"):
+            issues.append(f"重复阻断 {rb['consecutiveCount']} 次 · 建议核查方案/拆分/换人")
         if not issues and t["status"] == "blocked":
             issues.append("任务阻塞")
         if issues:

@@ -591,6 +591,19 @@ def submit(task: str, summary: Annotated[Text, typer.Option(help=f"改了什么�
              proofs=[proofs.absolute(value) for value in proof] if proof else None))
 
 
+@app.command("handoff")
+def handoff_cmd(task: str, cases_file: Annotated[Text, typer.Option("--cases-file", help="新增用例清单 JSON 文件，- 表示标准输入")] = None,
+                summary: Annotated[Text, typer.Option(help=f"交接说明，最多 {limits.SUMMARY} 字")] = None,
+                summary_file: Annotated[Text, typer.Option(help=f"从 UTF-8 文件读取交接说明，- 表示标准输入，最多 {limits.SUMMARY} 字")] = None,
+                seen: Annotated[Text, typer.Option(help="任务摘要，防止并发覆盖或版本漂移")] = None,
+                requirements: Annotated[Text, typer.Option("--requirements", help="当前要求内容摘要（可选）")] = None,
+                tokens: Optional[int] = None, no_tokens: Text = None):
+    """主会话先写新增用例并交接给实现：保留清单、校验当前要求版本且不计返修，同版本重复执行幂等。"""
+    cases = text_from("--cases-file", cases_file) if cases_file is not None else None
+    out(call("handoff_cases", task=task, cases=cases, summary=text_or_file("summary", summary, summary_file),
+             seen=seen, requirements_digest=requirements, tokens=tokens, no_tokens=no_tokens))
+
+
 @app.command()
 def review(task: str, verdict: Annotated[str, typer.Option(help="pass 或 changes")], tool: str = "", family: str = "", model: str = "未提供",
            note: Annotated[Text, typer.Option(help=f"审查说明，最多 {limits.REVIEW_NOTE} 字")] = None,
