@@ -13,7 +13,7 @@ import typer
 from sqlalchemy import select
 
 from . import git as g
-from . import handoff, limits, proofs, review_policy
+from . import handoff, limits, monitor_events, proofs, review_policy
 from .clients import UPDATE_GUARD
 from .config import DATA, PORT, PROJECTS, Refused, digest, install_mode, scope_matches
 from .core import (
@@ -67,6 +67,8 @@ def check_worker(actor: Actor, name: str, args: dict) -> None:
             raise Refused(f"只能操作自己的任务 {d.task}")
     if name == "test" and not args.get("trial"):
         raise Refused("正式测试由主会话启动", next="加 --trial 试跑")
+    if name in ("submit", "review") and actor.dispatch:
+        monitor_events.dispatch_finishing(actor.dispatch)
 
 
 def match_rules(cfg: dict, scope: list[str]) -> tuple[list[str], list[str]]:
@@ -149,16 +151,25 @@ def brief(s, d: Dispatch, t: Task) -> str:
 @command
 def prepare_worker(actor: Actor, dispatch: str, quota_waived: str | None = None) -> dict:
     """生成令牌、专用命令和任务书。令牌只写在权限为 600 的文件里，不出现在任务书中。"""
+    from . import dispatch_quota
     from .dispatch_decision import check_start
 
-    with tx() as s:
+    prepared: tuple[int, int] | None = None
+    info: dict | None = None
+    with dispatch_quota.skip_model_sync(), tx() as s:
         d = get(s, Dispatch, number(dispatch, "D"), "派工")
         t = get(s, Task, d.task, "任务")
         refusal = check_start(s, t, d, quota_waived)
         if refusal is None:
             if d.token_hash:
                 return {**_brief_info(t, d, dispatch), "existing": True}
-            return _issue_worker(s, actor, t, d, dispatch, quota_waived)
+            info = _issue_worker(s, actor, t, d, dispatch, quota_waived)
+            prepared = (d.n, d.last_beat)
+    if prepared is not None and info is not None:
+        from .monitor import unregistered_deadline
+
+        monitor_events.dispatch_prepared(prepared[0], unregistered_deadline(prepared[1]))
+        return info
     raise refusal
 
 
@@ -198,6 +209,7 @@ def _issue_worker(s, actor, t, d, dispatch, quota_waived):
 def worker_started(actor: Actor, dispatch: str, result: Literal["started", "failed", "unknown"], ref: str | None = None, detail: str = "",
                    undelivered: bool = False) -> dict:
     """登记启动结果。确认没启动才退回；结果不明时保留，不自动重派，避免两个 Worker 同时修改。"""
+    notify: tuple[str, int, int | bool] | None = None
     with tx() as s:
         d = get(s, Dispatch, number(dispatch, "D"), "派工")
         t = get(s, Task, d.task, "任务")
@@ -212,8 +224,12 @@ def worker_started(actor: Actor, dispatch: str, result: Literal["started", "fail
         d.last_beat = now()
         if d.state != "running":  # Worker 可能在登记前就已经完成
             d.ref = (ref or d.ref) if result == "started" else (d.ref or ref)
-            return {"dispatch": dispatch, "state": d.state}
-        if result == "failed":
+            if d.ref:
+                notify = ("ended", d.n, False)
+            else:
+                notify = ("failed", d.n, False)
+            out = {"dispatch": dispatch, "state": d.state}
+        elif result == "failed":
             recorded = prepare_failed and prepare_rejected(t, d)
             d.state, d.action, d.outcome, d.finished_at, d.token_hash, d.tokens_missing = "finished", "没有启动", "未启动", now(), None, "没有启动"
             d.problem = None
@@ -221,12 +237,33 @@ def worker_started(actor: Actor, dispatch: str, result: Literal["started", "fail
                 t.status, t.updated_at = "ready", now()
             message = "发放前核验拒绝后结束" if recorded else f"启动失败：{clean(detail, 300) or '未提供原因'}"
             log(s, t.project, f"D-{d.n} {message}", task=t.id, category="Worker")
+            notify = ("failed", d.n, False)
+            out = {"dispatch": dispatch, "state": d.action}
         else:
             d.ref = ref or d.ref
             d.action = "已启动" if result == "started" else START_UNKNOWN
             d.problem = None if result == "started" else "启动结果不明"
             log(s, t.project, f"D-{d.n} {d.action}，执行器编号 {d.ref or '未知'}", task=t.id, category="Worker")
-        return {"dispatch": dispatch, "state": d.action}
+            if d.ref:
+                notify = ("started", d.n, True)
+            elif d.token_hash is not None and d.problem is None:
+                notify = ("prepared", d.n, d.last_beat)
+            else:
+                notify = ("failed", d.n, False)
+            out = {"dispatch": dispatch, "state": d.action}
+    if notify:
+        kind, dn, extra = notify
+        if kind == "started":
+            monitor_events.dispatch_started(dn, registered=bool(extra), started_live=True)
+        elif kind == "prepared":
+            from .monitor import unregistered_deadline
+
+            monitor_events.dispatch_prepared(dn, unregistered_deadline(int(extra)))
+        elif kind == "ended":
+            monitor_events.dispatch_ended(dn)
+        else:
+            monitor_events.dispatch_failed(dn)
+    return out
 
 
 @command
@@ -241,6 +278,7 @@ def worker_ended(actor: Actor, dispatch: str, reason: str) -> dict:
         if get(s, Dispatch, n, "派工").state != "running":
             raise Refused("这次派工已经结束")
     ensure_stopped(n)
+    has_ref = False
     with tx() as s:
         d = get(s, Dispatch, number(dispatch, "D"), "派工")
         if d.state != "running":
@@ -248,12 +286,18 @@ def worker_ended(actor: Actor, dispatch: str, reason: str) -> dict:
         t = get(s, Task, d.task, "任务")
         reason = _clean(reason)
         d.state, d.outcome, d.action, d.finished_at, d.token_hash, d.problem = "finished", "未交付", reason[:200], now(), None, None
+        has_ref = bool(d.ref)
         if d.tokens is None:
             d.tokens_missing = PENDING if d.ref else "没有交付"
         if d.kind != "审查":
             t.status, t.updated_at = "ready", now()
         log(s, t.project, f"D-{d.n} 未交付就结束：{reason}", task=t.id, category="Worker", source=actor.source, actor=actor.label)
-        return {"dispatch": dispatch, "task": t.id, "status": LABEL[t.status]}
+        out = {"dispatch": dispatch, "task": t.id, "status": LABEL[t.status]}
+    if has_ref:
+        monitor_events.dispatch_ended(n)
+    else:
+        monitor_events.dispatch_failed(n)
+    return out
 
 
 def fetch_main(p: Project) -> str:

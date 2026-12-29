@@ -10,9 +10,10 @@ from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import JSON, Engine, ForeignKey, create_engine, event, func, select
+from sqlalchemy import JSON, Engine, ForeignKey, create_engine, event, func, inspect, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
+from . import state_events
 from .config import DATA, Refused, digest
 
 now = lambda: int(time.time() * 1000)  # noqa: E731
@@ -349,6 +350,10 @@ def open_db() -> Engine:
             with sqlite3.connect(path) as src, sqlite3.connect(backup) as dst:
                 src.backup(dst)
         command.upgrade(cfg, "head")
+    with _version_lock:
+        global _cached_seq, _db_epoch
+        _cached_seq = None
+        _db_epoch += 1
     return _engine
 
 
@@ -359,8 +364,61 @@ class WriteTimeout(Refused):
 @contextmanager
 def tx(*, bounded: bool = False):
     """写事务。状态变化和对应的事件一起提交或一起回滚。"""
-    with (hold_writes() if bounded else _lock), Session(_engine) as s, s.begin():
-        yield s
+    changed = False
+    max_event_seq = 0
+    released_live: dict[int, dict] = {}
+    committed = False
+    with (hold_writes() if bounded else _lock):
+        with Session(_engine) as s:
+            added_events: list[Event] = []
+            live_releases: list[Release] = []
+            raw_conn: list[sqlite3.Connection | None] = [None]
+            start_changes: list[int | None] = [None]
+
+            @event.listens_for(s, "after_begin")
+            def _after_begin(_session, _tx, connection):
+                raw = getattr(connection.connection, "driver_connection", None)
+                if raw is not None and hasattr(raw, "total_changes"):
+                    raw_conn[0] = raw
+                    start_changes[0] = raw.total_changes
+
+            @event.listens_for(s, "before_flush")
+            def _before_flush(session, _ctx, _instances):
+                for obj in session.new:
+                    if isinstance(obj, Event):
+                        added_events.append(obj)
+                    elif isinstance(obj, Release) and obj.status == "已上线":
+                        live_releases.append(obj)
+                for obj in session.dirty:
+                    if isinstance(obj, Release) and obj.status == "已上线":
+                        if inspect(obj).attrs.status.history.has_changes():
+                            live_releases.append(obj)
+
+            @event.listens_for(s, "after_flush_postexec")
+            def _after_flush_postexec(_session, _ctx):
+                nonlocal changed, max_event_seq
+                if raw_conn[0] is not None and start_changes[0] is not None:
+                    if raw_conn[0].total_changes > start_changes[0]:
+                        changed = True
+                for e in added_events:
+                    if e.seq and e.seq > max_event_seq:
+                        max_event_seq = e.seq
+                for r in live_releases:
+                    if r.n is not None and r.status == "已上线":
+                        released_live[r.n] = {"project": r.project, "env": r.env, "release": r.n, "version": r.version}
+
+            @event.listens_for(s, "after_commit")
+            def _after_commit(_session):
+                nonlocal changed, committed
+                if raw_conn[0] is not None and start_changes[0] is not None:
+                    if raw_conn[0].total_changes > start_changes[0]:
+                        changed = True
+                committed = True
+
+            with s.begin():
+                yield s
+    if committed and (changed or max_event_seq or released_live):
+        _notify_commit(max_event_seq, list(released_live.values()))
 
 
 @contextmanager
@@ -389,18 +447,58 @@ def log(s: Session, project: str, text: str, *, task: str | None = None, categor
 
 
 _quiet = 0
+_version_lock = threading.Lock()
+_cached_seq: int | None = None
+_db_epoch = 0
+
+
+def _notify_commit(max_event_seq: int, released_live: list[dict]) -> None:
+    global _cached_seq, _quiet
+    with _version_lock:
+        if max_event_seq:
+            _cached_seq = max(_cached_seq or 0, max_event_seq)
+        else:
+            _quiet += 1
+    state_events.notify_state()
+    for info in released_live:
+        state_events.notify_update("release", **info)
 
 
 def bump() -> None:
     """有变化但没有写日志时调用，让看板刷新。"""
     global _quiet
-    _quiet += 1
+    with _version_lock:
+        _quiet += 1
+    state_events.notify_state()
+
+
+def _sync_seq() -> tuple[int, int]:
+    """读库同步最新事件序号，写回缓存时只增不减；重开数据库后允许重置。"""
+    with _version_lock:
+        epoch = _db_epoch
+    with read() as s:
+        seq = s.scalar(select(func.max(Event.seq))) or 0
+    with _version_lock:
+        global _cached_seq
+        if epoch == _db_epoch:
+            _cached_seq = seq if _cached_seq is None else max(_cached_seq, seq)
+            return _cached_seq, _quiet
+        return seq, _quiet
+
+
+def cached_version() -> str:
+    """基于进程内已同步的最新事件序号与静默计数返回版本，空闲或通知唤醒时不查库。"""
+    with _version_lock:
+        seq, quiet = _cached_seq, _quiet
+    if seq is None:
+        return version()
+    return f"{seq}.{quiet}"
 
 
 def version() -> str:
-    return f"{last_seq()}.{_quiet}"
+    seq, quiet = _sync_seq()
+    return f"{seq}.{quiet}"
 
 
 def last_seq() -> int:
-    with read() as s:
-        return s.scalar(select(func.max(Event.seq))) or 0
+    return _sync_seq()[0]

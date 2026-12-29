@@ -632,6 +632,7 @@ def _build(s, p, since, at):
 def report(actor: Actor, project: str, since: str | None = None, full: bool = True):
     """项目写锁内复核租约、按序读取、生成并登记。回看不续租也不移动位置。"""
     require_manager(actor)
+    coordinator_usage.ensure_fresh(coalesce_ms=0)
     with tx(bounded=True) as s:
         # sqlite3 默认在首个写语句时才开事务，先固定查询快照和写入顺序。
         s.connection().exec_driver_sql("BEGIN IMMEDIATE" if since is None else "BEGIN")

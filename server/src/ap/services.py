@@ -8,14 +8,16 @@ from functools import lru_cache
 from sqlalchemy import select
 
 from . import git as g
+from . import monitor_events
 from .config import Refused
 from .core import Actor, command, get, trusted_config
 from .db import Project, Release, bump, now, read
 from .deploy import commit_of, compare, containers, holders, kube, query, service_names, sync, wanted
 
-EVERY, BUSY_EVERY = 60, 3  # 秒。部署期间刷新得更快
+EVERY, BUSY_EVERY = 60, 3  # 秒。仅在部署或退回进行中按 BUSY_EVERY 轮询，空闲时等待唤醒
 found: dict[tuple[str, str], dict] = {}
 _wake, _stop, _one = threading.Event(), threading.Event(), threading.Lock()
+_refresh_flight = monitor_events.SingleFlight()
 
 
 def wake() -> None:
@@ -112,7 +114,11 @@ def look(project: str, cfg: dict, env: str, e: dict, sha: str) -> list[dict]:
 
 
 def refresh() -> bool:
-    """刷新全部清单，返回是否有部署正在进行。读取失败时保留上次的结果并写明原因。"""
+    """刷新全部清单，返回是否有部署正在进行。并发请求合并到同一次读取，读取失败保留上次结果。"""
+    return _refresh_flight.run(_refresh_locked)
+
+
+def _refresh_locked() -> bool:
     with _one:
         return _refresh()
 
@@ -154,17 +160,28 @@ def _refresh() -> bool:
 
 
 def _loop() -> None:
+    startup = True
     while not _stop.is_set():
+        _wake.clear()
         busy = False
         try:
             busy = refresh()
         except Exception:  # 清单读取失败不能影响平台本身
             traceback.print_exc()
-        _wake.wait(BUSY_EVERY if busy else EVERY)
-        _wake.clear()
+        if _stop.is_set():
+            return
+        if not startup and not busy:
+            monitor_events.health_needed()
+        startup = False
+        if busy:
+            _wake.wait(BUSY_EVERY)
+        else:
+            _wake.wait()
 
 
 def start() -> None:
+    _stop.clear()
+    _wake.clear()
     threading.Thread(target=_loop, name="services", daemon=True).start()
 
 
@@ -176,9 +193,15 @@ def stop() -> None:
 @command
 def services(actor: Actor, project: str) -> dict:
     """各环境的服务、版本和是否需要更新。"""
+    from . import monitor
+
     with read() as s:
         get(s, Project, project, "项目")
     refresh()
+    try:
+        monitor.check_health({project})
+    except Exception:
+        traceback.print_exc()
     out = {}
     for (pid, env), x in found.items():
         if pid == project:

@@ -3,9 +3,10 @@ import re
 from collections import Counter
 
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy import event as sa_event
 from sqlalchemy.orm import Session
 
-from . import config, limits, rework
+from . import config, limits, monitor_events, rework
 from . import git as g
 from .config import Refused
 from .core import Actor, command, get, pending_decisions, trusted_config
@@ -114,6 +115,8 @@ def check_writer(s: Session, actor: Actor, project: str) -> None:
         )
     row.last_seen_at = t
     row.expires_at = max(row.expires_at, t + DEFAULT_TTL * 1000)
+    expires_at = row.expires_at
+    sa_event.listen(s, "after_commit", lambda _session: monitor_events.lease_updated(project, expires_at), once=True)
 
 
 def enforce_write_lease(actor: Actor, name: str, args: dict) -> None:
@@ -185,6 +188,10 @@ def claim_lease(actor: Actor, project: str, ttl: int = DEFAULT_TTL, takeover: bo
         open_tasks = len(list(s.scalars(select(Task).where(Task.project == project, Task.status.not_in(("done", "archived", "cancelled"))))))
         running_workers = len(list(s.scalars(select(Dispatch).join(Task, Dispatch.task == Task.id).where(Task.project == project, Dispatch.state == "running"))))
     bump()
+    monitor_events.lease_updated(project, t + ttl * 1000)
+    from . import coordinator_usage
+
+    coordinator_usage.mark_dirty()
     return {"project": project, "session": sid, "actor": actor.label, "expiresAt": t + ttl * 1000, "head": head,
             "takenOverFrom": taken_from, "openTasks": open_tasks, "runningWorkers": running_workers}
 
@@ -203,6 +210,7 @@ def release_lease(actor: Actor, project: str) -> dict:
         s.delete(row)
         log(s, project, f"释放主控租约（原持有者 {old_actor}）", source=actor.source, actor=actor.label)
     bump()
+    monitor_events.lease_released(project)
     return {"project": project, "released": True}
 
 
@@ -282,7 +290,7 @@ def doctor(actor: Actor, project: str | None = None, quota_pools: list[dict] | N
     """主会话只读自检（DESIGN.md §4）：服务、项目信任、租约读写态、失联 Worker 与各额度池。"""
     from . import monitor
 
-    live_pools = quota_pools if quota_pools is not None else (monitor.quota.get("pools") or [])
+    live_pools = quota_pools if quota_pools is not None else (monitor.ensure_quota().get("pools") or [])
     with read() as s:
         return doctor_snapshot(s, actor, project=project, quota_pools=live_pools)
 
@@ -348,6 +356,9 @@ def checkpoint_save(actor: Actor, project: str, doing: str, goal: str = "", agre
         log(s, project, summary, category="管理", source=actor.source, actor=actor.label)
         view = _checkpoint_view(cp)
     bump()
+    from . import coordinator_usage
+
+    coordinator_usage.mark_dirty()
     view["rules"] = "派工、确认配置信任、合入和部署由主会话自行决定并记录依据，无需用户确认，运行 ap resume 查看完整规则。"
     return view
 
@@ -475,7 +486,7 @@ def resume(actor: Actor, project: str, claim: bool = False, takeover: bool = Fal
         claim_lease(actor, project=project, ttl=ttl, takeover=False)
 
     t = now()
-    live_pools = quota_pools if quota_pools is not None else (monitor.quota.get("pools") or [])
+    live_pools = quota_pools if quota_pools is not None else (monitor.ensure_quota().get("pools") or [])
     with read() as s:
         p = get(s, Project, project, "项目")
         doc = doctor_snapshot(s, actor, project=project, quota_pools=live_pools)

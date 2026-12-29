@@ -5,8 +5,9 @@
 mod bootstrap;
 mod inbox;
 mod update;
+mod watch;
 
-use inbox::{Item, List, Seen, board_url};
+use inbox::{Item, List, board_url};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -24,7 +25,6 @@ use tauri::{
     webview::NewWindowResponse,
 };
 use tauri_plugin_autostart::ManagerExt;
-use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 const WEBSITE: &str = "https://chentaoyu.github.io/gatehelm/";
@@ -234,6 +234,7 @@ fn bootstrap_cli() -> i32 {
 }
 
 fn show(app: &AppHandle, path: Option<&str>) {
+    app.state::<watch::Wake>().notify();
     let Some(w) = app.get_webview_window("main") else { return };
     if let Some(url) = path.and_then(|p| board_url(&app.state::<Config>().base, p).parse().ok()) {
         let _ = w.navigate(url);
@@ -311,69 +312,6 @@ fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
-/// 后台线程：等服务就绪后打开看板，之后每 5 秒读一次待办。
-fn watch(app: AppHandle) {
-    let cfg = app.state::<Config>();
-    while let Err(e) = cfg.wait_update().and_then(|_| cfg.bootstrap_if_needed(&|text, detail| message(&app, text, detail))) {
-        eprintln!("运行环境没有准备好：{e}");
-        message(&app, "运行环境没有准备好，30 秒后重试", &e);
-        thread::sleep(Duration::from_secs(30));
-    }
-    while let Err(e) = cfg.start() {
-        message(&app, "平台服务没有启动，10 秒后重试", &e);
-        thread::sleep(Duration::from_secs(10));
-    }
-    if let (Some(w), Ok(url)) = (app.get_webview_window("main"), cfg.base.parse()) {
-        let _ = w.navigate(url);
-    }
-    if cfg.bundle.is_some() {
-        let handle = app.clone();
-        thread::spawn(move || update::schedule(handle));
-    }
-    let mut updates = update::Watch::new(&cfg);
-    let (mut seen, mut last, mut missed) = (Seen::default(), None, 0);
-    let mut updating = false;
-    loop {
-        if updates.paused(&app, &cfg) {
-            updating = true;
-            thread::sleep(Duration::from_secs(2));
-            continue;
-        }
-        match cfg.inbox() {
-            Some(items) => {
-                if updating {
-                    updating = false;
-                    if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.reload();
-                    }
-                }
-                missed = 0;
-                for x in seen.update(&items) {
-                    if let Err(e) = app.notification().builder().title(&x.title).body(&x.text).show() {
-                        eprintln!("通知发送失败：{e}");
-                    }
-                }
-                if last.as_ref() != Some(&items) {
-                    last = Some(items.clone());
-                    let h = app.clone();
-                    let _ = app.run_on_main_thread(move || refresh_tray(&h, items));
-                }
-            }
-            None => {
-                missed += 1;
-                // 连续约 15 秒没有响应才拉起，避免和正常重启冲突
-                if missed >= 3 && !cfg.stopped() {
-                    missed = 0;
-                    if let Err(e) = cfg.start() {
-                        eprintln!("拉起服务失败：{e}");
-                    }
-                }
-            }
-        }
-        thread::sleep(Duration::from_secs(5));
-    }
-}
-
 fn main() {
     if std::env::args().any(|a| a == "--bootstrap") {
         std::process::exit(bootstrap_cli());
@@ -392,6 +330,7 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .manage(Todo(Mutex::new(vec![])))
+        .manage(watch::Wake::new())
         .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
         .on_window_event(|w, e| {
             // 关窗口只是隐藏，继续在菜单栏提醒
@@ -436,7 +375,7 @@ fn main() {
                 app.handle().plugin(single_instance())?;
             }
             let handle = app.handle().clone();
-            thread::spawn(move || watch(handle));
+            thread::spawn(move || watch::run(handle));
             Ok(())
         })
         .build(tauri::generate_context!())

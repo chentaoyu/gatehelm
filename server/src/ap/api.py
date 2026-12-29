@@ -1,6 +1,7 @@
 """本机 HTTP 服务。命令行通过它读写，看板只读，是唯一的写入方。"""
 import asyncio
 import hmac
+import json
 import os
 import secrets
 import socket
@@ -31,13 +32,14 @@ from . import (  # noqa: F401
     scorecard,
     services,
     state_cache,
+    state_events,
     timing,
     topics,
     updater,
 )
 from .config import APP_NAME, APP_VERSION, DATA, PORT, REPO_URL, URL, WEB, WEBSITE_URL, Refused, install_mode
 from .core import COMMANDS, Actor, blob, get, inbox, number, state
-from .db import Artifact, Run, Step, last_seq, now, open_db, read, version
+from .db import Artifact, Run, Step, last_seq, now, open_db, read
 from .workers import check_worker, worker_actor
 
 TOKEN_FILE = DATA / "token"
@@ -88,7 +90,7 @@ async def local_only(request: Request, call_next):
         at = now()
     # 事件循环内登记正在处理的命令。下载结束后先关入口，再复查进行中的工作。
     global _posts, _reads
-    post = request.method == "POST"
+    post = request.method == "POST" and request.url.path != "/api/update-event"
     read_command = request.method == "GET" and request.url.path != "/api/update-ready" and "authorization" in request.headers
     if (post or read_command) and updater.frozen(DATA):
         return JSONResponse({"error": updater.FROZEN_ERROR}, 409)
@@ -241,7 +243,34 @@ def update_ready(request: Request, auto: bool = False):
 @app.get("/api/update-check")
 def update_check(force: bool = False):
     """查询有没有新版本。查询失败写在 error 里，不报错。"""
-    return clients.check_latest_version(force=force)
+    result = clients.check_latest_version(force=force)
+    if force and result.get("hasUpdate") and install_mode() == "installed":
+        state_events.notify_update("check", target=result.get("latest"))
+    return result
+
+
+UPDATE_EVENT_REASONS = frozenset({"check", "release", "running", "waiting", "success", "failed", "manual"})
+
+
+@app.post("/api/update-event")
+def update_event(request: Request, args: dict = Body(default={})):
+    """接收更新器或主会话发出的更新事件，经由现有 SSE 通知桌面端与看板。"""
+    actor = who(request)
+    if not actor:
+        return JSONResponse({"error": "身份无效"}, 401)
+    if actor.kind != "agent":
+        return JSONResponse({"error": "只有主会话或更新器能发送更新事件"}, 403)
+    reason = args.get("reason")
+    status = args.get("status")
+    target = args.get("target")
+    frozen = args.get("frozen")
+    if not isinstance(reason, str) or reason not in UPDATE_EVENT_REASONS:
+        return JSONResponse({"error": "参数不正确：reason 须为受支持的更新事件类型"}, 422)
+    if (status is not None and not isinstance(status, str)) or (target is not None and not isinstance(target, str)) or (
+            frozen is not None and not isinstance(frozen, bool)):
+        return JSONResponse({"error": "参数不正确：字段类型无效"}, 422)
+    ev = state_events.notify_update(reason, status=status, target=target, frozen=frozen)
+    return {"ok": True, "event": ev}
 
 
 @app.get("/api/topics/{id}/timing")
@@ -279,13 +308,23 @@ def get_inbox():
 @app.get("/api/stream")
 async def stream():
     async def gen():
-        seen = ""
-        # EventSourceResponse 在断开时取消生成器，不再由每个连接逐秒读取断开消息。
+        # 先记录事件代次再首读版本，避免首读与订阅窗口之间漏通知。
+        snap = state_events.snapshot()
+        seen_state_rev, seen_update_rev = snap.state_rev, snap.update_rev
+        seen = await state_cache.initial_version()
+        yield {"event": "change", "data": seen}
         while True:
-            seq = await state_cache.next_version() if seen else await asyncio.to_thread(version)
-            if seq != seen:
-                seen = seq
-                yield {"event": "change", "data": seq}
+            snap = await state_events.wait_after(seen_state_rev, seen_update_rev)
+            if snap.state_rev != seen_state_rev:
+                seen_state_rev = snap.state_rev
+                seq = state_cache.cached_version()
+                if seq != seen:
+                    seen = seq
+                    yield {"event": "change", "data": seq}
+            if snap.update_rev != seen_update_rev:
+                seen_update_rev = snap.update_rev
+                if snap.update_event:
+                    yield {"event": "update", "data": json.dumps(snap.update_event, ensure_ascii=False)}
     return EventSourceResponse(gen(), ping=15)
 
 

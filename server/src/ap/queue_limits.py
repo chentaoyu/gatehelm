@@ -12,13 +12,13 @@ from dbos import DBOS, SetWorkflowID
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 
-from . import resource_budget, step_admission
+from . import pipeline_engine, resource_budget, step_admission
 from .config import DATA, Refused
 from .core import Actor, command, get
 from .db import Project, Run, Step, bump, now, read, tx
 from .resource_budget import AGE_MS, Budget, category
 
-READY = "verify-ready"
+READY = pipeline_engine.READY
 DEFAULT_PROJECT = 2
 _PATH = DATA / "queue-limits.json"
 _changed = threading.Event()
@@ -271,61 +271,72 @@ def _fill(s, rows, workflows) -> None:
         used[r.project] += 1
 
 
-def _schedule() -> bool:
+def _schedule() -> float | None:
     from .pipeline import _finish
 
-    # 与新增、取消、步骤落库和配置更新共用平台写锁。名额按运行计，跨步骤保留。
-    with tx() as s:
-        rows = _active(s)
-        ids = [f"RUN-{r.n}" for r, _ in rows]
-        workflows = {w.workflow_id: w for w in DBOS.list_workflows(
-            workflow_ids=ids, load_input=False, load_output=False,
-        )} if ids else {}
-        # 未入队、恢复中、挂起等均不能当作失败。仅处理 DBOS 明确终止而业务库未结算的运行。
-        ended = {}
-        reserved = set()
-        for r, state in rows:
-            wf = workflows.get(f"RUN-{r.n}")
-            if wf and wf.status in ("ERROR", "CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED", "SUCCESS"):
-                ended[r.n] = wf.status
-            elif state != "pending":
-                if not wf or wf.queue_name == "verify":
-                    _admit(s, r.n, wf)
-            elif wf and wf.queue_name == READY:
-                reserved.add(r.n)
+    with read() as s:
+        has_rows = bool(_active(s))
+    if not has_rows:
         _starting.clear()
-        _starting.update(reserved)
-        if not ended:
-            if rows:
+        return pipeline_engine.poll_idle()
+    # 在平台写锁外确保引擎已启动，避免 DBOS 初始化阻塞其他事务。
+    with pipeline_engine.use():
+        # 与新增、取消、步骤落库和配置更新共用平台写锁。名额按运行计，跨步骤保留。
+        with tx() as s:
+            rows = _active(s)
+            if not rows:
+                _starting.clear()
+                return 0.0
+            ids = [f"RUN-{r.n}" for r, _ in rows]
+            workflows = {w.workflow_id: w for w in DBOS.list_workflows(
+                workflow_ids=ids, load_input=False, load_output=False,
+            )}
+            # 未入队、恢复中、挂起等均不能当作失败。仅处理 DBOS 明确终止而业务库未结算的运行。
+            ended = {}
+            reserved = set()
+            for r, state in rows:
+                wf = workflows.get(f"RUN-{r.n}")
+                if wf and wf.status in ("ERROR", "CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED", "SUCCESS"):
+                    ended[r.n] = wf.status
+                elif state != "pending":
+                    if not wf or wf.queue_name == "verify":
+                        _admit(s, r.n, wf)
+                elif wf and wf.queue_name == READY:
+                    reserved.add(r.n)
+            _starting.clear()
+            _starting.update(reserved)
+            if not ended:
                 _fill(s, rows, workflows)
-            return bool(rows)
+                return 1.0
     # 结算可能清理 Git 工作目录，不持写锁等待。结算完成后重新计算名额。
     for n, status in ended.items():
         _finish(n, False, status)
     wake()
-    return True
+    return 1.0
 
 
 def _dispatch() -> None:
-    busy = False
+    wait: float | None = None
     while True:
-        # 第 0 步落库前或工作流自身出错时没有 finish 唤醒，仍需核对终态。
-        _changed.wait(timeout=1 if busy else None)
+        # 第 0 步落库前、工作流异常终止或引擎等待空闲回收时按需复查；完全空闲后无限期等待唤醒。
+        _changed.wait(timeout=wait)
         _changed.clear()
         if _stopping.is_set():
             return
         try:
-            busy = _schedule()
+            wait = _schedule()
         except Exception:
             logging.exception("验证调度失败，保留排队记录并重试")
             _stopping.wait(2)
             wake()
+            wait = 1.0
 
 
 def start() -> None:
     global _thread
     _starting.clear()
     _stopping.clear()
+    _changed.clear()
     _thread = threading.Thread(target=_dispatch, name="verify-scheduler", daemon=True)
     _thread.start()
     wake()

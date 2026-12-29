@@ -639,7 +639,8 @@ def next_steps(actor: Actor, project: str | None = None) -> dict:
         ps = {p.id: p for p in s.scalars(select(Project)) if not project or p.id == project}
         if not ps and project is None:
             return {"next": first_project_steps()}
-        ts = list(s.scalars(select(Task).where(Task.project.in_(ps)).order_by(Task.updated_at, Task.id)))
+        ts = list(s.scalars(select(Task).where(Task.project.in_(ps))))
+        ts.sort(key=lambda t: (t.updated_at, t.id))
         for d in s.scalars(pending_decisions()):
             if not project or d.project == project:
                 urgent.append({"do": f"ap answer Q-{d.n} … --reason …", "why": d.question[:60]})
@@ -720,13 +721,19 @@ def state(health: dict | None = None) -> dict:
     """看板需要的全部数据，字段与 web/src/model.ts 一致。"""
     drop = lambda d: {k: v for k, v in d.items() if v is not None}  # noqa: E731
     with read() as s:
-        ps, ts = list(s.scalars(select(Project))), list(s.scalars(select(Task).order_by(Task.updated_at.desc())))
+        ps, ts = list(s.scalars(select(Project))), list(s.scalars(select(Task)))
+        ts.sort(key=lambda t: t.updated_at, reverse=True)
         ds, rs = list(s.scalars(select(Dispatch))), list(s.scalars(select(Run).order_by(Run.n.desc()).limit(200)))
         steps, arts, rids = {}, {}, [r.n for r in rs]
-        for x in s.scalars(select(Step).where(Step.run.in_(rids)).order_by(Step.i)):
-            steps.setdefault(x.run, []).append(x)
-        for a in s.scalars(select(Artifact).where(Artifact.run.in_(rids)).order_by(Artifact.n)):
-            arts.setdefault(a.run, []).append(a)
+        if rids:
+            for x in s.scalars(select(Step).where(Step.run.in_(rids))):
+                steps.setdefault(x.run, []).append(x)
+            for xs in steps.values():
+                xs.sort(key=lambda x: x.i)
+            for a in s.scalars(select(Artifact).where(Artifact.run.in_(rids))):
+                arts.setdefault(a.run, []).append(a)
+            for xs in arts.values():
+                xs.sort(key=lambda a: a.n)
         from .lease import list_checkpoints, list_leases
         active_leases, recent_cps = {x["project"]: x for x in list_leases(s)}, list_checkpoints(s, limit=30)
         latest_cp_by_project = {cp["project"]: cp for cp in reversed(recent_cps)}

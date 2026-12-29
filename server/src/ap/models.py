@@ -172,14 +172,19 @@ def sync_entries(entries: list[dict]) -> dict:
                 s.add(row)
                 added += 1
             else:
-                row.pool = item["pool"]
-                row.family = item["family"]
-                row.label = item.get("label") or row.label
-                row.efforts = item.get("efforts") or []
-                row.available = True
-                row.is_small = bool(item.get("is_small", _detect_small(item["model_id"])))
-                row.updated_at = t
-                updated += 1
+                new_label = item.get("label") or row.label
+                new_efforts = item.get("efforts") or []
+                new_small = bool(item.get("is_small", _detect_small(item["model_id"])))
+                if (row.pool != item["pool"] or row.family != item["family"] or row.label != new_label
+                        or (row.efforts or []) != new_efforts or not row.available or row.is_small != new_small):
+                    row.pool = item["pool"]
+                    row.family = item["family"]
+                    row.label = new_label
+                    row.efforts = new_efforts
+                    row.available = True
+                    row.is_small = new_small
+                    row.updated_at = t
+                    updated += 1
         # 仅当本次确实扫到了某个 agent 的列表时，才把该 agent 下消失的模型标为不可用
         seen_agents = {a for a, _ in seen}
         removed = 0
@@ -188,8 +193,10 @@ def sync_entries(entries: list[dict]) -> dict:
                 row.available = False
                 row.updated_at = t
                 removed += 1
+    recovered = meta["error"] is not None
     meta["at"], meta["error"] = t, None
-    bump()
+    if added or updated or removed or recovered:
+        bump()
     return {"total": len(entries), "added": added, "updated": updated, "removed": removed, "at": t}
 
 
@@ -292,8 +299,11 @@ def snapshot(s: Session, pool: str | None = None, include_all: bool = False) -> 
 @command
 def model_list(actor: Actor, pool: str | None = None, include_all: bool = False) -> dict:
     """查看当前模型库及各额度池自动/钉选的生效主副模型。"""
+    from . import monitor
+
     if pool:
         _check_pool_name(pool)
+    monitor.ensure_models()
     with read() as s:
         return snapshot(s, pool=pool, include_all=include_all)
 

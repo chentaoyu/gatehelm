@@ -32,6 +32,7 @@ import { Setup, checkUpdate, closeUpdate, getJson, loadMeta, openUpdate, useAbou
 import { TaskPage } from './pages/task'
 import { TopicsPage } from './pages/topics'
 import { InboxList, Mark, Offline, useInboxCount } from './parts'
+import { onUpdateEvent } from './live'
 import { connect, live, store, useScoped, useStore } from './store'
 import { buildTheme } from './theme'
 import { CommandPalette } from './workbench'
@@ -210,23 +211,30 @@ function UpdateProgressView({ open }: { open: boolean }) {
     let stopped = false
     let timer: ReturnType<typeof setTimeout>
     const refresh = async () => {
+      clearTimeout(timer)
+      let keepPolling = false
       try {
         const result = await getJson<UpdateProgress>('/api/update-status', (s) => typeof s.message === 'string')
         if (stopped) return
         setProgress(result)
         setRestarting(false)
+        keepPolling = result.status === 'running'
         if (result.status !== 'running' && last.current !== result.updatedAt) {
           void loadMeta()
           void checkUpdate()
           last.current = result.updatedAt
         }
       } catch {
-        if (!stopped) setRestarting(true)
+        if (!stopped) {
+          setRestarting(true)
+          keepPolling = true
+        }
       }
-      if (!stopped) timer = setTimeout(refresh, 2000)
+      if (!stopped && keepPolling) timer = setTimeout(refresh, 2000)
     }
+    const unsub = onUpdateEvent(() => { if (!stopped) void refresh() })
     void refresh()
-    return () => { stopped = true; clearTimeout(timer) }
+    return () => { stopped = true; clearTimeout(timer); unsub() }
   }, [open])
   if (!progress) return null
   const { status, target, message, database } = progress
@@ -364,13 +372,24 @@ function Shell({ dark, toggle }: { dark: boolean; toggle: () => void }) {
 
 function Root() {
   const [dark, setDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches)
-  // 版本检查只在真实后台下进行，失败静默；长时间不关的窗口每 6 小时再查一次
+  // 版本检查只在真实后台启动时及发布/更新事件时静默执行，不再周期轮询。
   useEffect(() => {
     if (!live) return
     void loadMeta()
     void checkUpdate()
-    const timer = setInterval(() => void checkUpdate(), 6 * 3600_000)
-    return () => clearInterval(timer)
+    let pending = false
+    const syncUpdate = () => {
+      pending = false
+      void loadMeta()
+      void checkUpdate()
+    }
+    const unsub = onUpdateEvent(() => {
+      if (document.hidden) { pending = true; return }
+      syncUpdate()
+    })
+    const onVisible = () => { if (!document.hidden && pending) syncUpdate() }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => { unsub(); document.removeEventListener('visibilitychange', onVisible) }
   }, [])
   const { config, vars } = buildTheme(dark)
   useLayoutEffect(() => {

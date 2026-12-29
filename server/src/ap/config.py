@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
-APP_NAME, APP_VERSION = "Gatehelm", "1.5.8"
+APP_NAME, APP_VERSION = "Gatehelm", "1.5.9"
 REPO_SLUG = "chentaoyu/gatehelm"
 REPO_URL = "https://github.com/chentaoyu/gatehelm"
 WEBSITE_URL = "https://chentaoyu.github.io/gatehelm/"

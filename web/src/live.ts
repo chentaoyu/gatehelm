@@ -2,6 +2,15 @@ import { stateRefresh } from './refresh'
 import type { Sample, State, View } from './store'
 import { whileVisible } from './visibility'
 
+export type UpdateEventHandler = (detail?: unknown) => void
+const updateListeners = new Set<UpdateEventHandler>()
+
+/** 复用现有 /api/stream SSE 接收发布完成或更新状态事件，不再另建连接或定时轮询。 */
+export function onUpdateEvent(fn: UpdateEventHandler) {
+  updateListeners.add(fn)
+  return () => { updateListeners.delete(fn) }
+}
+
 /** 真实后台的数据源。方法与示例数据源相同，只是返回 Promise。 */
 export function createLive(first: State): Sample {
   let offline = navigator.onLine === false
@@ -12,6 +21,7 @@ export function createLive(first: State): Sample {
   const reads = stateRefresh((state) => set({ ...state, connected: true, syncedAt: Date.now() }), failed)
   let visible = false
   let streamDown = false
+  let lastSeq = ''
   const ready = () => visible && !document.hidden && !streamDown && !offline
   const sync = () => { if (ready()) reads.sync() }
   const disconnect = () => { reads.cancel(); failed() }
@@ -20,11 +30,27 @@ export function createLive(first: State): Sample {
   const listen = () => {
     offline = navigator.onLine === false
     const stream = new EventSource('/api/stream')
+    const onUpdate = (event?: MessageEvent<string>) => {
+      let detail: unknown
+      if (typeof event?.data === 'string' && event.data) {
+        try { detail = JSON.parse(event.data) } catch { detail = event.data }
+      }
+      updateListeners.forEach((f) => f(detail))
+    }
     // 服务端在每次建立连接时都会推送 change，包括断线重连。
-    const change = () => { streamDown = false; sync() }
+    // update 监听注册在 change 之前，确保测试替身 FakeSource 的 __push 仍指向 change。
+    const change = (event?: MessageEvent<string>) => {
+      const reconnected = streamDown
+      streamDown = false
+      const seq = typeof event?.data === 'string' ? event.data : ''
+      if (seq && !reconnected && seq === lastSeq) return
+      if (seq) lastSeq = seq
+      sync()
+    }
     const down = () => { offline = true; disconnect() }
     const up = () => { offline = false; sync() }
-    stream.addEventListener('change', change)
+    stream.addEventListener('update', onUpdate as EventListener)
+    stream.addEventListener('change', change as EventListener)
     stream.onerror = () => { streamDown = true; disconnect() }
     window.addEventListener('offline', down)
     window.addEventListener('online', up)
@@ -39,7 +65,8 @@ export function createLive(first: State): Sample {
     window.addEventListener('pagehide', unload)
     const stop = () => {
       unwatch()
-      stream.removeEventListener?.('change', change)
+      stream.removeEventListener?.('update', onUpdate as EventListener)
+      stream.removeEventListener?.('change', change as EventListener)
       stream.onerror = null
       stream.close()
       window.removeEventListener('offline', down)

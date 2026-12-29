@@ -12,7 +12,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from . import db, lease, usage
+from . import db, lease, monitor_events, usage
 from .config import DATA, Refused, digest
 from .core import number
 from .db import Artifact, Checkpoint, Grant, Lease, Project, Run
@@ -25,9 +25,34 @@ ANCHOR_BYTES = 96
 TARGETS = {"task": "task_edit", "topic": "topic_edit", "dispatch": "prepare_worker",
            "release": "deploy", "run": "run_cancel", "target": "restore"}
 _scan = threading.Lock()
+_flight = monitor_events.SingleFlight()
+_gen_lock = threading.Lock()
+_dirty_gen = 0
+_clean_gen = -1
+_last_check_ms = 0
+_last_error_ms = 0
+COALESCE_MS = 2000
+ERROR_COOLDOWN_MS = 2000
 # 各项目按时间排序的累计值。未知会话只记录各项目最后一次操作时间和原因。
 _snapshot: tuple[dict, list] = ({}, [])
 _inputs: bytes | None = None
+
+
+def mark_dirty() -> None:
+    global _dirty_gen
+    with _gen_lock:
+        _dirty_gen += 1
+    monitor_events.coordinator_dirty()
+
+
+def is_dirty() -> bool:
+    with _gen_lock:
+        return _clean_gen != _dirty_gen
+
+
+def last_error_at() -> int:
+    with _gen_lock:
+        return _last_error_ms
 
 
 def validate(client: str) -> None:
@@ -52,9 +77,11 @@ def _project(s, name, args):
 
 def record(session: str, client: str, name: str, args: dict, at: int) -> None:
     """只在已认证的主会话操作成功后调用。采集失败不能把已提交的业务操作报成失败。"""
+    monitor_events.on_command(name, args)
     if not session:
         return
     validate(client)
+    wrote = False
     try:
         with db.hold_writes(), db.read() as s:
             if not (pid := _project(s, name, args)):
@@ -66,8 +93,11 @@ def record(session: str, client: str, name: str, args: dict, at: int) -> None:
                 if f.tell() and os.pread(f.fileno(), 1, f.tell() - 1) != b"\n":
                     f.write(b"\n")
                 f.write(json.dumps(op).encode() + b"\n")
+            wrote = True
     except (OSError, Refused):
         traceback.print_exc()
+    if wrote:
+        mark_dirty()
 
 
 def _history():
@@ -111,6 +141,8 @@ def _files(tool: str, ids: set[str]) -> dict[str, list[Path]]:
         "codex": (usage.CODEX, f"*/*/*/{prefix}*.jsonl"),
         "antigravity": (usage.AGY, "*/brain"),
     }[tool]
+    if not root.is_dir():
+        return {}
     base = root.resolve()
     paths = defaultdict(list)
     matches = root.glob(pattern)
@@ -270,50 +302,97 @@ def _collect(client: str, paths: list[Path] | None) -> tuple[list, str]:
     return result, ""
 
 
-def refresh() -> None:
-    """有且仅有一个后台写者。大文件 I/O 不持数据库锁，也不阻塞请求线程。"""
-    global _snapshot, _inputs
-    if not _scan.acquire(blocking=False):
-        return
+def _refresh_locked() -> None:
+    global _snapshot, _inputs, _clean_gen, _last_check_ms, _last_error_ms
+    with _scan:
+        try:
+            with _gen_lock:
+                target_gen = _dirty_gen
+            timelines = _timelines()
+            sources = _sources(timelines)
+            signature = _signature(timelines, sources)
+            if signature is not None and signature == _inputs:
+                with _gen_lock:
+                    _clean_gen = target_gen
+                    _last_check_ms = db.now()
+                    _last_error_ms = 0
+                return
+            measured, missing = defaultdict(list), []
+            had_error = False
+            for client, ops in timelines.items():
+                ops.sort(key=lambda op: op[0])
+                try:
+                    calls, reason = _collect(client, sources.get(client, []))
+                except (OSError, ValueError, RuntimeError):
+                    had_error = True
+                    signature = None
+                    calls, reason = [], "无法读取会话或用量缓存"
+                if reason:
+                    missing.append(({pid: at for at, pid in ops}, reason))
+                    continue
+                times = [at for at, _ in ops]
+                for call in calls:
+                    pos = max(0, bisect_right(times, call[0]) - 1)
+                    measured[ops[pos][1]].append(call)
+            # 首次写出缓存文件后补算摘要，避免下次再重算同一批输入。
+            if signature is None and not had_error:
+                signature = _signature(timelines, sources)
+            # 在后台构造前缀和，绩效页按天筛选只需每个项目二分查找一次。
+            for rows in measured.values():
+                rows.sort()
+                inp = cached = out = 0
+                for i, (at, x, c, y) in enumerate(rows):
+                    inp += x
+                    cached += c
+                    out += y
+                    rows[i] = (at, inp, cached, out)
+            if _snapshot != (measured, missing):
+                _snapshot = measured, missing
+                db.bump()
+            _inputs = signature
+            with _gen_lock:
+                _clean_gen = target_gen
+                _last_check_ms = db.now()
+                _last_error_ms = 0
+        except Exception:
+            with _gen_lock:
+                _last_error_ms = db.now()
+            raise
+
+
+def _refresh_soft() -> None:
     try:
-        timelines = _timelines()
-        sources = _sources(timelines)
-        signature = _signature(timelines, sources)
-        if signature is not None and signature == _inputs:
+        _refresh_locked()
+    except Exception:
+        traceback.print_exc()
+
+
+def refresh() -> None:
+    """有且仅有一个后台写者。大文件 I/O 不持数据库锁，并发请求合并为一次扫描。"""
+    _flight.run(_refresh_locked)
+
+
+def ensure_fresh(coalesce_ms: int = COALESCE_MS) -> None:
+    """按需刷新主会话用量，同批短窗口内不重复扫描；采集失败时写日志并沿用上次快照。"""
+    global _last_error_ms
+    if db._engine is None:
+        return
+    t = db.now()
+    with _gen_lock:
+        if _last_error_ms and 0 <= t - _last_error_ms < ERROR_COOLDOWN_MS:
             return
-        measured, missing = defaultdict(list), []
-        for client, ops in timelines.items():
-            ops.sort(key=lambda op: op[0])
-            try:
-                calls, reason = _collect(client, sources.get(client, []))
-            except (OSError, ValueError, RuntimeError):
-                signature = None
-                calls, reason = [], "无法读取会话或用量缓存"
-            if reason:
-                missing.append(({pid: at for at, pid in ops}, reason))
-                continue
-            times = [at for at, _ in ops]
-            for call in calls:
-                pos = max(0, bisect_right(times, call[0]) - 1)
-                measured[ops[pos][1]].append(call)
-        # 在后台构造前缀和，绩效页按天筛选只需每个项目二分查找一次。
-        for rows in measured.values():
-            rows.sort()
-            inp = cached = out = 0
-            for i, (at, x, c, y) in enumerate(rows):
-                inp += x
-                cached += c
-                out += y
-                rows[i] = (at, inp, cached, out)
-        if _snapshot != (measured, missing):
-            _snapshot = measured, missing
-            db.bump()
-        _inputs = signature
-    finally:
-        _scan.release()
+        if _clean_gen == _dirty_gen and 0 <= t - _last_check_ms < coalesce_ms:
+            return
+    try:
+        _flight.run(_refresh_soft)
+    except Exception:
+        with _gen_lock:
+            if not _last_error_ms:
+                _last_error_ms = db.now()
 
 
 def summary(project: str | None, cutoff: int, worker_net: int) -> dict:
+    ensure_fresh()
     measured, missing = _snapshot
     inp = cached = out = count = 0
     for pid, rows in measured.items():

@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 import httpx
-from dbos import DBOS, SetWorkflowID
+from dbos import DBOS
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -449,24 +449,24 @@ def add_run(s, r: Release, phase: str, by: str, *, main: str | None = None) -> t
 
 @DBOS.workflow()
 def deliver(n: int, roles: list[str]) -> None:
-    ok, touched, undone = True, False, None
-    for i, role in enumerate(roles):
-        if role == "always":
-            pl.run_step(n, i)
-        elif role == "undo":
-            if not ok and touched and undone is not False:
-                undone = pl.run_step(n, i)
-        elif ok:
-            touched = touched or role == "touch"
-            ok = pl.run_step(n, i)
-    follow = conclude(n, ok, touched, undone)
-    if follow:
-        launch(follow[0], follow[1])
+    with pl.pipeline_engine.workflow_scope():
+        ok, touched, undone = True, False, None
+        for i, role in enumerate(roles):
+            if role == "always":
+                pl.run_step(n, i)
+            elif role == "undo":
+                if not ok and touched and undone is not False:
+                    undone = pl.run_step(n, i)
+            elif ok:
+                touched = touched or role == "touch"
+                ok = pl.run_step(n, i)
+        follow = conclude(n, ok, touched, undone)
+        if follow:
+            launch(follow[0], follow[1])
 
 
 def launch(n: int, roles: list[str]) -> None:
-    with SetWorkflowID(f"RUN-{n}"):
-        DBOS.enqueue_workflow("release", deliver, n, roles)
+    pl.pipeline_engine.enqueue_release(n, deliver, roles)
 
 
 @DBOS.step()

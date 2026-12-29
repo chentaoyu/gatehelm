@@ -20,7 +20,7 @@ from dbos import DBOS
 from pydantic import StrictInt
 from sqlalchemy import select
 
-from . import core, queue_limits, run_manifest, step_admission
+from . import core, pipeline_engine, queue_limits, run_manifest, step_admission
 from . import git as g
 from . import verification_scope as vs
 from .config import DATA, PROJECTS, TOOLKITS, URL, Refused, digest
@@ -528,43 +528,38 @@ def _run_groups(n: int, groups: dict[str | None, list[int]]) -> bool:
 @DBOS.workflow()
 def verify(n: int, kinds: list[str]) -> None:
     """只按入队时固化的计划分组，未分组的旧工作流保持 DBOS 调用序列不变。"""
-    groups = {}
-    with read() as s:
-        for i, spec in s.execute(select(Step.i, Step.spec).where(Step.run == n).order_by(Step.i)):
-            if spec["do"] == "run":
-                groups.setdefault(spec.get("group"), []).append(i)
-    ok = prepared = True
-    for i, kind in enumerate(kinds):
-        if kind == "precheck" and not ok:  # 测试或前一个服务失败后只收集结果
-            continue
-        if kind not in ("collect", "precheck") and not prepared:
-            continue
-        if kind == "run" and any(groups):
-            ok = _run_groups(n, groups)
-            prepared = False  # 整组测试已执行，继续后面的构建和收集
-        elif not run_step(n, i):
-            ok = False
-            prepared = prepared and kind == "run"
-    finish(n, ok)
+    with pipeline_engine.workflow_scope():
+        groups = {}
+        with read() as s:
+            for i, spec in s.execute(select(Step.i, Step.spec).where(Step.run == n).order_by(Step.i)):
+                if spec["do"] == "run":
+                    groups.setdefault(spec.get("group"), []).append(i)
+        ok = prepared = True
+        for i, kind in enumerate(kinds):
+            if kind == "precheck" and not ok:  # 测试或前一个服务失败后只收集结果
+                continue
+            if kind not in ("collect", "precheck") and not prepared:
+                continue
+            if kind == "run" and any(groups):
+                ok = _run_groups(n, groups)
+                prepared = False  # 整组测试已执行，继续后面的构建和收集
+            elif not run_step(n, i):
+                ok = False
+                prepared = prepared and kind == "run"
+        finish(n, ok)
 
 
 def start_engine() -> None:
     step_admission.set_stopping(False)
     _stop_verification(recovered=step_admission.recover())
     queue_limits.recover_checkouts()
-    DBOS(config={"name": "agent-platform", "system_database_url": f"sqlite:///{DATA / 'pipeline.sqlite'}", "log_level": "WARNING",
-                 # 固定版本号，平台升级后仍能续跑升级前中断的流水线。改变步骤顺序或参数时必须加一
-                 "application_version": "1", "executor_id": "local"})
-    DBOS.listen_queues([queue_limits.READY, "release"])
-    DBOS.launch()
-    DBOS.register_queue(queue_limits.READY, polling_interval_sec=0.5)
-    DBOS.register_queue("release", worker_concurrency=1, polling_interval_sec=0.5)  # 部署逐个执行
+    pipeline_engine.start()
 
 
 def stop_engine() -> None:
     queue_limits.stop()
     step_admission.set_stopping(True)
-    DBOS.destroy()
+    pipeline_engine.shutdown()
 
 
 # ---------- 命令 ----------
@@ -650,9 +645,11 @@ def relaunch_missing() -> None:
     with read() as s:
         todo = [(r.n, [x.spec["role"] for x in s.scalars(select(Step).where(Step.run == r.n).order_by(Step.i))])
                 for r in s.scalars(select(Run).where(Run.status == "运行中", Run.release.is_not(None)))]
-    for n, roles in todo:
-        if DBOS.get_workflow_status(f"RUN-{n}") is None:
-            launch_release(n, roles)
+    if todo:
+        with pipeline_engine.use():
+            for n, roles in todo:
+                if DBOS.get_workflow_status(f"RUN-{n}") is None:
+                    launch_release(n, roles)
     queue_limits.start()
 
 
@@ -763,7 +760,7 @@ def _cleanup_cancelled(n: int, project: str) -> None:
                 _kill_group(proc.pid)
     _stop_verification(n)
     try:
-        DBOS.cancel_workflow(f"RUN-{n}")
+        pipeline_engine.cancel_workflow(f"RUN-{n}")
     except Exception:
         pass
     queue_limits.wake()

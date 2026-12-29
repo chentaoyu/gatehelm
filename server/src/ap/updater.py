@@ -110,6 +110,24 @@ def _save(data: Path, state: dict, *, retry: bool = False, **changes):
     tmp.replace(data / "update.json")
 
 
+def _notify_server(data: Path, port: int, reason: str, **fields) -> None:
+    """尽最大努力向运行中的平台服务发送更新事件，失败不影响更新事务。"""
+    with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+        token_path = data / "token"
+        if not token_path.is_file():
+            return
+        body = json.dumps({"reason": reason, **{k: v for k, v in fields.items() if v is not None}}, ensure_ascii=False).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            conn.request("POST", "/api/update-event", body=body, headers={
+                "Authorization": "Bearer " + token_path.read_text(),
+                "Content-Type": "application/json",
+            })
+            conn.getresponse().read()
+        finally:
+            conn.close()
+
+
 def status(data: Path) -> dict:
     state = _read(data)
     fields = ("status", "message", "current", "target", "updatedAt", "pid", "restored", "database", "retry")
@@ -264,6 +282,8 @@ def _update(status: bool, check: bool, auto: bool, proxy: str | None) -> dict:
     if auto and not latest["hasUpdate"]:
         return {"status": "latest", "current": APP_VERSION, "message": "当前已是最新版本"}
     if check or not latest["hasUpdate"]:
+        if check and latest["hasUpdate"]:
+            _notify_server(DATA, PORT, "check", target=latest["latest"])
         return {k: latest[k] for k in ("current", "latest", "hasUpdate")} | {
             "message": "发现新版" if latest["hasUpdate"] else "当前已是最新版本"}
     app = pkg_root.parent.parent.parent
@@ -292,6 +312,7 @@ def _update(status: bool, check: bool, auto: bool, proxy: str | None) -> dict:
                         # 初次检查空间等失败时还没有独立进程。恢复入口一旦就绪，交给 guard 处理。
                         if auto and not job.runner.exists():
                             job.save(f"更新未开始：{e}。稍后自动重试", status="failed", retry=True)
+                            _notify_server(DATA, PORT, "failed", status="failed", target=latest["latest"], frozen=False)
                         raise
             elif auto and not (DATA / "update-active").exists():
                 result = {"status": "waiting", "message": "其他更新正在准备中"}
@@ -512,6 +533,7 @@ class Job:
     def finish(self, message, status, **changes):
         self.save(message, status=status, frozen=False, launch=None, **changes)
         self.clean()
+        _notify_server(self.data, self.state["port"], status, status=status, target=self.state.get("target"), frozen=False)
 
     def clean(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -560,17 +582,20 @@ class Job:
                       f"若存在 {self.previous} 则用它还原 {self.venv}，核对 {self.data / 'backups'} 的本次升级前副本，"
                       f"排除故障后运行 {shlex.quote(str(self.runner))} retry 重新恢复并验版。",
                       status="manual", frozen=True, launch=None)
+            _notify_server(self.data, self.state["port"], "manual", status="manual", target=self.state.get("target"), frozen=True)
 
     def run(self):
         try:
             self.save("正在检查更新条件", pid=os.getpid())
             self.check()
             self.save("正在下载、校验并解包")
+            _notify_server(self.data, self.state["port"], "running", status="running", target=self.state.get("target"), frozen=False)
             self.install("prepare")
             runtime = self.staged / "Contents/Resources/runtime"
             if not (runtime / "VERSION").is_file() or not (runtime / "server/src/ap/cli.py").is_file():
                 raise BadPackage("安装包内容不完整，缺少运行时")
             self.save("正在复查运行中的工作", frozen=True)
+            _notify_server(self.data, self.state["port"], "running", status="running", target=self.state.get("target"), frozen=True)
             self.check()
             self.save("正在停止旧版服务", stopping=True)
             self.stop()

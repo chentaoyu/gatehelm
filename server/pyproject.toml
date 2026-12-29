@@ -1,6 +1,6 @@
 [project]
 name = "gatehelm"
-version = "1.5.8"
+version = "1.5.9"
 description = "Gatehelm（闸舵）：本地 AI 项目管理平台"
 requires-python = ">=3.12,<3.13"
 dependencies = [
