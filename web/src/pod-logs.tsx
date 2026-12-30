@@ -2,8 +2,11 @@ import { ReloadOutlined } from '@ant-design/icons'
 import { Alert, Button, Segmented, Select, Skeleton, Switch } from 'antd'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { stripAnsi } from './ansi'
+import { onStreamState } from './live'
+import { openEventStream } from './log-stream'
 import { Mark } from './parts'
 import { live } from './store'
+import { whileVisible } from './visibility'
 
 export interface PodInfo {
   name: string; kind: 'k8s' | 'docker'; phase: string; ready: string; restarts: number
@@ -24,11 +27,9 @@ function phaseTone(p: PodInfo): 'ok' | 'accent' | 'warn' | 'bad' | 'neutral' {
   return 'warn'
 }
 
-const FOLLOW_MS = 3000
-
 interface PanelProps { project: string; envKey: string; service: string }
 
-/** 只读 Pod / 容器实例列表与脱敏运行日志面板（支持 K8s kubectl logs / Docker logs、--previous 崩溃前日志与 3s 自动追踪） */
+/** 只读 Pod / 容器实例列表与脱敏运行日志面板（支持 K8s kubectl logs / Docker logs、--previous 崩溃前日志与按订阅流式跟随） */
 export function PodLogsPanel(props: PanelProps) {
   // 换服务或环境时整体重建：旧状态与在途请求随卸载一起丢弃
   return <ServicePodLogs key={`${props.project}/${props.envKey}/${props.service}`} {...props} />
@@ -45,12 +46,14 @@ function ServicePodLogs({ project, envKey, service }: PanelProps) {
   const [autoFollow, setAutoFollow] = useState<boolean>(false)
   const [log, setLog] = useState<{ target: string; data: LogPayload } | null>(null)
   const [loadingLog, setLoadingLog] = useState<boolean>(false)
+  const [followNote, setFollowNote] = useState<string>('')
   const [reloads, setReloads] = useState(0)
 
   const listReq = useRef<AbortController | null>(null)
   const logSeq = useRef(0)
-  /** 最近一次已经返回结果的请求目标，停止追踪时不必重拉 */
+  /** 最近一次已经返回结果的请求目标，停止跟随时不必重拉 */
   const settled = useRef('')
+  const followScroll = useRef(true)
   const preRef = useRef<HTMLPreElement>(null)
   const baseUrl = `/api/services/${encodeURIComponent(project)}/${encodeURIComponent(envKey)}/${encodeURIComponent(service)}`
 
@@ -93,49 +96,134 @@ function ServicePodLogs({ project, envKey, service }: PanelProps) {
 
   useEffect(() => {
     setLog(null)
+    setFollowNote('')
     settled.current = ''
+    followScroll.current = true
   }, [target])
+
+  const streaming = autoFollow && !showPrevious
 
   useEffect(() => {
     if (!live || !podName) return
     const wanted = `${target}#${reloads}`
-    if (!autoFollow && settled.current === wanted) { setLoadingLog(false); return }
-    const ac = new AbortController()
-    let timer: number | undefined
-    const stale = (mine: number) => ac.signal.aborted || mine !== logSeq.current
-    const failed = (error: string): LogPayload => ({ pod: podName, container, previous: showPrevious, tail, lines: 0, truncated: false, text: '', error })
-    const pull = async () => {
-      const mine = ++logSeq.current
-      setLoadingLog(true)
-      try {
-        const q = new URLSearchParams({
-          pod: podName,
-          tail: String(tail),
-          ...(container ? { container } : {}),
-          ...(showPrevious ? { previous: 'true' } : {}),
-        })
-        const r = await fetch(`${baseUrl}/logs?${q.toString()}`, { signal: ac.signal })
-        const body = await r.json() as LogPayload
-        if (stale(mine)) return
-        setLog({ target, data: r.ok ? body : failed(body.error || '拉取日志失败') })
-        requestAnimationFrame(() => {
-          if (preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight
-        })
-      } catch (e) {
-        if (!stale(mine)) setLog({ target, data: failed((e as Error).message) })
-      } finally {
-        if (!stale(mine)) {
-          settled.current = wanted
-          setLoadingLog(false)
-          if (autoFollow) later()
-        }
-      }
+    const scrollBottom = () => {
+      requestAnimationFrame(() => {
+        if (followScroll.current && preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight
+      })
     }
-    // 上一次完成后才开始计时：慢请求既不会被下一次作废，也不会堆积
-    const later = () => { timer = window.setTimeout(() => { if (document.hidden) later(); else void pull() }, FOLLOW_MS) }
-    void pull()
-    return () => { ac.abort(); window.clearTimeout(timer) }
-  }, [baseUrl, target, podName, container, showPrevious, tail, autoFollow, reloads])
+    const failed = (error: string): LogPayload => ({ pod: podName, container, previous: showPrevious, tail, lines: 0, truncated: false, text: '', error })
+
+    if (!streaming) {
+      setFollowNote('')
+      if (settled.current === wanted) { setLoadingLog(false); return }
+      const ac = new AbortController()
+      const mine = ++logSeq.current
+      const stale = () => ac.signal.aborted || mine !== logSeq.current
+      setLoadingLog(true)
+      const q = new URLSearchParams({
+        pod: podName,
+        tail: String(tail),
+        ...(container ? { container } : {}),
+        ...(showPrevious ? { previous: 'true' } : {}),
+      })
+      void (async () => {
+        try {
+          const r = await fetch(`${baseUrl}/logs?${q.toString()}`, { signal: ac.signal })
+          const body = await r.json() as LogPayload
+          if (stale()) return
+          setLog({ target, data: r.ok ? body : failed(body.error || '拉取日志失败') })
+          scrollBottom()
+        } catch (e) {
+          if (!stale()) setLog({ target, data: failed((e as Error).message) })
+        } finally {
+          if (!stale()) {
+            settled.current = wanted
+            setLoadingLog(false)
+          }
+        }
+      })()
+      return () => { ac.abort() }
+    }
+
+    // 实时跟随：仅页面可见且订阅期间保持一条只读跟随流；隐藏、切换、关闭或卸载立即断开并释放服务端跟随进程
+    return whileVisible(() => {
+      const mine = ++logSeq.current
+      let controller: AbortController | undefined
+      let ended = false
+      const q = new URLSearchParams({
+        pod: podName,
+        tail: String(tail),
+        ...(container ? { container } : {}),
+      })
+      const streamUrl = `${baseUrl}/logs/stream?${q.toString()}`
+      const apply = (raw: unknown) => {
+        const body = raw as Partial<LogPayload> | undefined
+        if (!body || typeof body.text !== 'string') return false
+        setLog({ target, data: body as LogPayload })
+        settled.current = wanted
+        setLoadingLog(false)
+        setFollowNote('')
+        scrollBottom()
+        return true
+      }
+      const connect = () => {
+        controller?.abort()
+        const ac = controller = new AbortController()
+        const stale = () => ac.signal.aborted || mine !== logSeq.current
+        setLoadingLog(true)
+        setFollowNote('')
+        void openEventStream(streamUrl, ac.signal, {
+          onEvent(event, raw) {
+            if (stale()) return
+            let body: unknown
+            try { body = JSON.parse(raw) } catch { return }
+            if (event === 'snapshot' || event === 'log') {
+              apply(body)
+            } else if (event === 'done') {
+              ended = true
+              apply(body)
+              setFollowNote('容器日志流已结束')
+            } else if (event === 'error') {
+              ended = true
+              const err = (body as { error?: string })?.error
+              setLog({ target, data: failed(err || '拉取日志失败') })
+              setLoadingLog(false)
+            }
+          },
+          onJson(data) {
+            if (stale()) return
+            ended = true
+            if (!apply(data)) setLoadingLog(false)
+          },
+          onHttpError(status, message) {
+            if (stale()) return
+            ended = true
+            setLog({ target, data: failed(message || `日志跟随失败（HTTP ${status}）`) })
+            setLoadingLog(false)
+          },
+          onError() {
+            if (stale()) return
+            setLoadingLog(false)
+            if (!ended) setFollowNote('日志流已断开，等待服务恢复后自动重连')
+          },
+          onClose() {
+            if (stale()) return
+            setLoadingLog(false)
+            if (!ended) setFollowNote('日志流已断开，等待服务恢复后自动重连')
+          },
+        })
+      }
+      const unsub = onStreamState((connected) => {
+        if (connected && !ended) connect()
+      })
+      connect()
+      return () => {
+        ended = true
+        unsub()
+        controller?.abort()
+      }
+    })
+  }, [baseUrl, target, podName, container, showPrevious, tail, streaming, reloads])
 
   if (pods === undefined) return <Skeleton active paragraph={{ rows: 4 }} />
   if (unsupported) return <Alert type="info" showIcon title="无容器/Pod 运行实例" description={unsupported} />
@@ -178,13 +266,14 @@ function ServicePodLogs({ project, envKey, service }: PanelProps) {
                 </label>
               )}
             </div>
-            <label className="meta" style={{ cursor: 'pointer' }}>
-              <Switch size="small" checked={autoFollow} onChange={setAutoFollow} />
-              <span>3s 追踪</span>
+            <label className="meta" style={{ cursor: showPrevious ? 'not-allowed' : 'pointer' }} title={showPrevious ? '崩溃前日志为静态历史，不支持实时跟随' : undefined}>
+              <Switch size="small" checked={streaming} disabled={showPrevious} onChange={setAutoFollow} />
+              <span>实时跟随</span>
             </label>
           </div>
 
           {logData?.notice && <Alert type="info" showIcon title={logData.notice} />}
+          {followNote && !logData?.error && <Alert type="info" showIcon title={followNote} />}
           {logData?.error && <Alert type="error" showIcon title="拉取日志失败" description={logData.error} />}
           {!logData?.error && !logData?.notice && (
             <div>
@@ -192,7 +281,17 @@ function ServicePodLogs({ project, envKey, service }: PanelProps) {
                 <span className="mono muted">{podName}{container ? ` / ${container}` : ''}{showPrevious ? ' (--previous)' : ''}</span>
                 <span className="muted">{loadingLog || !logData ? '拉取中…' : `${logData.lines} 行${logData.truncated ? '（已截断，敏感信息自动脱敏）' : ' · 已自动脱敏'}`}</span>
               </div>
-              <pre ref={preRef} className="log" tabIndex={0} aria-label="Pod 运行日志" style={{ maxHeight: 300 }}>
+              <pre
+                ref={preRef}
+                className="log"
+                tabIndex={0}
+                aria-label="Pod 运行日志"
+                style={{ maxHeight: 300 }}
+                onScroll={(e) => {
+                  const x = e.currentTarget
+                  followScroll.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40
+                }}
+              >
                 {logData ? (stripAnsi(logData.text) || '（暂无输出）') : '加载中…'}
               </pre>
             </div>

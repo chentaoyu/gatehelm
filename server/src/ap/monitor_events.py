@@ -49,7 +49,9 @@ class SingleFlight:
 @dataclass
 class MonitorBatch:
     check_dispatches: dict[int, tuple[bool, float]] = field(default_factory=dict)
-    watch_dispatches: dict[int, tuple[bool, float]] = field(default_factory=dict)
+    watch_dispatches: dict[int, tuple[bool, float, dict | None]] = field(default_factory=dict)
+    activity_dispatches: dict[int, int] = field(default_factory=dict)
+    finishing_dispatches: set[int] = field(default_factory=set)
     removed_dispatches: set[int] = field(default_factory=set)
     unregistered_deadlines: dict[int, int] = field(default_factory=dict)
     tasks: set[str] = field(default_factory=set)
@@ -64,9 +66,12 @@ class MonitorBatch:
 _lock = threading.Lock()
 _monitor_wake = threading.Event()
 _coordinator_wake = threading.Event()
+_monitor_wake_hook = None
 
 _check_dispatches: dict[int, tuple[bool, float]] = {}
-_watch_dispatches: dict[int, tuple[bool, float]] = {}
+_watch_dispatches: dict[int, tuple[bool, float, dict | None]] = {}
+_activity_dispatches: dict[int, int] = {}
+_finishing_dispatches: set[int] = set()
 _removed_dispatches: set[int] = set()
 _unregistered_deadlines: dict[int, int] = {}
 _tasks: set[str] = set()
@@ -79,8 +84,25 @@ _health_clears: set[tuple[str, str]] = set()
 _coordinator_dirty = False
 
 
-def wake_monitor() -> None:
+def set_monitor_wake_hook(hook) -> None:
+    """注册 monitor 等待器（如 kqueue 唤醒管道），使所有唤醒零轮询即时送达。"""
+    global _monitor_wake_hook
+    with _lock:
+        _monitor_wake_hook = hook
+        already = _monitor_wake.is_set()
+    if already and hook is not None:
+        hook()
+
+
+def _signal_monitor() -> None:
     _monitor_wake.set()
+    hook = _monitor_wake_hook
+    if hook is not None:
+        hook()
+
+
+def wake_monitor() -> None:
+    _signal_monitor()
 
 
 def wake_coordinator() -> None:
@@ -91,7 +113,7 @@ def dispatch_prepared(n: int, deadline_ms: int) -> None:
     with _lock:
         _removed_dispatches.discard(n)
         _unregistered_deadlines[n] = deadline_ms
-    _monitor_wake.set()
+    _signal_monitor()
 
 
 def dispatch_started(n: int, registered: bool, *, started_live: bool = True) -> None:
@@ -104,16 +126,18 @@ def dispatch_started(n: int, registered: bool, *, started_live: bool = True) -> 
             live = started_live or (prev[0] if prev else False)
             _check_dispatches[n] = (live, 0.0)
     if registered:
-        _monitor_wake.set()
+        _signal_monitor()
 
 
 def dispatch_failed(n: int) -> None:
     with _lock:
         _check_dispatches.pop(n, None)
         _watch_dispatches.pop(n, None)
+        _activity_dispatches.pop(n, None)
+        _finishing_dispatches.discard(n)
         _unregistered_deadlines.pop(n, None)
         _removed_dispatches.add(n)
-    _monitor_wake.set()
+    _signal_monitor()
 
 
 def dispatch_ended(n: int) -> None:
@@ -121,24 +145,37 @@ def dispatch_ended(n: int) -> None:
         _removed_dispatches.discard(n)
         _unregistered_deadlines.pop(n, None)
         _watch_dispatches.pop(n, None)
+        _finishing_dispatches.discard(n)
         prev = _check_dispatches.get(n)
         _check_dispatches[n] = (prev[0] if prev else False, 0.0)
-    _monitor_wake.set()
+    _signal_monitor()
 
 
 def dispatch_finishing(n: int, delay_s: float = 0.25) -> None:
     ready = time.monotonic() + max(0.0, delay_s)
     with _lock:
         _removed_dispatches.discard(n)
+        _finishing_dispatches.add(n)
         prev = _check_dispatches.get(n)
         live = prev[0] if prev else True
         at = min(prev[1], ready) if prev else ready
         _check_dispatches[n] = (live, at)
-    _monitor_wake.set()
+    _signal_monitor()
 
 
-def dispatch_watch(n: int, *, started_live: bool = True, delay_s: float = 0.0) -> None:
-    """将已核实为活跃的派工纳入定向采样，不立即重复核实。"""
+def dispatch_activity(n: int, at_ms: int | None = None) -> None:
+    """复用 Worker 平台命令回执作为活跃心跳，推进静默截止并唤醒已停泊的异常监听。"""
+    ts = int(time.time() * 1000) if at_ms is None else at_ms
+    with _lock:
+        _removed_dispatches.discard(n)
+        prev = _activity_dispatches.get(n, 0)
+        if ts >= prev:
+            _activity_dispatches[n] = ts
+    _signal_monitor()
+
+
+def dispatch_watch(n: int, *, started_live: bool = True, delay_s: float = 0.0, snapshot: dict | None = None) -> None:
+    """将已核实为活跃的派工纳入定向监控，同步最新内存快照而不立即重复核实。"""
     next_at = time.monotonic() + max(0.0, delay_s)
     with _lock:
         _removed_dispatches.discard(n)
@@ -146,17 +183,20 @@ def dispatch_watch(n: int, *, started_live: bool = True, delay_s: float = 0.0) -
         if n not in _check_dispatches:
             prev = _watch_dispatches.get(n)
             live = started_live or (prev[0] if prev else False)
-            _watch_dispatches[n] = (live, min(prev[1], next_at) if prev else next_at)
-    _monitor_wake.set()
+            snap = snapshot if snapshot is not None else (prev[2] if prev else None)
+            _watch_dispatches[n] = (live, min(prev[1], next_at) if prev else next_at, snap)
+    _signal_monitor()
 
 
 def dispatch_settled(n: int) -> None:
     with _lock:
         _check_dispatches.pop(n, None)
         _watch_dispatches.pop(n, None)
+        _activity_dispatches.pop(n, None)
+        _finishing_dispatches.discard(n)
         _unregistered_deadlines.pop(n, None)
         _removed_dispatches.add(n)
-    _monitor_wake.set()
+    _signal_monitor()
 
 
 def task_dispatches_changed(task: str | None) -> None:
@@ -164,7 +204,7 @@ def task_dispatches_changed(task: str | None) -> None:
         return
     with _lock:
         _tasks.add(task)
-    _monitor_wake.set()
+    _signal_monitor()
 
 
 def lease_updated(project: str, expires_at_ms: int) -> None:
@@ -173,7 +213,7 @@ def lease_updated(project: str, expires_at_ms: int) -> None:
     with _lock:
         _lease_removals.discard(project)
         _lease_updates[project] = expires_at_ms
-    _monitor_wake.set()
+    _signal_monitor()
 
 
 def lease_released(project: str) -> None:
@@ -182,7 +222,7 @@ def lease_released(project: str) -> None:
     with _lock:
         _lease_updates.pop(project, None)
         _lease_removals.add(project)
-    _monitor_wake.set()
+    _signal_monitor()
 
 
 def health_needed(project: str | None = None) -> None:
@@ -192,7 +232,7 @@ def health_needed(project: str | None = None) -> None:
             _health_projects.add(project)
         else:
             _health_all = True
-    _monitor_wake.set()
+    _signal_monitor()
 
 
 def health_recheck_updated(delays: dict[tuple[str, str], float], clears: set[tuple[str, str]]) -> None:
@@ -206,7 +246,7 @@ def health_recheck_updated(delays: dict[tuple[str, str], float], clears: set[tup
         for k, delay_s in delays.items():
             _health_clears.discard(k)
             _health_rechecks[k] = mono + max(0.0, delay_s)
-    _monitor_wake.set()
+    _signal_monitor()
 
 
 def coordinator_dirty() -> None:
@@ -216,21 +256,39 @@ def coordinator_dirty() -> None:
     _coordinator_wake.set()
 
 
+def _command_project(name: str, args: dict) -> str | None:
+    project = args.get("project")
+    if isinstance(project, str) and project:
+        return project
+    if name == "topic_merge":
+        topic = args.get("topic")
+        if isinstance(topic, str) and topic:
+            from sqlalchemy import select
+
+            from .db import Topic, read
+
+            with read() as s:
+                return s.scalar(select(Topic.project).where(Topic.id == topic))
+    return None
+
+
 def on_command(name: str, args: dict) -> None:
     """复用 api.py 在主会话命令成功后的现有回调点，触发必要的定向唤醒。"""
     if not name:
         return
     if name in ("submit", "review"):
         task_dispatches_changed(args.get("task"))
-    elif name in ("deploy", "rollback", "release_cancel", "topic_merge"):
-        from . import services
+    elif name == "topic_merge":
+        if project := _command_project(name, args):
+            from . import service_events
 
-        services.wake()
+            service_events.notify_project(project)
     elif name == "trust":
-        from . import services
+        if project := _command_project(name, args):
+            from . import service_events
 
-        services.wake()
-        health_needed(args.get("project"))
+            service_events.notify_project(project)
+            health_needed(project)
 
 
 def drain_monitor() -> MonitorBatch:
@@ -239,6 +297,8 @@ def drain_monitor() -> MonitorBatch:
         batch = MonitorBatch(
             check_dispatches=dict(_check_dispatches),
             watch_dispatches=dict(_watch_dispatches),
+            activity_dispatches=dict(_activity_dispatches),
+            finishing_dispatches=set(_finishing_dispatches),
             removed_dispatches=set(_removed_dispatches),
             unregistered_deadlines=dict(_unregistered_deadlines),
             tasks=set(_tasks),
@@ -251,6 +311,8 @@ def drain_monitor() -> MonitorBatch:
         )
         _check_dispatches.clear()
         _watch_dispatches.clear()
+        _activity_dispatches.clear()
+        _finishing_dispatches.clear()
         _removed_dispatches.clear()
         _unregistered_deadlines.clear()
         _tasks.clear()
@@ -262,6 +324,10 @@ def drain_monitor() -> MonitorBatch:
         _health_clears.clear()
         _monitor_wake.clear()
         return batch
+
+
+def monitor_pending() -> bool:
+    return _monitor_wake.is_set()
 
 
 def consume_coordinator() -> bool:
@@ -287,15 +353,17 @@ def wait_coordinator(stop_event: threading.Event, timeout: float | None = None) 
 
 
 def notify_stop() -> None:
-    _monitor_wake.set()
+    _signal_monitor()
     _coordinator_wake.set()
 
 
 def reset() -> None:
-    global _health_all, _coordinator_dirty
+    global _health_all, _coordinator_dirty, _monitor_wake_hook
     with _lock:
         _check_dispatches.clear()
         _watch_dispatches.clear()
+        _activity_dispatches.clear()
+        _finishing_dispatches.clear()
         _removed_dispatches.clear()
         _unregistered_deadlines.clear()
         _tasks.clear()
@@ -308,3 +376,4 @@ def reset() -> None:
         _coordinator_dirty = False
         _monitor_wake.clear()
         _coordinator_wake.clear()
+        _monitor_wake_hook = None

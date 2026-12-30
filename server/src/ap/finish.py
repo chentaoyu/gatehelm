@@ -128,9 +128,12 @@ def _merge(result: dict, current: dict | None, no_deploy: bool, deadline: float)
         status = current["status"]
         if status in ("合并中", "验证中"):
             if status == "合并中":
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise Refused("等待合并超时，请重试原命令", next=f"ap topic show {topic}")
-                time.sleep(min(1, max(0, deadline - time.monotonic())))
+                waited = cli.wait_integration(result["integration"], remaining, fail=_refuse)
+                if waited["status"] == "合并中":
+                    raise Refused("等待合并超时，请重试原命令", next=f"ap topic show {topic}")
             else:
                 result["stage"] = "集成验证"
                 _wait(result, current["run"], deadline)

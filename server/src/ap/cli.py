@@ -56,17 +56,22 @@ def _connection_refused(error: BaseException) -> bool:
     return False
 
 
+def _headers() -> dict[str, str]:
+    headers = {"Authorization": f"Bearer {TOKEN.read_text()}", "X-AP-Actor": quote(os.environ.get("AP_ACTOR", "主会话"))}
+    if WORKER:
+        headers["X-AP-Worker"] = "1"
+    else:
+        headers["X-AP-Session"] = quote(_session_id())
+        from .usage import client_session
+        if client := client_session():
+            headers["X-AP-Client-Session"] = quote(client, safe="")
+    return headers
+
+
 def request(method: str, path: str, *, fail=out, **kwargs) -> dict:
     import httpx
     try:
-        headers = {"Authorization": f"Bearer {TOKEN.read_text()}", "X-AP-Actor": quote(os.environ.get("AP_ACTOR", "主会话"))}
-        if WORKER:
-            headers["X-AP-Worker"] = "1"
-        else:
-            headers["X-AP-Session"] = quote(_session_id())
-            from .usage import client_session
-            if client := client_session():
-                headers["X-AP-Client-Session"] = quote(client, safe="")
+        headers = _headers()
         for attempt in range(2):
             started = time.time_ns()
             try:
@@ -638,15 +643,40 @@ def queue_config_cmd(total: Annotated[int | None, typer.Option(help="全平台�
 
 
 def wait_for(run: str, seconds: float, *, release=False, fail=out) -> dict:
-    end, last = time.monotonic() + seconds, None
-    while True:
-        r = call("release_status", release=run, fail=fail) if release else call("run_status", run=run, fail=fail)
-        if r["status"] not in ("运行中", "准备中", "部署中", "退回中") or time.monotonic() >= end:
-            return r
+    from . import wait
+
+    last = None
+
+    def on_queue(r: dict) -> None:
+        nonlocal last
         if r.get("queue") and r["queue"] != last:
             last = r["queue"]
             print(run, r["step"], file=sys.stderr, flush=True)
-        time.sleep(min(1, max(0, end - time.monotonic())))
+
+    return wait.wait_target(
+        "release" if release else "run",
+        run,
+        seconds,
+        url=URL,
+        data_dir=DATA,
+        headers_fn=_headers,
+        fail=fail,
+        on_queue=None if release else on_queue,
+    )
+
+
+def wait_integration(integration: str, seconds: float, *, fail=out) -> dict:
+    from . import wait
+
+    return wait.wait_target(
+        "integration",
+        integration,
+        seconds,
+        url=URL,
+        data_dir=DATA,
+        headers_fn=_headers,
+        fail=fail,
+    )
 
 
 @app.command()

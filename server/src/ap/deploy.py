@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from . import git as g
 from . import pipeline as pl
+from . import service_events
 from . import verification_scope as vs
 from .config import DATA, URL, Refused, digest, in_window, parse_config
 from .core import Actor, command, get, number, require_active, require_manager, trusted_config
@@ -447,19 +448,36 @@ def add_run(s, r: Release, phase: str, by: str, *, main: str | None = None) -> t
     return run.n, [x["role"] for x in steps]
 
 
+def _run_target(n: int) -> tuple[str, str] | None:
+    with read() as s:
+        run = s.get(Run, n)
+        r = s.get(Release, run.release) if run and run.release else None
+        return (r.project, r.env) if r else None
+
+
 @DBOS.workflow()
 def deliver(n: int, roles: list[str]) -> None:
     with pl.pipeline_engine.workflow_scope():
         ok, touched, undone = True, False, None
+        target: tuple[str, str] | None = None
         for i, role in enumerate(roles):
             if role == "always":
                 pl.run_step(n, i)
             elif role == "undo":
                 if not ok and touched and undone is not False:
                     undone = pl.run_step(n, i)
+                    if target is None:
+                        target = _run_target(n)
+                    if target:
+                        service_events.notify_env(*target)
             elif ok:
                 touched = touched or role == "touch"
                 ok = pl.run_step(n, i)
+                if role == "touch":
+                    if target is None:
+                        target = _run_target(n)
+                    if target:
+                        service_events.notify_env(*target)
         follow = conclude(n, ok, touched, undone)
         if follow:
             launch(follow[0], follow[1])
@@ -517,10 +535,9 @@ def conclude(n: int, ok: bool, touched: bool, undone: bool | None) -> list | Non
             settle_live(s, r.project, r.env)
         r.updated_at = now()
         log(s, r.project, text, category="系统", actor="流水线")
-        project = r.project
+        project, env, need_health = r.project, r.env, run.phase in ("部署", "退回")
     pl.clean_run(n, project)
-    from .services import wake
-    wake()
+    service_events.notify_env(project, env, health=need_health)
     return follow
 
 
@@ -676,6 +693,7 @@ def release_inspected(actor: Actor, project: str, env: str, x: dict, note: str, 
     if not result:
         raise ReleaseBlocked("不能部署", missing)
     launch(n, roles)
+    service_events.notify_env(project, env)
     return result
 
 
@@ -717,10 +735,10 @@ def deploy(actor: Actor, release: str, migration_rollback: str | None = None, ba
         r.note = f"{r.note} {proof}".strip()
         r.status = "部署中"
         n, roles = add_run(s, r, "部署", actor.label)
-        log(s, r.project, f"批准部署 {release}：{r.commit[:7]} → {e.get('name') or r.env} {proof}", source=actor.source, actor=actor.label)
+        project, env = r.project, r.env
+        log(s, project, f"批准部署 {release}：{r.commit[:7]} → {e.get('name') or env} {proof}", source=actor.source, actor=actor.label)
     launch(n, roles)
-    from .services import wake
-    wake()
+    service_events.notify_env(project, env)
     return {"release": release, "run": f"RUN-{n}", "evidence": proof, **backup}
 
 
@@ -740,8 +758,10 @@ def rollback(actor: Actor, release: str, reason: str) -> dict:
             raise Refused("请写明退回原因")
         r.status = "退回中"
         n, roles = add_run(s, r, "退回", actor.label)
-        log(s, r.project, f"退回 {release}：{reason.strip()[:300]}", source=actor.source, actor=actor.label)
+        project, env = r.project, r.env
+        log(s, project, f"退回 {release}：{reason.strip()[:300]}", source=actor.source, actor=actor.label)
     launch(n, roles)
+    service_events.notify_env(project, env)
     return {"release": release, "run": f"RUN-{n}"}
 
 
@@ -753,8 +773,11 @@ def release_cancel(actor: Actor, release: str) -> dict:
             raise Refused(f"{release} 是“{r.status}”，不能取消")
         require_manager(actor)
         r.status, r.updated_at = "已取消", now()
-        log(s, r.project, f"取消 {release}", source=actor.source, actor=actor.label)
-        return {"release": release, "status": r.status}
+        project, env = r.project, r.env
+        log(s, project, f"取消 {release}", source=actor.source, actor=actor.label)
+        result = {"release": release, "status": r.status}
+    service_events.notify_env(project, env)
+    return result
 
 
 @command

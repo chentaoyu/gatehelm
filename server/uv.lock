@@ -133,7 +133,7 @@ wheels = [
 
 [[package]]
 name = "gatehelm"
-version = "1.5.9"
+version = "1.5.10"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

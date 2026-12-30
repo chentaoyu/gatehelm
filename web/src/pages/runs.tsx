@@ -3,8 +3,9 @@ import { Link, useParams } from '@tanstack/react-router'
 import { Alert, Button, Card, Image, Result, Table } from 'antd'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { stripAnsi } from '../ansi'
+import { openEventStream } from '../log-stream'
 import { clock, day } from '../model'
-import { readRunStatus } from '../live'
+import { onStreamState, readRunStatus } from '../live'
 import { RUN, bytes, missingForVerify, queueLabel, receipt, type Artifact, type Run, type StepState } from '../pipeline'
 import { Mark, SourceTag } from '../parts'
 import { live, useScoped, useStore } from '../store'
@@ -65,33 +66,79 @@ export function TextFile({ a }: { a: Artifact }) {
   return <pre className="log" tabIndex={0} aria-label={a.name}>{text ?? '正在读取…'}</pre>
 }
 
-/** 正在执行的步骤的日志，每 2 秒刷新。停在末尾时自动跟随，向上翻看时不打断 */
+interface LiveLogData {
+  step: string
+  text: string
+  bytes: number
+}
+
+/** 正在执行的步骤的日志，经原生文件变更与状态事件流推送。停在末尾时自动跟随，向上翻看时不打断 */
 export function LiveLog({ id, step }: { id: string; step?: number }) {
-  const url = `/api/runs/${id}/log${step === undefined ? '' : `?step=${step}`}`
+  const url = `/api/runs/${id}/log/stream${step === undefined ? '' : `?step=${step}`}`
   return <LogTail key={url} url={url} />
 }
 
 function LogTail({ url }: { url: string }) {
-  const [log, setLog] = useState<{ step: string; text: string; bytes: number }>()
+  const [log, setLog] = useState<LiveLogData>()
+  const [notice, setNotice] = useState('')
   const box = useRef<HTMLPreElement>(null)
   const follow = useRef(true)
   const previous = useRef<string>(undefined)
   useEffect(() => whileVisible(() => {
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    const load = async () => {
-      try {
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
-        const r = await fetch(url, { cache: 'no-store', signal })
-        if (r.ok) {
-          const data = await r.json()
-          if (!signal.aborted) setLog(data)
-        }
-      } catch { /* 下次轮询重试，保留已经读到的日志 */ }
-      if (!controller.signal.aborted) timer = setTimeout(load, 2000)
+    let controller: AbortController | undefined
+    let ended = false
+    const apply = (raw: unknown) => {
+      const data = raw as Partial<LiveLogData> | undefined
+      if (!data || typeof data.text !== 'string') return false
+      setLog({ step: typeof data.step === 'string' ? data.step : '', text: data.text, bytes: typeof data.bytes === 'number' ? data.bytes : 0 })
+      setNotice('')
+      return true
     }
-    void load()
-    return () => { controller.abort(); clearTimeout(timer) }
+    const connect = () => {
+      controller?.abort()
+      const ac = controller = new AbortController()
+      void openEventStream(url, ac.signal, {
+        onEvent(event, raw) {
+          if (ac.signal.aborted) return
+          let payload: unknown
+          try { payload = JSON.parse(raw) } catch { return }
+          if (event === 'snapshot' || event === 'log') {
+            apply(payload)
+          } else if (event === 'done') {
+            ended = true
+            apply(payload)
+          } else if (event === 'error') {
+            const msg = (payload as { error?: string })?.error
+            setNotice(msg || '实时日志流读取失败')
+          }
+        },
+        onJson(data) {
+          if (ac.signal.aborted) return
+          ended = true
+          if (!apply(data)) setNotice('当前后台不支持运行日志流式推送')
+        },
+        onHttpError(status, message) {
+          if (ac.signal.aborted) return
+          ended = true
+          setNotice(message || `实时日志请求失败（HTTP ${status}）`)
+        },
+        onError() {
+          if (!ac.signal.aborted && !ended) setNotice('实时日志连接已断开，等待服务恢复后自动续连')
+        },
+        onClose() {
+          if (!ac.signal.aborted && !ended) setNotice('实时日志连接已断开，等待服务恢复后自动续连')
+        },
+      })
+    }
+    const unsub = onStreamState((connected) => {
+      if (connected && !ended) connect()
+    })
+    connect()
+    return () => {
+      ended = true
+      unsub()
+      controller?.abort()
+    }
   }), [url])
   useLayoutEffect(() => {
     if (previous.current !== log?.step) follow.current = true
@@ -100,6 +147,7 @@ function LogTail({ url }: { url: string }) {
   }, [log])
   return (
     <Card size="small" title={`实时日志${log?.step ? ` · ${log.step}` : ''}`} extra={<span className="muted">{log ? `${bytes(log.bytes)}，显示末尾` : ''}</span>}>
+      {notice && <Alert type="warning" showIcon title={notice} style={{ marginBottom: 8 }} />}
       <pre ref={box} className="log" tabIndex={0} aria-label="实时日志" onScroll={(e) => { const x = e.currentTarget; follow.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40 }}>{stripAnsi(log?.text ?? '') || '还没有输出'}</pre>
     </Card>
   )

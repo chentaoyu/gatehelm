@@ -2,9 +2,11 @@
 from datetime import UTC, datetime
 from typing import Literal
 
+from pydantic import StrictInt
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from . import dispatch_quota
 from .config import Refused
 from .core import Actor, command, dispatches, get
 from .db import Dispatch, PoolPolicy, Project, Task, bump, log, now, read, tx
@@ -370,9 +372,61 @@ def pool_config(actor: Actor, pool: str, min_remaining_pct: float | None = None,
 
 
 @command
-def route(actor: Actor, task: str, review: bool = False, role: str = "general", quota_pools: list[dict] | None = None,
-          model: str | None = None, quota_at: int | None = None, quota_failed: bool = False) -> dict:
-    """只读试算最佳模型与额度池。"""
-    quota = snapshot(quota_pools, quota_at, quota_failed, cache=True)
+def route(actor: Actor, task: str = "", review: bool = False, role: str = "general", quota_pools: list[dict] | None = None,
+          model: str | None = None, quota_at: int | None = None, quota_failed: bool = False,
+          shadow: bool | None = None, replay: bool = False, project: str | None = None,
+          dispatch: str | None = None, topic: str | None = None, policy_version: str | None = None,
+          snapshot: dict | None = None, allow_synthetic: bool = False, limit: StrictInt = 20) -> dict:
+    """只读试算最佳模型与额度池；支持附加有界影子摘要及主会话只读离线回放。"""
+    if replay:
+        from . import replay as replay_mod
+
+        return replay_mod.run_replay(
+            actor,
+            project=project,
+            task=task or None,
+            dispatch=dispatch,
+            topic=topic,
+            policy_version=policy_version,
+            snapshot=snapshot,
+            allow_synthetic=allow_synthetic,
+            limit=limit,
+        )
+    if any(x is not None for x in (project, dispatch, topic, policy_version, snapshot)):
+        raise Refused("project、dispatch、topic、policy_version、snapshot 仅用于 replay=true 离线回放")
+    if not task or not task.strip():
+        raise Refused("请提供任务编号 task，或设 replay=true 进入离线回放")
+    quota = dispatch_quota.snapshot(quota_pools, quota_at, quota_failed, cache=True)
     with read() as s:
-        return recommend(s, task, review=review, role=role, quota=quota, override=model)
+        trace: dict = {}
+        result = recommend(s, task, review=review, role=role, quota=quota, override=model, trace=trace)
+        t = s.get(Task, task)
+        if t is None:
+            return result
+        from . import shadow as shadow_mod
+        from .quota_forecast import POLICY_VERSION
+
+        attach, skip_reason = shadow_mod.should_attach(actor, t.project, shadow=shadow, allow_synthetic=allow_synthetic)
+        if attach:
+            try:
+                result["shadow"] = shadow_mod.evaluate_route_shadow(
+                    s,
+                    result,
+                    trace,
+                    task_id=task,
+                    review=review,
+                    role=role,
+                    allow_synthetic=allow_synthetic,
+                )
+            except Exception:
+                result["shadow"] = shadow_mod.shadow_error_summary(POLICY_VERSION)
+        elif shadow is True:
+            result["shadow"] = {
+                "enabled": False,
+                "status": "skipped",
+                "policyVersion": POLICY_VERSION,
+                "reason": skip_reason,
+                "appliedToDecision": False,
+                "sideEffects": {"writesPerformed": 0, "extraQuotaCalls": 0, "dispatchesTriggered": 0},
+            }
+        return result

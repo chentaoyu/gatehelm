@@ -1,20 +1,34 @@
-"""后台核实：按事件与单次到期驱动采集用量、检查运行中 Worker 与按需刷新额度/模型。只读 Orca 和会话文件，从不启动、停止或重派 Worker。"""
+"""后台核实：按事件、会话文件变更与单次到期驱动采集用量、轻量探活与按需刷新额度/模型。只读 Orca 和会话文件，从不启动、停止或重派 Worker。"""
 import os
 import subprocess
 import threading
 import time
 import traceback
-from dataclasses import dataclass
+from pathlib import Path
 
 from sqlalchemy import or_, select
 
-from . import coordinator_usage, models, monitor_events, routing, usage
+from . import coordinator_usage, models, monitor_events, monitor_watch, monitor_watch_usage, routing, usage
 from . import git as g
 from .config import Refused
 from .core import Actor, command, get, number, trusted_config
 from .db import Dispatch, Lease, ModelCatalog, Project, Release, Task, bump, log, now, read, tx
 from .deploy import probe
 from .dispatch_decision import verify_running
+from .monitor_watch import (
+    TERMINAL_PROBLEMS as TERMINAL_PROBLEMS,
+)
+from .monitor_watch import (
+    SessionWatcher,
+    Settle,
+    Watch,
+    advance_unchanged_liveness,
+    apply_dispatch_result,
+    is_parkable_problem,
+    is_unknown_status,
+    mark_dirty_dispatches,
+    merge_batch_dispatches,
+)
 from .workers import START_UNKNOWN, find, orca, pools
 
 EVERY = int(os.environ.get("AP_CHECK_SECONDS", "60"))
@@ -28,12 +42,7 @@ QUOTA_ERROR_COOLDOWN_MS = 3_000
 MODEL_FRESH_MS = 21_600_000
 MODEL_ERROR_COOLDOWN_MS = 3_000
 USAGE_COALESCE_S = 2.0
-TERMINAL_PROBLEMS = frozenset({
-    "已退出，没有交付",
-    "在 Orca 里已停止或失败，没有交付",
-    "已向 Orca 报告完成，但没有在平台交付",
-    "启动后没有登记结果",
-})
+_UNSET = object()
 
 quota: dict = {"pools": [], "at": 0, "error": None}
 _last_quota_phase: list[tuple[bool, bool]] = []
@@ -48,36 +57,16 @@ _quota_flight = monitor_events.SingleFlight()
 _models_flight = monitor_events.SingleFlight()
 _usage_reconcile_lock = threading.Lock()
 _usage_reconcile_at: dict[int, float] = {}
-
-
-@dataclass
-class _Watch:
-    next_at: float
-    started_live: bool = False
-    confirm_left: int | None = None
-    unknown_streak: int = 0
-
-
-@dataclass
-class _Settle:
-    next_at: float
-    error_left: int | None = None
+_Watch = Watch
+_Settle = Settle
 
 
 def _is_parkable_problem(problem: str | None) -> bool:
-    return bool(problem and problem in TERMINAL_PROBLEMS)
+    return is_parkable_problem(problem)
 
 
 def _is_unknown_status(seen: dict | None, problem: str | None) -> bool:
-    if _is_parkable_problem(problem):
-        return False
-    if not seen:
-        return True
-    if seen.get("liveness") == "live":
-        return False
-    if str(seen.get("waitingOnHuman")).lower() == "true" or isinstance(seen.get("waitingOnHuman"), dict):
-        return False
-    return True
+    return is_unknown_status(seen, problem)
 
 
 def _resolve_problem(current: str | None, seen: dict | None, idle: int) -> str | None:
@@ -144,8 +133,15 @@ def look(ref: str) -> dict | None:
             "waitingOnHuman": x.get("waitingOnHuman")}
 
 
-def _check_detail(n: int, *, fresh: bool = False) -> tuple[dict | None, dict | None]:
-    """核实一次派工并返回 (Orca 状态, 收敛信息)。无字段变化时不开启写事务、不重写同值数据。"""
+def _check_detail(
+    n: int,
+    *,
+    fresh: bool = False,
+    pre_seen=_UNSET,
+    bound_files: tuple[Path, ...] | list[Path] = (),
+    rediscover: bool = True,
+) -> tuple[dict | None, dict | None]:
+    """核实一次派工并返回 (Orca 状态, 收敛与缓存快照)。无字段变化时不开启写事务、不重写同值数据。"""
     with _check:
         with read() as s:
             row = s.execute(select(
@@ -164,13 +160,16 @@ def _check_detail(n: int, *, fresh: bool = False) -> tuple[dict | None, dict | N
             )
             return None, {"state": row.state, "ref": None, "unregistered_deadline": dl}
         ref, tool, task, since = row.ref, row.tool, row.task, row.started_at
-        seen = look(ref)
+        cwd = str(g.worktree(task))
+        seen = look(ref) if pre_seen is _UNSET else pre_seen
         must_fresh = fresh or (row.state != "running" and not row.settled)
         try:
-            u, usage_incomplete = usage.collect_with_status(tool, ref, str(g.worktree(task)), since, fresh=must_fresh)
+            u, usage_incomplete, found_files = usage.collect_targeted(
+                tool, ref, cwd, since, bound_files=bound_files, rediscover=rediscover, fresh=must_fresh,
+            )
         except Exception:
             traceback.print_exc()
-            u, usage_incomplete = None, True
+            u, usage_incomplete, found_files = None, True, list(bound_files)
         checked_at = now()
         verify_needed = (row.state == "running" and row.action == START_UNKNOWN and seen
                          and seen.get("liveness") == "live" and seen.get("state") == "running")
@@ -208,7 +207,6 @@ def _check_detail(n: int, *, fresh: bool = False) -> tuple[dict | None, dict | N
                         t = s.get(Task, d.task)
                         log(s, t.project, f"D-{n} {problem}，需要核实" if problem else f"D-{n} 恢复正常", task=t.id, category="Worker")
                     d.problem = problem
-                # 交付后 Worker 还会写完最后的报告，确认退出或 10 分钟不再变化后才停止采集
                 quiet_now = now() - max(d.last_beat, u.active_at if u else 0) > 600_000
                 if (not usage_incomplete) and d.state != "running" and not d.settled and ((seen or {}).get("liveness") == "exited" or quiet_now):
                     d.settled = True
@@ -218,18 +216,21 @@ def _check_detail(n: int, *, fresh: bool = False) -> tuple[dict | None, dict | N
                             d.tokens_missing = miss
                 changed = s.is_modified(d)
                 info = {
-                    "state": d.state, "ref": ref, "problem": d.problem, "settled": d.settled,
-                    "last_beat": d.last_beat, "active_at": u.active_at if u else 0,
-                    "tokens": d.tokens, "usage_changed": usage_changed, "usage_incomplete": usage_incomplete,
+                    "state": d.state, "ref": ref, "tool": tool, "task": task, "cwd": cwd, "started_at": since,
+                    "action": d.action, "problem": d.problem, "settled": d.settled, "last_beat": d.last_beat,
+                    "active_at": u.active_at if u else 0, "tokens": d.tokens, "tokens_missing": d.tokens_missing,
+                    "usage": d.usage, "usage_changed": usage_changed, "usage_incomplete": usage_incomplete,
+                    "bound_files": tuple(found_files), "seen": seen,
                 }
-            # 用量拆分或实际模型变化时总数可能相同。提交完成后才通知，避免看板先读到旧值。
             if changed:
                 bump()
         else:
             info = {
-                "state": row.state, "ref": ref, "problem": row.problem, "settled": row.settled,
-                "last_beat": row.last_beat, "active_at": u.active_at if u else 0,
-                "tokens": row.tokens, "usage_changed": usage_changed, "usage_incomplete": usage_incomplete,
+                "state": row.state, "ref": ref, "tool": tool, "task": task, "cwd": cwd, "started_at": since,
+                "action": row.action, "problem": row.problem, "settled": row.settled, "last_beat": row.last_beat,
+                "active_at": u.active_at if u else 0, "tokens": row.tokens, "tokens_missing": row.tokens_missing,
+                "usage": row.usage, "usage_changed": usage_changed, "usage_incomplete": usage_incomplete,
+                "bound_files": tuple(found_files), "seen": seen,
             }
         if info["settled"]:
             usage.forget(ref)
@@ -238,7 +239,7 @@ def _check_detail(n: int, *, fresh: bool = False) -> tuple[dict | None, dict | N
 
 def check(n: int) -> dict | None:
     """核实一次派工，返回 Orca 状态。读取在事务外进行，写入前重新确认派工没有变化。"""
-    seen, info = _check_detail(n, fresh=True)
+    seen, info = _check_detail(n, fresh=True, rediscover=True)
     if info and info["ref"]:
         if info["state"] != "running" and info["settled"]:
             monitor_events.dispatch_settled(n)
@@ -247,6 +248,7 @@ def check(n: int) -> dict | None:
                 n,
                 started_live=bool(seen and seen.get("liveness") == "live"),
                 delay_s=EVERY,
+                snapshot=info,
             )
     return seen
 
@@ -517,112 +519,41 @@ def _apply_dispatch_result(
     n: int,
     seen: dict | None,
     info: dict | None,
-    running: dict[int, _Watch],
-    settling: dict[int, _Settle],
+    running: dict[int, Watch],
+    settling: dict[int, Settle],
     unregistered_deadlines: dict[int, int],
     *,
     started_live: bool,
     mono: float,
+    watcher: SessionWatcher | None = None,
 ) -> None:
-    if not info:
-        running.pop(n, None)
-        settling.pop(n, None)
-        unregistered_deadlines.pop(n, None)
-        return
-    if not info["ref"]:
-        running.pop(n, None)
-        settling.pop(n, None)
-        if (dl := info.get("unregistered_deadline")) is not None:
-            unregistered_deadlines[n] = dl
-        else:
-            unregistered_deadlines.pop(n, None)
-        return
-    unregistered_deadlines.pop(n, None)
-    if info["state"] != "running":
-        running.pop(n, None)
-        if info["settled"]:
-            settling.pop(n, None)
-            return
-        last_activity = max(info["last_beat"], info["active_at"])
-        now_ms = now()
-        quiet_due = now_ms - last_activity > 600_000
-        if info.get("usage_incomplete") and ((seen or {}).get("liveness") == "exited" or quiet_due):
-            prev = settling.get(n)
-            left = CONFIRM_LOST_CHECKS if (prev is None or prev.error_left is None) else prev.error_left - 1
-            if left <= 0:
-                settling.pop(n, None)
-                usage.forget(info["ref"])
-                return
-            settling[n] = _Settle(next_at=mono + EVERY, error_left=left)
-            return
-        if (seen or {}).get("liveness") == "live":
-            settling[n] = _Settle(next_at=mono + EVERY)
-            return
-        wait_s = max(1.0, (last_activity + 600_000 - now_ms) / 1000.0 + 0.5)
-        settling[n] = _Settle(next_at=mono + wait_s)
-        return
-
-    settling.pop(n, None)
-    watch = running.get(n) or _Watch(next_at=mono + EVERY, started_live=started_live)
-    if started_live or (seen and seen.get("liveness") == "live" and seen.get("state") == "running"):
-        watch.started_live = True
-    problem = info["problem"]
-    if _is_parkable_problem(problem):
-        watch.unknown_streak = 0
-        if not watch.started_live:
-            running.pop(n, None)
-            usage.forget(info["ref"])
-            return
-        if watch.confirm_left is None:
-            watch.confirm_left = CONFIRM_LOST_CHECKS
-            watch.next_at = mono + EVERY
-            running[n] = watch
-            return
-        if info["usage_changed"]:
-            watch.confirm_left = max(watch.confirm_left, 2)
-            watch.next_at = mono + EVERY
-            running[n] = watch
-            return
-        watch.confirm_left -= 1
-        if watch.confirm_left <= 0:
-            running.pop(n, None)
-            usage.forget(info["ref"])
-            return
-        watch.next_at = mono + EVERY
-        running[n] = watch
-        return
-
-    if _is_unknown_status(seen, problem):
-        watch.confirm_left = None
-        if info["usage_changed"]:
-            watch.unknown_streak = 0
-            delay = float(EVERY)
-        else:
-            watch.unknown_streak += 1
-            mult = min(UNKNOWN_BACKOFF_MAX_MULT, 2 ** max(0, watch.unknown_streak - 2))
-            delay = float(EVERY) * mult
-        watch.next_at = mono + delay
-        running[n] = watch
-        return
-
-    watch.confirm_left = None
-    watch.unknown_streak = 0
-    watch.next_at = mono + EVERY
-    running[n] = watch
+    apply_dispatch_result(
+        n, seen, info, running, settling, unregistered_deadlines,
+        started_live=started_live, mono=mono, now_ms=now(), every=EVERY,
+        quiet_min=QUIET, unseen_min=UNSEEN, confirm_lost_checks=CONFIRM_LOST_CHECKS,
+        unknown_backoff_max_mult=UNKNOWN_BACKOFF_MAX_MULT, watcher=watcher,
+    )
 
 
 def _check_one(
     n: int,
-    running: dict[int, _Watch],
-    settling: dict[int, _Settle],
+    running: dict[int, Watch],
+    settling: dict[int, Settle],
     unregistered_deadlines: dict[int, int],
     *,
     started_live: bool,
     fallback_settling: bool = False,
+    watcher: SessionWatcher | None = None,
+    pre_seen=_UNSET,
+    bound_files: tuple[Path, ...] | list[Path] = (),
+    rediscover: bool = True,
+    fresh: bool = False,
 ) -> None:
     """按派工隔离异常：单项失败只推迟该项到下一周期重试，避免空转或阻断其他项。"""
     try:
-        seen, info = _check_detail(n)
+        seen, info = _check_detail(
+            n, fresh=fresh, pre_seen=pre_seen, bound_files=bound_files, rediscover=rediscover,
+        )
     except Exception:
         traceback.print_exc()
         next_at = time.monotonic() + EVERY
@@ -631,14 +562,91 @@ def _check_one(
         elif n in settling:
             settling[n].next_at = next_at
         elif fallback_settling:
-            settling[n] = _Settle(next_at=next_at)
+            settling[n] = Settle(n=n, next_at=next_at)
         else:
-            running[n] = _Watch(next_at=next_at, started_live=started_live)
+            running[n] = Watch(n=n, next_at=next_at, started_live=started_live)
         return
     _apply_dispatch_result(
         n, seen, info, running, settling, unregistered_deadlines,
-        started_live=started_live, mono=time.monotonic(),
+        started_live=started_live, mono=time.monotonic(), watcher=watcher,
     )
+
+
+def _probe_running_liveness(
+    w: Watch,
+    running: dict[int, Watch],
+    settling: dict[int, Settle],
+    unregistered_deadlines: dict[int, int],
+    watcher: SessionWatcher | None,
+) -> None:
+    """对活跃未停泊派工执行纯轻量 Orca 探活：无变化时不读写库、不访问会话文件、不刷新额度。"""
+    if not w.ref:
+        _check_one(w.n, running, settling, unregistered_deadlines, started_live=w.started_live, watcher=watcher)
+        return
+    try:
+        seen = look(w.ref)
+    except Exception:
+        traceback.print_exc()
+        w.next_at = time.monotonic() + EVERY
+        return
+    mono = time.monotonic()
+    idle = int((now() - w.last_beat) / 60000) if w.last_beat else 0
+    new_problem = _resolve_problem(w.problem, seen, idle)
+    verify_needed = bool(w.action == START_UNKNOWN and seen and seen.get("liveness") == "live" and seen.get("state") == "running")
+    if not verify_needed and seen == w.last_seen and new_problem == w.problem:
+        if advance_unchanged_liveness(
+            w, seen, mono, every=EVERY, quiet_min=QUIET, unseen_min=UNSEEN,
+            confirm_lost_checks=CONFIRM_LOST_CHECKS, unknown_backoff_max_mult=UNKNOWN_BACKOFF_MAX_MULT,
+        ):
+            running.pop(w.n, None)
+            usage.forget(w.ref)
+            if watcher is not None:
+                watcher.unwatch(w.n)
+        return
+    _check_one(
+        w.n, running, settling, unregistered_deadlines,
+        started_live=w.started_live, watcher=watcher, pre_seen=seen,
+        bound_files=w.bound_files, rediscover=not w.bound_files, fresh=_is_parkable_problem(new_problem),
+    )
+
+
+def _refresh_usage_only(
+    w: Watch,
+    running: dict[int, Watch],
+    settling: dict[int, Settle],
+    unregistered_deadlines: dict[int, int],
+    watcher: SessionWatcher | None,
+    *,
+    rediscover: bool,
+) -> None:
+    if monitor_watch_usage.refresh_running_usage(
+        w, watcher, rediscover=rediscover, check_lock=_check,
+        can_apply_usage=_can_apply_usage, quiet_min=QUIET, unseen_min=UNSEEN,
+    ):
+        _check_one(
+            w.n, running, settling, unregistered_deadlines,
+            started_live=w.started_live, fallback_settling=not w.parked and w.problem is None,
+            watcher=watcher, bound_files=w.bound_files,
+            rediscover=rediscover or not w.bound_files, fresh=True,
+        )
+
+
+def _refresh_settling_usage(
+    st: Settle,
+    running: dict[int, Watch],
+    settling: dict[int, Settle],
+    unregistered_deadlines: dict[int, int],
+    watcher: SessionWatcher | None,
+    *,
+    rediscover: bool,
+) -> None:
+    if monitor_watch_usage.refresh_settling_usage(
+        st, watcher, rediscover=rediscover, check_lock=_check, can_apply_usage=_can_apply_usage,
+    ):
+        _check_one(
+            st.n, running, settling, unregistered_deadlines,
+            started_live=False, fallback_settling=True, watcher=watcher,
+        )
 
 
 def _check_due_leases(leases: dict[str, int], now_ms: int) -> None:
@@ -704,43 +712,25 @@ def _check_due_unregistered(deadlines: dict[int, int], now_ms: int) -> None:
 
 
 def _next_timeout(
-    running: dict[int, _Watch],
-    settling: dict[int, _Settle],
+    running: dict[int, Watch],
+    settling: dict[int, Settle],
     delayed: dict[int, tuple[bool, float]],
     unregistered_deadlines: dict[int, int],
     leases: dict[str, int],
     health_rechecks: dict[tuple[str, str], float],
-    quota_next_at: float | None,
 ) -> float | None:
-    mono = time.monotonic()
-    now_ms = now()
-    waits: list[float] = []
-    for w in running.values():
-        waits.append(w.next_at - mono)
-    for st in settling.values():
-        waits.append(st.next_at - mono)
-    for _, ready_at in delayed.values():
-        waits.append(ready_at - mono)
-    for dl in unregistered_deadlines.values():
-        waits.append((dl - now_ms) / 1000.0)
-    for exp in leases.values():
-        waits.append((exp - now_ms) / 1000.0)
-    for ready_at in health_rechecks.values():
-        waits.append(ready_at - mono)
-    if quota_next_at is not None:
-        waits.append(quota_next_at - mono)
-    if not waits:
-        return None
-    earliest = min(waits)
-    return 0.0 if earliest <= 0 else max(0.05, earliest)
+    return monitor_watch.next_timeout(
+        running, settling, delayed, unregistered_deadlines, leases, health_rechecks, now(),
+    )
 
 
 def _bootstrap(
-    running: dict[int, _Watch],
-    settling: dict[int, _Settle],
+    running: dict[int, Watch],
+    settling: dict[int, Settle],
     unregistered_deadlines: dict[int, int],
     leases: dict[str, int],
     health_rechecks: dict[tuple[str, str], float],
+    watcher: SessionWatcher | None = None,
 ) -> None:
     with read() as s:
         todo = s.execute(select(
@@ -765,7 +755,7 @@ def _bootstrap(
     for n, is_settling in initial_checks:
         if _stop.is_set():
             return
-        _check_one(n, running, settling, unregistered_deadlines, started_live=False, fallback_settling=is_settling)
+        _check_one(n, running, settling, unregistered_deadlines, started_live=False, fallback_settling=is_settling, watcher=watcher)
     if _stop.is_set():
         return
     _run_health_check(health_rechecks)
@@ -786,125 +776,133 @@ def _bootstrap(
 
 
 def _loop():
-    running: dict[int, _Watch] = {}
-    settling: dict[int, _Settle] = {}
+    running: dict[int, Watch] = {}
+    settling: dict[int, Settle] = {}
     delayed: dict[int, tuple[bool, float]] = {}
     unregistered_deadlines: dict[int, int] = {}
     leases: dict[str, int] = {}
     health_rechecks: dict[tuple[str, str], float] = {}
-    quota_next_at: float | None = None
+    watcher = SessionWatcher()
+    if watcher.enabled:
+        monitor_events.set_monitor_wake_hook(watcher.wake)
     try:
-        _bootstrap(running, settling, unregistered_deadlines, leases, health_rechecks)
-    except Exception:
-        traceback.print_exc()
-
-    while not _stop.is_set():
-        had_loop_error = False
         try:
-            batch = monitor_events.drain_monitor()
-            mono = time.monotonic()
-            for n in batch.removed_dispatches:
-                running.pop(n, None)
-                settling.pop(n, None)
-                unregistered_deadlines.pop(n, None)
-                delayed.pop(n, None)
-            unregistered_deadlines.update(batch.unregistered_deadlines)
-            for n, (live, next_at) in batch.watch_dispatches.items():
-                unregistered_deadlines.pop(n, None)
-                if cur := running.get(n):
-                    cur.started_live |= live
-                    if live:
-                        cur.unknown_streak = 0
-                        cur.confirm_left = None
-                        cur.next_at = min(cur.next_at, next_at)
-                    elif cur.unknown_streak == 0:
-                        cur.next_at = min(cur.next_at, next_at)
-                else:
-                    running[n] = _Watch(next_at=next_at, started_live=live)
-            due_checks: dict[int, tuple[bool, bool]] = {}
-            for n, (live, ready_at) in batch.check_dispatches.items():
-                if ready_at <= mono:
-                    delayed.pop(n, None)
-                    prev_live, prev_settle = due_checks.get(n, (False, False))
-                    due_checks[n] = (prev_live or live, prev_settle)
-                else:
-                    prev = delayed.get(n)
-                    delayed[n] = (live or (prev[0] if prev else False), min(ready_at, prev[1]) if prev else ready_at)
-            if batch.tasks:
-                with read() as s:
-                    rows = s.execute(select(Dispatch.n, Dispatch.state, Dispatch.problem).where(
-                        Dispatch.task.in_(batch.tasks),
-                        Dispatch.ref.is_not(None),
-                        or_(Dispatch.state == "running", Dispatch.settled.is_(False)),
-                    )).all()
-                for n, state, problem in rows:
-                    if state != "running" or not _is_parkable_problem(problem):
-                        prev_live, prev_settle = due_checks.get(n, (False, False))
-                        due_checks[n] = (prev_live or (n in running and running[n].started_live), prev_settle or (state != "running"))
-            for pid in batch.lease_removals:
-                leases.pop(pid, None)
-            leases.update(batch.lease_updates)
-            for k in batch.health_clears:
-                health_rechecks.pop(k, None)
-            health_rechecks.update(batch.health_rechecks)
-            if batch.health_all:
-                _run_health_check(health_rechecks, reset_recovery=True)
-            elif batch.health_projects:
-                _run_health_check(health_rechecks, projects=batch.health_projects, reset_recovery=True)
-
-            mono = time.monotonic()
-            due_health = {k for k, ready_at in health_rechecks.items() if ready_at <= mono}
-            if due_health:
-                for k in due_health:
-                    health_rechecks.pop(k, None)
-                _run_health_check(health_rechecks, keys=due_health)
-
-            for n in [k for k, (_, ready_at) in delayed.items() if ready_at <= mono]:
-                live, _ = delayed.pop(n)
-                prev_live, prev_settle = due_checks.get(n, (False, False))
-                due_checks[n] = (prev_live or live, prev_settle)
-
-            now_ms = now()
-            _check_due_leases(leases, now_ms)
-            _check_due_unregistered(unregistered_deadlines, now_ms)
-
-            for n, w in list(running.items()):
-                if w.next_at <= mono:
-                    prev_live, prev_settle = due_checks.get(n, (False, False))
-                    due_checks[n] = (prev_live or w.started_live, prev_settle)
-            for n, st in list(settling.items()):
-                if st.next_at <= mono:
-                    prev_live, prev_settle = due_checks.get(n, (False, False))
-                    due_checks[n] = (prev_live, True)
-
-            for n, (live, is_settling) in due_checks.items():
-                if _stop.is_set():
-                    return
-                _check_one(n, running, settling, unregistered_deadlines, started_live=live, fallback_settling=is_settling)
-
-            if any(w.confirm_left is None and w.unknown_streak == 0 for w in running.values()):
-                mono = time.monotonic()
-                if quota_next_at is None:
-                    quota_next_at = mono + 600.0
-                elif mono >= quota_next_at:
-                    quota_next_at = mono + 600.0
-                    try:
-                        refresh_quota()
-                    except Exception:
-                        traceback.print_exc()
-            else:
-                quota_next_at = None
-        except Exception:  # 核实失败不能影响平台本身，写入日志后等待下一次触发或到期
-            had_loop_error = True
+            _bootstrap(running, settling, unregistered_deadlines, leases, health_rechecks, watcher)
+        except Exception:
             traceback.print_exc()
 
-        if _stop.is_set():
-            return
-        timeout = _next_timeout(running, settling, delayed, unregistered_deadlines, leases, health_rechecks, quota_next_at)
-        if had_loop_error and (timeout is None or timeout < EVERY):
-            timeout = float(EVERY)
-        if timeout is None or timeout > 0:
-            monitor_events.wait_monitor(_stop, timeout)
+        while not _stop.is_set():
+            had_loop_error = False
+            try:
+                batch = monitor_events.drain_monitor()
+                mono = time.monotonic()
+                due_checks = merge_batch_dispatches(
+                    batch, running, settling, delayed, unregistered_deadlines, watcher, mono,
+                    quiet_min=QUIET, unseen_min=UNSEEN,
+                )
+                if batch.tasks:
+                    with read() as s:
+                        rows = s.execute(select(Dispatch.n, Dispatch.state, Dispatch.problem).where(
+                            Dispatch.task.in_(batch.tasks),
+                            Dispatch.ref.is_not(None),
+                            or_(Dispatch.state == "running", Dispatch.settled.is_(False)),
+                        )).all()
+                    for n, state, problem in rows:
+                        if state != "running" or not _is_parkable_problem(problem):
+                            prev_live, prev_settle = due_checks.get(n, (False, False))
+                            due_checks[n] = (prev_live or (n in running and running[n].started_live), prev_settle or (state != "running"))
+                for pid in batch.lease_removals:
+                    leases.pop(pid, None)
+                leases.update(batch.lease_updates)
+                for k in batch.health_clears:
+                    health_rechecks.pop(k, None)
+                health_rechecks.update(batch.health_rechecks)
+                if batch.health_all:
+                    _run_health_check(health_rechecks, reset_recovery=True)
+                elif batch.health_projects:
+                    _run_health_check(health_rechecks, projects=batch.health_projects, reset_recovery=True)
+
+                mono = time.monotonic()
+                due_health = {k for k, ready_at in health_rechecks.items() if ready_at <= mono}
+                if due_health:
+                    for k in due_health:
+                        health_rechecks.pop(k, None)
+                    _run_health_check(health_rechecks, keys=due_health)
+                for n in [k for k, (_, ready_at) in delayed.items() if ready_at <= mono]:
+                    live, _ = delayed.pop(n)
+                    prev_live, prev_settle = due_checks.get(n, (False, False))
+                    due_checks[n] = (prev_live or live, prev_settle)
+
+                now_ms = now()
+                _check_due_leases(leases, now_ms)
+                _check_due_unregistered(unregistered_deadlines, now_ms)
+
+                for n, w in list(running.items()):
+                    if w.finishing_at is not None and w.finishing_at <= mono:
+                        w.finishing_at = None
+                        prev_live, prev_settle = due_checks.get(n, (False, False))
+                        due_checks[n] = (prev_live or w.started_live, prev_settle)
+                    elif w.quiet_deadline_ms is not None and w.quiet_deadline_ms <= now_ms:
+                        w.quiet_deadline_ms = None
+                        prev_live, prev_settle = due_checks.get(n, (False, False))
+                        due_checks[n] = (prev_live or w.started_live, prev_settle)
+                for n, st in list(settling.items()):
+                    if st.next_at <= mono:
+                        prev_live, _ = due_checks.get(n, (False, False))
+                        due_checks[n] = (prev_live, True)
+
+                for n, (live, is_settling) in due_checks.items():
+                    if _stop.is_set():
+                        return
+                    cur_w, cur_s = running.get(n), settling.get(n)
+                    bound = cur_w.bound_files if cur_w else (cur_s.bound_files if cur_s else ())
+                    _check_one(
+                        n, running, settling, unregistered_deadlines,
+                        started_live=live, fallback_settling=is_settling, watcher=watcher,
+                        bound_files=bound, rediscover=True, fresh=is_settling,
+                    )
+
+                mono = time.monotonic()
+                for w in list(running.values()):
+                    if _stop.is_set():
+                        return
+                    if w.usage_ready_at is not None and w.usage_ready_at <= mono:
+                        rediscover = w.dir_dirty or not w.bound_files
+                        w.usage_ready_at, w.dir_dirty = None, False
+                        _refresh_usage_only(w, running, settling, unregistered_deadlines, watcher, rediscover=rediscover)
+                for st in list(settling.values()):
+                    if _stop.is_set():
+                        return
+                    if st.usage_ready_at is not None and st.usage_ready_at <= mono:
+                        rediscover = st.dir_dirty or not st.bound_files
+                        st.usage_ready_at, st.dir_dirty = None, False
+                        _refresh_settling_usage(st, running, settling, unregistered_deadlines, watcher, rediscover=rediscover)
+
+                mono = time.monotonic()
+                for w in list(running.values()):
+                    if _stop.is_set():
+                        return
+                    if not w.parked and w.next_at is not None and w.next_at <= mono:
+                        _probe_running_liveness(w, running, settling, unregistered_deadlines, watcher)
+            except Exception:  # 核实失败不能影响平台本身，写入日志后等待下一次触发或到期
+                had_loop_error = True
+                traceback.print_exc()
+
+            if _stop.is_set():
+                return
+            timeout = _next_timeout(running, settling, delayed, unregistered_deadlines, leases, health_rechecks)
+            if had_loop_error and (timeout is None or timeout < EVERY):
+                timeout = float(EVERY)
+            if timeout is None or timeout > 0:
+                if watcher.enabled:
+                    file_dirty, dir_dirty = watcher.wait(_stop, timeout, monitor_events.monitor_pending)
+                    if file_dirty or dir_dirty:
+                        mark_dirty_dispatches(file_dirty, dir_dirty, running, settling, time.monotonic())
+                else:
+                    monitor_events.wait_monitor(_stop, timeout)
+    finally:
+        monitor_events.set_monitor_wake_hook(None)
+        watcher.close()
 
 
 def _coordinator_loop():

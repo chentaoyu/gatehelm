@@ -8,20 +8,47 @@ from functools import lru_cache
 from sqlalchemy import select
 
 from . import git as g
-from . import monitor_events
+from . import monitor_events, service_events
 from .config import Refused
 from .core import Actor, command, get, trusted_config
-from .db import Project, Release, bump, now, read
+from .db import Project, bump, now, read
 from .deploy import commit_of, compare, containers, holders, kube, query, service_names, sync, wanted
 
-EVERY, BUSY_EVERY = 60, 3  # 秒。仅在部署或退回进行中按 BUSY_EVERY 轮询，空闲时等待唤醒
 found: dict[tuple[str, str], dict] = {}
-_wake, _stop, _one = threading.Event(), threading.Event(), threading.Lock()
-_refresh_flight = monitor_events.SingleFlight()
+_stop = threading.Event()
+_lifecycle = threading.Lock()
+_thread: threading.Thread | None = None
+_found_lock = threading.Lock()
+_project_locks_guard = threading.Lock()
+_project_locks: dict[str, threading.Lock] = {}
+_explicit_flights_guard = threading.Lock()
+_explicit_flights: dict[tuple[str | None, str | None], monitor_events.SingleFlight] = {}
 
 
-def wake() -> None:
-    _wake.set()
+def _project_lock(project: str) -> threading.Lock:
+    with _project_locks_guard:
+        lock = _project_locks.get(project)
+        if lock is None:
+            lock = _project_locks[project] = threading.Lock()
+        return lock
+
+
+def _explicit_flight(key: tuple[str | None, str | None]) -> monitor_events.SingleFlight:
+    with _explicit_flights_guard:
+        flight = _explicit_flights.get(key)
+        if flight is None:
+            flight = _explicit_flights[key] = monitor_events.SingleFlight()
+        return flight
+
+
+def wake(project: str | None = None, env: str | None = None, *, health: bool = False) -> None:
+    """唤醒服务清单后台线程。优先定向通知项目或环境；未指定目标时兼容执行一次全量刷新。"""
+    if project is None:
+        service_events.notify_all(health=health)
+    elif env is None:
+        service_events.notify_project(project, health=health)
+    else:
+        service_events.notify_env(project, env, health=health)
 
 
 @lru_cache(maxsize=2000)
@@ -113,81 +140,217 @@ def look(project: str, cfg: dict, env: str, e: dict, sha: str) -> list[dict]:
     return [*rows.values(), *sorted(others, key=lambda x: x["name"])]
 
 
-def refresh() -> bool:
-    """刷新全部清单，返回是否有部署正在进行。并发请求合并到同一次读取，读取失败保留上次结果。"""
-    return _refresh_flight.run(_refresh_locked)
+def _error_message(exc: Exception) -> str:
+    msg = getattr(exc, "message", "")
+    if msg:
+        return str(msg)[:200]
+    if isinstance(exc, subprocess.TimeoutExpired) and exc.timeout is not None:
+        return f"{type(exc).__name__}（{exc.timeout}s）"[:200]
+    return type(exc).__name__[:200]
 
 
-def _refresh_locked() -> bool:
-    with _one:
-        return _refresh()
+def _set_env_error(pid: str, env: str, error: str, *, head: str | None = None) -> None:
+    key = (pid, env)
+    with _found_lock:
+        before = dict(found.get(key) or {})
+        got = {
+            "items": before.get("items", []),
+            "head": before.get("head", "") if head is None else head,
+            "error": error,
+        }
+        changed = {k: v for k, v in before.items() if k != "at"} != got
+        found[key] = {**got, "at": now()}
+    if changed:
+        bump()
 
 
-def _refresh() -> bool:
+def _update_env(pid: str, cfg: dict, env: str, e: dict, sha: str) -> None:
+    key = (pid, env)
+    try:
+        items = look(pid, cfg, env, e, sha)
+    except (Refused, subprocess.TimeoutExpired, KeyError, ValueError, OSError) as x:
+        _set_env_error(pid, env, _error_message(x), head=sha[:7])
+        return
+    except Exception as x:
+        traceback.print_exc()
+        _set_env_error(pid, env, _error_message(x), head=sha[:7])
+        return
+    got = {"items": items, "head": sha[:7], "error": None}
+    with _found_lock:
+        before = dict(found.get(key) or {})
+        changed = {k: v for k, v in before.items() if k != "at"} != got
+        found[key] = {**got, "at": now()}
+    if changed:
+        bump()
+
+
+def _load_project(pid: str) -> tuple[str | None, dict | None]:
     with read() as s:
-        ps = []
-        for p in s.scalars(select(Project).where(Project.config.is_not(None))):
-            try:
-                ps.append((p.id, p.branch, trusted_config(p)))
-            except Refused:
-                continue
-        busy = bool(s.scalar(select(Release.n).where(Release.status.in_(("部署中", "退回中")))))
-    keep = set()
-    for pid, branch, cfg in ps:
-        envs = cfg.get("environments") or {}
-        if not envs:
-            continue
+        p = s.get(Project, pid)
+        if p is None or p.config is None:
+            return None, None
+        try:
+            return p.branch, trusted_config(p)
+        except Refused:
+            return None, None
+
+
+def _refresh_one_project(
+    pid: str,
+    target_envs: set[str] | None,
+    *,
+    stop_event: threading.Event | None = None,
+) -> set[tuple[str, str]]:
+    with _project_lock(pid):
+        branch, cfg = _load_project(pid)
+        envs = (cfg.get("environments") or {}) if cfg else {}
+        if target_envs is None:
+            keep = {(pid, env) for env in envs}
+            removed = False
+            with _found_lock:
+                for gone in [k for k in found if k[0] == pid and k not in keep]:
+                    del found[gone]
+                    removed = True
+            if removed:
+                bump()
+            if not envs or not branch:
+                return keep
+            selected = list(envs.items())
+            result_keys = keep
+        else:
+            selected = [(env, envs[env]) for env in target_envs if env in envs]
+            gone = [(pid, env) for env in target_envs if env not in envs]
+            if gone:
+                removed = False
+                with _found_lock:
+                    for key in gone:
+                        if key in found:
+                            del found[key]
+                            removed = True
+                if removed:
+                    bump()
+            if not selected or not branch:
+                return set()
+            result_keys = {(pid, env) for env, _ in selected}
+
         try:
             sync(pid)
             sha = g.git(g.repo(pid), "rev-parse", f"origin/{branch}")
-        except Refused as x:
-            print(f"{pid} 读取最新提交失败：{x.message}", flush=True)
-            continue
-        for env, e in envs.items():
-            key = (pid, env)
-            keep.add(key)
-            before = found.get(key) or {}
-            try:
-                got = {"items": look(pid, cfg, env, e, sha), "head": sha[:7], "error": None}
-            except (Refused, subprocess.TimeoutExpired, KeyError, ValueError) as x:
-                got = {"items": before.get("items", []), "head": sha[:7], "error": str(getattr(x, "message", "") or type(x).__name__)[:200]}
-            if {k: v for k, v in before.items() if k != "at"} != got:
-                bump()
-            found[key] = {**got, "at": now()}
-    for gone in set(found) - keep:
-        del found[gone]
-    return busy
+        except (Refused, subprocess.TimeoutExpired, OSError) as x:
+            err = _error_message(x)
+            print(f"{pid} 读取最新提交失败：{err}", flush=True)
+            for env, _ in selected:
+                _set_env_error(pid, env, err)
+            return result_keys
+        except Exception as x:
+            traceback.print_exc()
+            err = _error_message(x)
+            for env, _ in selected:
+                _set_env_error(pid, env, err)
+            return result_keys
+
+        for env, e in selected:
+            if stop_event and stop_event.is_set():
+                return result_keys
+            _update_env(pid, cfg, env, e, sha)
+        return result_keys
+
+
+def _refresh_all(*, stop_event: threading.Event | None = None) -> bool:
+    with read() as s:
+        project_ids = list(s.scalars(select(Project.id).where(Project.config.is_not(None))))
+    keep: set[tuple[str, str]] = set()
+    failed_pids: set[str] = set()
+    for pid in project_ids:
+        if stop_event and stop_event.is_set():
+            return False
+        try:
+            keep |= _refresh_one_project(pid, None, stop_event=stop_event)
+        except Exception:
+            traceback.print_exc()
+            failed_pids.add(pid)
+    if stop_event and stop_event.is_set():
+        return False
+    removed = False
+    with _found_lock:
+        for gone in [k for k in found if k not in keep and k[0] not in failed_pids]:
+            del found[gone]
+            removed = True
+    if removed:
+        bump()
+    return False
+
+
+def _refresh_targets(targets: dict[str, set[str] | None], *, stop_event: threading.Event | None = None) -> bool:
+    if not targets:
+        return False
+    for pid, target_envs in targets.items():
+        if stop_event and stop_event.is_set():
+            return False
+        try:
+            _refresh_one_project(pid, target_envs, stop_event=stop_event)
+        except Exception:
+            traceback.print_exc()
+    return False
+
+
+def _apply_batch(batch: service_events.ServiceBatch, *, stop_event: threading.Event | None = None) -> None:
+    if batch.full:
+        _refresh_all(stop_event=stop_event)
+    else:
+        _refresh_targets(batch.targets_by_project(), stop_event=stop_event)
+
+
+def refresh(project: str | None = None, env: str | None = None) -> bool:
+    """刷新全部或指定项目/环境的服务清单。同目标并发请求合并到同一次读取，读取失败保留上次结果。"""
+    key = (project, env if project is not None else None)
+    if project is None:
+        return _explicit_flight(key).run(_refresh_all)
+    target_envs = {env} if env else None
+    return _explicit_flight(key).run(lambda: _refresh_targets({project: target_envs}))
 
 
 def _loop() -> None:
-    startup = True
     while not _stop.is_set():
-        _wake.clear()
-        busy = False
+        batch = service_events.wait_and_drain(_stop)
+        if batch is None or _stop.is_set():
+            return
         try:
-            busy = refresh()
+            _apply_batch(batch, stop_event=_stop)
         except Exception:  # 清单读取失败不能影响平台本身
             traceback.print_exc()
         if _stop.is_set():
             return
-        if not startup and not busy:
+        if batch.health_all:
             monitor_events.health_needed()
-        startup = False
-        if busy:
-            _wake.wait(BUSY_EVERY)
         else:
-            _wake.wait()
+            for pid in batch.health_projects:
+                monitor_events.health_needed(pid)
 
 
 def start() -> None:
-    _stop.clear()
-    _wake.clear()
-    threading.Thread(target=_loop, name="services", daemon=True).start()
+    global _thread
+    with _lifecycle:
+        if _thread is not None and _thread.is_alive():
+            return
+        _stop.clear()
+        service_events.notify_all(health=False)
+        t = threading.Thread(target=_loop, name="services", daemon=True)
+        _thread = t
+        t.start()
 
 
 def stop() -> None:
-    _stop.set()
-    _wake.set()
+    global _thread
+    with _lifecycle:
+        _stop.set()
+        service_events.notify_stop()
+        t = _thread
+    if t is not None and t is not threading.current_thread():
+        t.join(timeout=2.0)
+    with _lifecycle:
+        if _thread is t and (t is None or not t.is_alive()):
+            _thread = None
 
 
 @command
@@ -197,17 +360,18 @@ def services(actor: Actor, project: str) -> dict:
 
     with read() as s:
         get(s, Project, project, "项目")
-    refresh()
+    refresh(project=project)
     try:
         monitor.check_health({project})
     except Exception:
         traceback.print_exc()
     out = {}
-    for (pid, env), x in found.items():
-        if pid == project:
-            out[env] = {**({"error": x["error"]} if x["error"] else {}),
-                        "services": [f"{y['name']} {y['version'] or '—'} {y['state']}" + ("" if not y["managed"] or "need" not in y else " 最新" if not y["need"] else " 开关不一致" if y["drift"] and not y["behind"]
-                                                                                        else f" 落后 {y['behind']} 个提交" if y["behind"] is not None else " 看不出版本") for y in x["items"]]}
+    with _found_lock:
+        snapshot = [(env, x) for (pid, env), x in found.items() if pid == project]
+    for env, x in snapshot:
+        out[env] = {**({"error": x["error"]} if x["error"] else {}),
+                    "services": [f"{y['name']} {y['version'] or '—'} {y['state']}" + ("" if not y["managed"] or "need" not in y else " 最新" if not y["need"] else " 开关不一致" if y["drift"] and not y["behind"]
+                                                                                    else f" 落后 {y['behind']} 个提交" if y["behind"] is not None else " 看不出版本") for y in x["items"]]}
     if not out:
         raise Refused("这个项目还没有配置部署环境", next="按 docs/DEPLOY.md 填写 environments")
     return out

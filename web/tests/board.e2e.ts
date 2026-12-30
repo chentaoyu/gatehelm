@@ -1,5 +1,6 @@
 /** 清单第 41、43 至 48、50 和 66 条。用例由主会话增减、另一家模型审查，见 docs/TESTING.md。 */
 import { readFileSync } from 'node:fs'
+import { createServer, type ServerResponse } from 'node:http'
 import { expect, test as base, type Page, type Request, type Route } from '@playwright/test'
 import type { Milestone, Release, Task } from '../src/model'
 import type { Run } from '../src/pipeline'
@@ -344,21 +345,40 @@ test('实时日志能看，颜色代码去掉', only, async ({ page }) => {
   const running = run({ steps: [{ name: '测试', state: 'running', startedAt: since }], artifacts: [{ id: 'A-1', name: '长日志', type: '日志', bytes: 128, url: '/api/artifacts/A-1', keep: '7 天' }] })
   await mockLive(page, liveState({ runs: [running] }))
   let text = colored
-  await page.route('**/api/runs/RUN-101/log**', (r) => r.fulfill({ json: { step: '测试', bytes: 64, text } }))
-  // 只显示末尾一段，截断点落在颜色代码中间
-  await page.route('**/api/artifacts/A-1', (r) => r.fulfill({ contentType: 'text/plain; charset=utf-8', body: `HEAD${ESC}[38;5;196m${'X'.repeat(SHOW - 14)}END_MARK` }))
-  await page.route('**/api/services/demo/prod/api/pods', (r) => r.fulfill({ json: { pods: [pod('pod-a')] } }))
-  await page.route('**/api/services/demo/prod/api/logs?**', (r) => r.fulfill({ json: { pod: 'pod-a', container: 'api', previous: false, tail: 200, lines: 1, truncated: false, text: colored } }))
-  const clean = '通过 ✓ 重要中文 链接文字 [INFO] arr[0]'
-  await page.goto('/#/runs/RUN-101')
-  await expect(page.getByLabel('实时日志', { exact: true })).toHaveText(clean)
-  text += `\n${ESC}[31m第二行${ESC}[0m`
-  await expect(page.getByLabel('实时日志', { exact: true })).toHaveText(`${clean} 第二行`, { timeout: 10_000 }) // 自动更新，更新后也没有颜色代码
-  const saved = page.getByLabel('长日志')
-  await expect(saved).toContainText('END_MARK')
-  expect(await saved.textContent()).not.toMatch(/\x1b|5;196m|196m/) // eslint-disable-line no-control-regex
-  await page.goto('/#/service/demo/prod/api')
-  await expect(page.getByLabel('Pod 运行日志')).toHaveText(clean)
+  const clients = new Set<ServerResponse>()
+  const frame = (event: string) => `event: ${event}\ndata: ${JSON.stringify({ step: '测试', bytes: 64, text })}\n\n`
+  const sse = createServer((req, res) => {
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'X-AP-Web, Accept' }
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); res.end(); return }
+    res.writeHead(200, { ...cors, 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' })
+    clients.add(res)
+    res.on('close', () => clients.delete(res))
+    res.write(frame('snapshot'))
+  })
+  await new Promise<void>((resolve) => sse.listen(0, '127.0.0.1', resolve))
+  const port = (sse.address() as { port: number }).port
+  try {
+    await page.route('**/api/runs/RUN-101/log**', (r) => r.continue({ url: `http://127.0.0.1:${port}/api/runs/RUN-101/log/stream` }))
+    // 只显示末尾一段，截断点落在颜色代码中间
+    await page.route('**/api/artifacts/A-1', (r) => r.fulfill({ contentType: 'text/plain; charset=utf-8', body: `HEAD${ESC}[38;5;196m${'X'.repeat(SHOW - 14)}END_MARK` }))
+    await page.route('**/api/services/demo/prod/api/pods', (r) => r.fulfill({ json: { pods: [pod('pod-a')] } }))
+    await page.route('**/api/services/demo/prod/api/logs?**', (r) => r.fulfill({ json: { pod: 'pod-a', container: 'api', previous: false, tail: 200, lines: 1, truncated: false, text: colored } }))
+    const clean = '通过 ✓ 重要中文 链接文字 [INFO] arr[0]'
+    await page.goto('/#/runs/RUN-101')
+    await expect(page.getByLabel('实时日志', { exact: true })).toHaveText(clean)
+    text += `\n${ESC}[31m第二行${ESC}[0m`
+    for (const res of clients) res.write(frame('log'))
+    await expect(page.getByLabel('实时日志', { exact: true })).toHaveText(`${clean} 第二行`, { timeout: 10_000 }) // 自动更新，更新后也没有颜色代码
+    const saved = page.getByLabel('长日志')
+    await expect(saved).toContainText('END_MARK')
+    expect(await saved.textContent()).not.toMatch(/\x1b|5;196m|196m/) // eslint-disable-line no-control-regex
+    await page.goto('/#/service/demo/prod/api')
+    await expect(page.getByLabel('Pod 运行日志')).toHaveText(clean)
+  } finally {
+    for (const res of clients) res.end()
+    sse.closeAllConnections()
+    await new Promise<void>((resolve) => sse.close(() => resolve()))
+  }
 })
 
 test('键盘和中文输入法操作正常', only, async ({ page }) => {

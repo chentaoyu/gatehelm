@@ -3,12 +3,20 @@ import type { Sample, State, View } from './store'
 import { whileVisible } from './visibility'
 
 export type UpdateEventHandler = (detail?: unknown) => void
+export type StreamStateHandler = (connected: boolean) => void
 const updateListeners = new Set<UpdateEventHandler>()
+const streamStateListeners = new Set<StreamStateHandler>()
 
 /** 复用现有 /api/stream SSE 接收发布完成或更新状态事件，不再另建连接或定时轮询。 */
 export function onUpdateEvent(fn: UpdateEventHandler) {
   updateListeners.add(fn)
   return () => { updateListeners.delete(fn) }
+}
+
+/** 订阅主事件流 /api/stream 的断线（false）与重连（true）通知，用于恢复后补读快照。 */
+export function onStreamState(fn: StreamStateHandler) {
+  streamStateListeners.add(fn)
+  return () => { streamStateListeners.delete(fn) }
 }
 
 /** 真实后台的数据源。方法与示例数据源相同，只是返回 Promise。 */
@@ -24,7 +32,13 @@ export function createLive(first: State): Sample {
   let lastSeq = ''
   const ready = () => visible && !document.hidden && !streamDown && !offline
   const sync = () => { if (ready()) reads.sync() }
-  const disconnect = () => { reads.cancel(); failed() }
+  const notifyStream = (connected: boolean) => { streamStateListeners.forEach((f) => f(connected)) }
+  const disconnect = () => {
+    const wasConnected = view.connected
+    reads.cancel()
+    failed()
+    if (wasConnected) notifyStream(false)
+  }
   const refresh = () => ready() ? reads.refresh() : Promise.reject(new Error('当前无法刷新'))
 
   const listen = () => {
@@ -43,12 +57,18 @@ export function createLive(first: State): Sample {
       const reconnected = streamDown
       streamDown = false
       const seq = typeof event?.data === 'string' ? event.data : ''
+      if (reconnected && !offline) notifyStream(true)
       if (seq && !reconnected && seq === lastSeq) return
       if (seq) lastSeq = seq
       sync()
     }
     const down = () => { offline = true; disconnect() }
-    const up = () => { offline = false; sync() }
+    const up = () => {
+      const wasOffline = offline
+      offline = false
+      if (wasOffline && !streamDown) notifyStream(true)
+      sync()
+    }
     stream.addEventListener('update', onUpdate as EventListener)
     stream.addEventListener('change', change as EventListener)
     stream.onerror = () => { streamDown = true; disconnect() }

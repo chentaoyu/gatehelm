@@ -28,13 +28,14 @@ import { Overview } from './pages/overview'
 import { Releases } from './pages/releases'
 import { RunPage, Runs } from './pages/runs'
 import { ReleasePage, ServicePage } from './pages/services'
-import { Setup, checkUpdate, closeUpdate, getJson, loadMeta, openUpdate, useAbout, vtag } from './pages/setup'
+import { Setup, checkUpdate, closeUpdate, loadMeta, openUpdate, useAbout, vtag } from './pages/setup'
 import { TaskPage } from './pages/task'
 import { TopicsPage } from './pages/topics'
 import { InboxList, Mark, Offline, useInboxCount } from './parts'
-import { onUpdateEvent } from './live'
+import { onStreamState, onUpdateEvent } from './live'
 import { connect, live, store, useScoped, useStore } from './store'
 import { buildTheme } from './theme'
+import { whileVisible } from './visibility'
 import { CommandPalette } from './workbench'
 import './styles.css'
 
@@ -195,11 +196,20 @@ function RefreshButton({ connected }: { connected: boolean }) {
 }
 
 interface UpdateProgress {
-  status: 'running' | 'success' | 'failed' | 'manual'
+  status: 'running' | 'success' | 'failed' | 'manual' | 'waiting'
   message: string
   database?: string
-  target: string
+  target?: string
   updatedAt: number
+}
+
+async function readUpdateStatus(signal: AbortSignal): Promise<UpdateProgress | null> {
+  const r = await fetch('/api/update-status', { cache: 'no-store', signal })
+  if (r.status === 404) return null
+  if (!r.ok) throw new Error(`请求失败（HTTP ${r.status}）`)
+  const body = await r.json().catch(() => undefined) as Partial<UpdateProgress> | undefined
+  if (!body || typeof body.message !== 'string') return null
+  return body as UpdateProgress
 }
 
 function UpdateProgressView({ open }: { open: boolean }) {
@@ -208,39 +218,51 @@ function UpdateProgressView({ open }: { open: boolean }) {
   const last = useRef(0)
   useEffect(() => {
     if (!open || !live) return
-    let stopped = false
-    let timer: ReturnType<typeof setTimeout>
-    const refresh = async () => {
-      clearTimeout(timer)
-      let keepPolling = false
-      try {
-        const result = await getJson<UpdateProgress>('/api/update-status', (s) => typeof s.message === 'string')
-        if (stopped) return
-        setProgress(result)
-        setRestarting(false)
-        keepPolling = result.status === 'running'
-        if (result.status !== 'running' && last.current !== result.updatedAt) {
-          void loadMeta()
-          void checkUpdate()
-          last.current = result.updatedAt
-        }
-      } catch {
-        if (!stopped) {
-          setRestarting(true)
-          keepPolling = true
+    return whileVisible(() => {
+      let stopped = false
+      let controller: AbortController | undefined
+      const refresh = async () => {
+        controller?.abort()
+        const ac = controller = new AbortController()
+        try {
+          const result = await readUpdateStatus(ac.signal)
+          if (stopped || ac.signal.aborted) return
+          if (!result) {
+            setProgress(undefined)
+            setRestarting(false)
+            return
+          }
+          setProgress(result)
+          setRestarting(false)
+          if (result.status !== 'running' && last.current !== result.updatedAt) {
+            void loadMeta()
+            void checkUpdate()
+            last.current = result.updatedAt
+          }
+        } catch {
+          if (!stopped && !ac.signal.aborted) setRestarting(true)
         }
       }
-      if (!stopped && keepPolling) timer = setTimeout(refresh, 2000)
-    }
-    const unsub = onUpdateEvent(() => { if (!stopped) void refresh() })
-    void refresh()
-    return () => { stopped = true; clearTimeout(timer); unsub() }
+      const unsubUpdate = onUpdateEvent(() => { if (!stopped) void refresh() })
+      const unsubStream = onStreamState((connected) => {
+        if (stopped) return
+        if (!connected) setRestarting(true)
+        else void refresh()
+      })
+      void refresh()
+      return () => {
+        stopped = true
+        controller?.abort()
+        unsubUpdate()
+        unsubStream()
+      }
+    })
   }, [open])
   if (!progress) return null
   const { status, target, message, database } = progress
   const running = status === 'running'
   return <Alert showIcon type={running ? 'info' : status === 'success' ? 'success' : 'warning'}
-    title={running ? `正在更新到 ${vtag(target)}` : '上次更新结果'}
+    title={running ? (target ? `正在更新到 ${vtag(target)}` : '正在更新') : '上次更新结果'}
     description={<>{restarting && running ? '服务暂时断开，正在等待重启…' : message}{database && <div>{database}</div>}</>} />
 }
 
@@ -248,7 +270,7 @@ function UpdateModal() {
   const { update, open, checking, failure, version, website, release, isSource } = useAbout()
   const problem = failure ?? (update?.error && `检查更新失败：${update.error}`)
   return (
-    <Modal title="版本与更新" open={open} onCancel={closeUpdate} footer={
+    <Modal title="版本与更新" open={open} destroyOnHidden onCancel={closeUpdate} footer={
       <div className="between">
         <Button href={website} target="_blank" rel="noreferrer">访问官网</Button>
         {isSource

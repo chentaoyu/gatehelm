@@ -67,8 +67,11 @@ def check_worker(actor: Actor, name: str, args: dict) -> None:
             raise Refused(f"只能操作自己的任务 {d.task}")
     if name == "test" and not args.get("trial"):
         raise Refused("正式测试由主会话启动", next="加 --trial 试跑")
-    if name in ("submit", "review") and actor.dispatch:
-        monitor_events.dispatch_finishing(actor.dispatch)
+    if actor.dispatch:
+        if name in ("submit", "review"):
+            monitor_events.dispatch_finishing(actor.dispatch)
+        else:
+            monitor_events.dispatch_activity(actor.dispatch)
 
 
 def match_rules(cfg: dict, scope: list[str]) -> tuple[list[str], list[str]]:

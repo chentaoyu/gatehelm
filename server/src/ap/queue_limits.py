@@ -12,7 +12,7 @@ from dbos import DBOS, SetWorkflowID
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 
-from . import pipeline_engine, resource_budget, step_admission
+from . import pipeline_engine, queue_watch, resource_budget, step_admission
 from .config import DATA, Refused
 from .core import Actor, command, get
 from .db import Project, Run, Step, bump, now, read, tx
@@ -22,11 +22,13 @@ READY = pipeline_engine.READY
 DEFAULT_PROJECT = 2
 _PATH = DATA / "queue-limits.json"
 _changed = threading.Event()
+_explicit_wake = threading.Event()
 _stopping = threading.Event()
 _thread: threading.Thread | None = None
 # 仅覆盖从 DBOS 接单到第 0 步落库的窗口。重启时从工作流所属队列恢复。
 _starting: set[int] = set()
 _last_turn: dict[str, int] = {}
+_watch = queue_watch.QueueWatchState()
 
 
 Limit = Annotated[int, Field(ge=1, le=8, strict=True)]
@@ -137,6 +139,7 @@ def queue_config(actor: Actor, total: Limit | None = None, project: str | None =
 
 
 def wake() -> None:
+    _explicit_wake.set()
     _changed.set()
 
 
@@ -274,18 +277,34 @@ def _fill(s, rows, workflows) -> None:
 def _schedule() -> float | None:
     from .pipeline import _finish
 
+    if _explicit_wake.is_set():
+        _explicit_wake.clear()
+        _watch.clear_stalled()
+    if pipeline_engine.consume_launch_reconcile():
+        _watch.mark_boot_reconcile()
+    _watch.record_exited(pipeline_engine.drain_exited_workflows())
+    _watch.record_terminal(pipeline_engine.drain_terminal_workflows())
     with read() as s:
-        has_rows = bool(_active(s))
-    if not has_rows:
+        rows = _active(s)
+    if not rows:
         _starting.clear()
+        _watch.clear_idle()
         return pipeline_engine.poll_idle()
+    _watch.prune(rows, _starting)
+    active_wfs = pipeline_engine.active_workflows()
+    cfg = limits()
+    if not _watch.needs_reconcile(rows, _starting, active_wfs, cfg.total, cfg.projects, DEFAULT_PROJECT):
+        return None
     # 在平台写锁外确保引擎已启动，避免 DBOS 初始化阻塞其他事务。
     with pipeline_engine.use():
+        # 若刚刚由本次 use() 首次启动引擎，顺带消耗启动核对标记。
+        pipeline_engine.consume_launch_reconcile()
         # 与新增、取消、步骤落库和配置更新共用平台写锁。名额按运行计，跨步骤保留。
         with tx() as s:
             rows = _active(s)
             if not rows:
                 _starting.clear()
+                _watch.clear_idle()
                 return 0.0
             ids = [f"RUN-{r.n}" for r, _ in rows]
             workflows = {w.workflow_id: w for w in DBOS.list_workflows(
@@ -305,20 +324,30 @@ def _schedule() -> float | None:
                     reserved.add(r.n)
             _starting.clear()
             _starting.update(reserved)
+            _watch.mark_reconciled(
+                rows, ended, pipeline_engine.active_workflows(),
+                terminal_hook_active=pipeline_engine.has_terminal_hook(),
+            )
             if not ended:
                 _fill(s, rows, workflows)
-                return 1.0
+                wait_s, stalled = _watch.next_wait()
+                if stalled:
+                    logging.warning(
+                        "验证运行 %s 未收到 DBOS 终态信号且短确认已达上限，保留待核实状态并停止周期复查（取消、事件或重启可恢复）",
+                        sorted(stalled),
+                    )
+                return wait_s
     # 结算可能清理 Git 工作目录，不持写锁等待。结算完成后重新计算名额。
     for n, status in ended.items():
         _finish(n, False, status)
     wake()
-    return 1.0
+    return 0.0
 
 
 def _dispatch() -> None:
     wait: float | None = None
     while True:
-        # 第 0 步落库前、工作流异常终止或引擎等待空闲回收时按需复查；完全空闲后无限期等待唤醒。
+        # 稳态与排队期间无限期等待事件唤醒；仅在工作流异常离开或引擎等待空闲回收时按需短复查。
         _changed.wait(timeout=wait)
         _changed.clear()
         if _stopping.is_set():
@@ -335,7 +364,9 @@ def _dispatch() -> None:
 def start() -> None:
     global _thread
     _starting.clear()
+    _watch.reset(boot=True)
     _stopping.clear()
+    _explicit_wake.clear()
     _changed.clear()
     _thread = threading.Thread(target=_dispatch, name="verify-scheduler", daemon=True)
     _thread.start()

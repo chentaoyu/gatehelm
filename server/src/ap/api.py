@@ -10,10 +10,10 @@ from contextlib import asynccontextmanager
 from urllib.parse import unquote
 
 from fastapi import Body, FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sse_starlette.sse import EventSourceResponse
 
 from . import (  # noqa: F401
@@ -21,6 +21,7 @@ from . import (  # noqa: F401
     coordinator_usage,
     integration,
     lease,
+    log_stream,
     models,
     monitor,
     onboarding,
@@ -36,10 +37,11 @@ from . import (  # noqa: F401
     timing,
     topics,
     updater,
+    wait,
 )
 from .config import APP_NAME, APP_VERSION, DATA, PORT, REPO_URL, URL, WEB, WEBSITE_URL, Refused, install_mode
 from .core import COMMANDS, Actor, blob, get, inbox, number, state
-from .db import Artifact, Run, Step, last_seq, now, open_db, read
+from .db import Artifact, last_seq, now, open_db, read
 from .workers import check_worker, worker_actor
 
 TOKEN_FILE = DATA / "token"
@@ -60,7 +62,10 @@ def token() -> str:
 @asynccontextmanager
 async def lifespan(app):
     await asyncio.to_thread(timing.record_startup)
-    yield
+    try:
+        yield
+    finally:
+        state_events.notify_shutdown()
 
 
 app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -150,6 +155,8 @@ def do(name: str, request: Request, args: dict = Body(default={})):
             at = now()
             lease.enforce_write_lease(actor, name, args)
         result = f(actor, **{k: v for k, v in args.items() if k != "actor"})
+        if name == "queue_config":
+            state_events.notify_targets(("queue_config",))
         if actor.kind == "agent":
             target = {"project": result["project"]} if name == "project_add" else args
             coordinator_usage.record(actor.session, client, name, target, at)
@@ -328,6 +335,30 @@ async def stream():
     return EventSourceResponse(gen(), ping=15)
 
 
+@app.get("/api/wait/{kind}/{target}")
+async def wait_target_stream(kind: str, target: str, request: Request, timeout: str = "0"):
+    """按对象粒度等待运行、发布或集成状态变化。先订阅再读状态，等待不占数据库事务或同步请求线程。"""
+    actor = who(request)
+    if not actor:
+        return JSONResponse({"error": "身份无效。Worker 的令牌在派工结束后失效"}, 401)
+    if actor.kind == "user":
+        return JSONResponse({"error": "只有命令行会话可以等待对象状态"}, 403)
+    try:
+        parsed_kind, n, norm_target, seconds = wait.parse_params(kind, target, timeout)
+        spec = await asyncio.to_thread(wait.prepare, actor, parsed_kind, n, norm_target)
+    except wait.WaitParamError as e:
+        return JSONResponse({"error": str(e)}, 422)
+    except wait.WaitForbiddenError as e:
+        return JSONResponse({"error": str(e)}, 403)
+    except Refused as e:
+        return refused(e)
+    return StreamingResponse(
+        wait.stream_events(actor, spec, seconds),
+        media_type="text/event-stream; charset=utf-8",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get("/api/artifacts/{id}")
 def artifact(id: str):
     try:
@@ -343,30 +374,35 @@ def artifact(id: str):
                         headers={"Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'; media-src 'self'"})
 
 
-LOG_TAIL = 100_000
+LOG_TAIL = log_stream.LOG_TAIL
 
 
 @app.get("/api/runs/{id}/log")
 def live_log(id: str, step: int | None = None):
     """运行期间某一步的日志末尾，默认是正在执行的那一步，只供看板查看。运行结束后改看保存的文件。"""
     try:
-        with read() as s:
-            r = get(s, Run, number(id, "RUN"), "运行")
-            q = select(Step).where(Step.run == r.n)
-            x = s.scalar(q.where(Step.state == "running") if step is None else q.where(Step.i == step))
-            n, i, name = r.n, x.i if x else None, x.name if x else ""
+        cur = log_stream.read_run_log_state(number(id, "RUN"), step)
     except Refused as e:
         return JSONResponse({"error": e.message}, 404)
-    path = pipeline.run_dir(n) / "out" / f"step-{i}.log"
-    if i is None or not path.is_file():
-        return {"step": name, "text": "", "bytes": 0}
-    with path.open("rb") as f:
-        size = f.seek(0, 2)
-        f.seek(max(0, size - LOG_TAIL))
-        data = f.read()
-    if size > LOG_TAIL:
-        data = data.partition(b"\n")[2]  # 去掉不完整的第一行，避免密钥被截断后漏掉遮盖
-    return {"step": name, "text": pipeline.redact(data.decode(errors="replace")), "bytes": size}
+    return log_stream.read_step_log(log_stream.step_log_path(cur.run_n, cur.step_i), cur.step_name)
+
+
+@app.get("/api/runs/{id}/log/stream")
+async def live_log_stream(id: str, request: Request, step: int | None = None):
+    """以 SSE 推送运行步骤的实时日志。先订阅原生文件变更与状态事件再首读，空闲期零轮询。"""
+    actor = reader(request)
+    if not actor:
+        return JSONResponse({"error": "身份无效"}, 401)
+    if actor.kind == "worker":
+        return JSONResponse({"error": "Worker 不能执行这个操作"}, 403)
+    try:
+        return await asyncio.to_thread(log_stream.prepare_and_stream, id, step)
+    except log_stream.LogStreamParamError as e:
+        return JSONResponse({"error": str(e)}, 422)
+    except log_stream.LogStreamUnsupportedError as e:
+        return JSONResponse({"error": str(e)}, 501)
+    except Refused as e:
+        return JSONResponse({"error": e.message}, 404)
 
 
 @app.get("/api/services/{project}/{env}/{service:path}/pods")
@@ -383,6 +419,40 @@ def service_pod_logs(project: str, env: str, service: str, pod: str = "", contai
     """只读拉取单个 Pod / 容器末尾 N 行日志，经过强白名单复核与密钥脱敏。"""
     try:
         return pod_logs.read_pod_logs(project, env, unquote(service), pod=pod, container=container, tail=tail, previous=previous)
+    except Refused as e:
+        return JSONResponse({"error": e.message}, 409)
+
+
+@app.get("/api/services/{project}/{env}/{service:path}/logs/stream")
+async def service_pod_logs_stream(
+    project: str,
+    env: str,
+    service: str,
+    request: Request,
+    pod: str = "",
+    container: str = "",
+    tail: int = 200,
+    previous: bool = False,
+):
+    """仅在订阅期间启动只读跟随进程并经 SSE 推送脱敏容器日志，断开即终止进程。"""
+    actor = reader(request)
+    if not actor:
+        return JSONResponse({"error": "身份无效"}, 401)
+    if actor.kind == "worker":
+        return JSONResponse({"error": "Worker 不能执行这个操作"}, 403)
+    try:
+        return await asyncio.to_thread(
+            pod_logs.prepare_and_stream,
+            project,
+            env,
+            unquote(service),
+            pod=pod,
+            container=container,
+            tail=tail,
+            previous=previous,
+        )
+    except pod_logs.PodLogParamError as e:
+        return JSONResponse({"error": str(e)}, 422)
     except Refused as e:
         return JSONResponse({"error": e.message}, 409)
 
@@ -411,6 +481,8 @@ def serve():
     try:
         uvicorn.Server(uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=3)).run([sock])
     finally:
+        log_stream.close_all()
+        pod_logs.close_all()
         monitor.stop()
         services.stop()
         pipeline.stop_engine()

@@ -367,11 +367,16 @@ def tx(*, bounded: bool = False):
     changed = False
     max_event_seq = 0
     released_live: dict[int, dict] = {}
+    targets: set[str] = set()
     committed = False
     with (hold_writes() if bounded else _lock):
         with Session(_engine) as s:
             added_events: list[Event] = []
             live_releases: list[Release] = []
+            touched_runs: list[Run] = []
+            touched_step0s: list[Step] = []
+            touched_releases: list[Release] = []
+            touched_integrations: list[Integration] = []
             raw_conn: list[sqlite3.Connection | None] = [None]
             start_changes: list[int | None] = [None]
 
@@ -387,15 +392,43 @@ def tx(*, bounded: bool = False):
                 for obj in session.new:
                     if isinstance(obj, Event):
                         added_events.append(obj)
-                    elif isinstance(obj, Release) and obj.status == "已上线":
-                        live_releases.append(obj)
-                for obj in session.dirty:
-                    if isinstance(obj, Release) and obj.status == "已上线":
-                        if inspect(obj).attrs.status.history.has_changes():
+                    elif isinstance(obj, Run):
+                        touched_runs.append(obj)
+                    elif isinstance(obj, Step) and obj.i == 0:
+                        touched_step0s.append(obj)
+                    elif isinstance(obj, Release):
+                        touched_releases.append(obj)
+                        if obj.status == "已上线":
                             live_releases.append(obj)
+                    elif isinstance(obj, Integration):
+                        touched_integrations.append(obj)
+                for obj in session.dirty:
+                    if isinstance(obj, Run):
+                        if session.is_modified(obj, include_collections=False):
+                            touched_runs.append(obj)
+                    elif isinstance(obj, Step) and obj.i == 0:
+                        if inspect(obj).attrs.state.history.has_changes():
+                            touched_step0s.append(obj)
+                    elif isinstance(obj, Release):
+                        if session.is_modified(obj, include_collections=False):
+                            touched_releases.append(obj)
+                        if obj.status == "已上线" and inspect(obj).attrs.status.history.has_changes():
+                            live_releases.append(obj)
+                    elif isinstance(obj, Integration):
+                        if session.is_modified(obj, include_collections=False):
+                            touched_integrations.append(obj)
+                for obj in session.deleted:
+                    if isinstance(obj, Run):
+                        touched_runs.append(obj)
+                    elif isinstance(obj, Step) and obj.i == 0:
+                        touched_step0s.append(obj)
+                    elif isinstance(obj, Release):
+                        touched_releases.append(obj)
+                    elif isinstance(obj, Integration):
+                        touched_integrations.append(obj)
 
             @event.listens_for(s, "after_flush_postexec")
-            def _after_flush_postexec(_session, _ctx):
+            def _after_flush_postexec(session, _ctx):
                 nonlocal changed, max_event_seq
                 if raw_conn[0] is not None and start_changes[0] is not None:
                     if raw_conn[0].total_changes > start_changes[0]:
@@ -403,9 +436,43 @@ def tx(*, bounded: bool = False):
                 for e in added_events:
                     if e.seq and e.seq > max_event_seq:
                         max_event_seq = e.seq
+                added_events.clear()
                 for r in live_releases:
                     if r.n is not None and r.status == "已上线":
                         released_live[r.n] = {"project": r.project, "env": r.env, "release": r.n, "version": r.version}
+                live_releases.clear()
+                for run_obj in touched_runs:
+                    if run_obj.n is not None:
+                        targets.add(f"run:{run_obj.n}")
+                        if run_obj.release is not None:
+                            targets.add(f"release:{run_obj.release}")
+                        elif run_obj.project:
+                            targets.add(f"queue:{run_obj.project}")
+                touched_runs.clear()
+                for step_obj in touched_step0s:
+                    if step_obj.run is not None:
+                        targets.add(f"run:{step_obj.run}")
+                        run_obj = session.identity_map.get((Run, (step_obj.run,), None))
+                        if run_obj is not None:
+                            if run_obj.release is None and run_obj.project:
+                                targets.add(f"queue:{run_obj.project}")
+                        else:
+                            row = session.connection().execute(
+                                select(Run.project, Run.release).where(Run.n == step_obj.run)
+                            ).first()
+                            if row is not None and row[1] is None and row[0]:
+                                targets.add(f"queue:{row[0]}")
+                touched_step0s.clear()
+                for rel_obj in touched_releases:
+                    if rel_obj.n is not None:
+                        targets.add(f"release:{rel_obj.n}")
+                touched_releases.clear()
+                for int_obj in touched_integrations:
+                    if int_obj.n is not None:
+                        targets.add(f"integration:{int_obj.n}")
+                        if int_obj.topic:
+                            targets.add(f"topic_integration:{int_obj.topic}")
+                touched_integrations.clear()
 
             @event.listens_for(s, "after_commit")
             def _after_commit(_session):
@@ -417,8 +484,8 @@ def tx(*, bounded: bool = False):
 
             with s.begin():
                 yield s
-    if committed and (changed or max_event_seq or released_live):
-        _notify_commit(max_event_seq, list(released_live.values()))
+    if committed and (changed or max_event_seq or released_live or targets):
+        _notify_commit(max_event_seq, list(released_live.values()), targets)
 
 
 @contextmanager
@@ -452,7 +519,7 @@ _cached_seq: int | None = None
 _db_epoch = 0
 
 
-def _notify_commit(max_event_seq: int, released_live: list[dict]) -> None:
+def _notify_commit(max_event_seq: int, released_live: list[dict], targets: set[str] | None = None) -> None:
     global _cached_seq, _quiet
     with _version_lock:
         if max_event_seq:
@@ -460,6 +527,8 @@ def _notify_commit(max_event_seq: int, released_live: list[dict]) -> None:
         else:
             _quiet += 1
     state_events.notify_state()
+    if targets:
+        state_events.notify_targets(targets)
     for info in released_live:
         state_events.notify_update("release", **info)
 

@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import resource_budget
+from . import queue_watch, resource_budget
 from . import step_admission_process as groups
 from .db import Run, Step, bump, now, read, tx
 from .host_budget import INTERVAL, Sample, sampler
@@ -18,8 +18,15 @@ from .resource_budget import AGE_MS, Budget, budget, category, docker_required, 
 _changed = threading.Condition()
 Key = tuple[int, int]
 RECOVERY_INTERVAL = 1.0
+RECOVERY_CONFIRM_DELAYS = (0.25, 0.5)
 SETTLING = "旧部署进程组已退出，等待结算"
+STOP_FAILED = "清理旧部署进程组失败，等待进程退出或人工处理"
+PROBE_FAILED = "无法确认旧部署进程组，已停查待核实（可通过取消、配置变化或重启恢复）"
+WATCH_FAILED = "无法监听旧部署进程退出，已停查待核实（可通过取消、配置变化或重启恢复）"
+STOP_WATCH_FAILED = "清理旧部署进程组失败且无法监听退出，已停查待核实（可通过取消、配置变化或重启恢复）"
+SETTLE_FAILED = "旧部署进程组已退出但结算失败，已停查待核实（可通过取消、配置变化或重启恢复）"
 _logger = logging.getLogger(__name__)
+_HOST_RECHECK_REASONS = frozenset({"内存压力", "磁盘余量", "交换增长", "CPU 负载", "等待压力回落", "Docker 不可用", "Docker 状态不明"})
 
 
 @dataclass(frozen=True)
@@ -46,6 +53,13 @@ class _Recovered:
     exclusive: bool
     cleanup: bool = False
     status: str = groups.UNKNOWN
+    probe_failures: int = 0
+    stop_failures: int = 0
+    watch_failures: int = 0
+    stop_retry_at: float = 0.0
+    watch_retry_at: float = 0.0
+    stop_exhausted: bool = False
+    parked: bool = False
 
 
 _waiting: dict[Key, Request] = {}
@@ -53,10 +67,65 @@ _active: dict[Key, Request] = {}
 _exclusive: set[Key] = set()
 _recovered: dict[Key, _Recovered] = {}
 _watcher: threading.Thread | None = None
+_proc_watcher: queue_watch.ProcWatcher | None = None
 _next_probe = 0.0
 _turns = defaultdict(dict)
 _turn = 0
+_wake_gen = 0
+_recovery_gen = 0
+_stopped_runs: set[int] = set()
 _stopping = False
+
+
+def _rearm_recovered_locked(keys: set[Key] | None = None) -> None:
+    for k, rec in _recovered.items():
+        if keys is None or k in keys:
+            rec.probe_failures = 0
+            rec.stop_failures = 0
+            rec.watch_failures = 0
+            rec.stop_retry_at = 0.0
+            rec.watch_retry_at = 0.0
+            rec.stop_exhausted = False
+            rec.parked = False
+
+
+def _watch_failed_status(rec: _Recovered) -> str:
+    return STOP_WATCH_FAILED if rec.stop_exhausted else WATCH_FAILED
+
+
+def _record_watch_failure_locked(key: Key, rec: _Recovered, now_mono: float) -> tuple[bool, float | None]:
+    """独立累计监听失败计数；超过三次上限即停查待核实，否则安排本次退避。"""
+    rec.watch_failures += 1
+    if rec.watch_failures > len(RECOVERY_CONFIRM_DELAYS):
+        rec.parked = True
+        rec.watch_retry_at = 0.0
+        new_status = _watch_failed_status(rec)
+        changed = rec.status != new_status
+        rec.status = new_status
+        _logger.warning("RUN-%s 步骤 %s 无法监听旧部署进程退出，已停止周期复查并保留待核实状态", *key)
+        return changed, None
+    delay = RECOVERY_CONFIRM_DELAYS[rec.watch_failures - 1]
+    retry_at = now_mono + delay
+    rec.watch_retry_at = retry_at
+    if rec.stop_retry_at > now_mono and rec.stop_retry_at < retry_at:
+        rec.stop_retry_at = retry_at
+    return False, delay
+
+
+def _wake_watcher_locked() -> queue_watch.ProcWatcher | None:
+    global _recovery_gen, _next_probe
+    _recovery_gen += 1
+    _next_probe = 0.0
+    _changed.notify_all()
+    return _proc_watcher
+
+
+def _recovered_recheck(rec: _Recovered) -> str:
+    if rec.parked:
+        return rec.status
+    if rec.stop_exhausted:
+        return f"{rec.status}（进程退出或人工唤醒后恢复）"
+    return f"{rec.status}（进程退出事件唤醒）"
 
 
 class _Stopping(BaseException):
@@ -81,53 +150,260 @@ def _settle_process(key: Key, mark: str) -> bool:
 
 
 def _watch_recovered() -> None:
-    global _watcher, _next_probe
-    # 只在有待确认的组时读一次进程表，共享所有结果。调度唤醒不推进采样时钟。
-    while True:
-        with _changed:
-            while not _stopping and _recovered and (delay := _next_probe - time.monotonic()) > 0:
-                _changed.wait(delay)
-            if _stopping or not _recovered:
-                _watcher = None
-                return
-            snapshot = list(_recovered.items())
-        table = groups.Groups()
-        found = [(key, rec, *table.status(rec.process)) for key, rec in snapshot]
-        with _changed:
-            found = [item for item in found if _recovered.get(item[0]) is item[1]]
-            # 串行发布可能先重放前置步骤；清理旧组后才让本次发布继续。
-            release_replay = {req.key[0]: req.key[1] for req in _waiting.values() if req.release}
-            # 每轮最多核对并清理一位存活组长。进程读取和信号均在调度锁之外。
-            target = next(((k, rec, leader) for k, rec, _, leader in found
-                           if leader and (rec.exclusive or budget().mode == "enforce")
-                           and (rec.cleanup or k in _waiting or release_replay.get(k[0], k[1]) < k[1])),
-                          None) if not _stopping else None
-        stopped = groups.stop(target[2]) if target and (target[1].exclusive or budget().mode == "enforce") else False
-        # SQLite 提交可能等待写锁。完成持久结算后才在调度锁内释放对应占用。
-        settled = {key for key, rec, status, _ in found
-                   if status == groups.DONE and (not rec.exclusive or _settle_process(key, rec.process))}
-        with _changed:
-            _next_probe = time.monotonic() + RECOVERY_INTERVAL
-            changed = False
-            for key, rec, status, _ in found:
-                # 只结算对应的快照，不用旧发现释放重放后登记的新组。
-                if _recovered.get(key) is not rec:
+    global _watcher, _next_probe, _proc_watcher
+    pw = queue_watch.ProcWatcher()
+    with _changed:
+        _proc_watcher = pw if pw.enabled else None
+    watch_pids: set[int] = set()
+    pid_owners: dict[int, set[Key]] = {}
+    use_proc_wait = False
+    wait_timeout: float | None = None
+    seen_gen = -1
+    try:
+        # 优先使用 kqueue(EVFILT_PROC, NOTE_EXIT) 按存活成员 PID 监听退出；异常确认采用明确上限，耗尽后停查待核实并靠对象事件恢复。
+        while True:
+            wait_result = queue_watch.WatchResult(False)
+            if use_proc_wait and pw.enabled and watch_pids:
+                wait_result = pw.wait_pids(watch_pids, wait_timeout)
+            esrch_by_key: dict[Key, set[int]] = {}
+            with _changed:
+                now_mono = time.monotonic()
+                if wait_result.waited:
+                    failed_pids = wait_result.unobservable | wait_result.missing
+                    if wait_result.attached:
+                        for key in {k for pid in wait_result.attached for k in pid_owners.get(pid, ())}:
+                            rec = _recovered.get(key)
+                            if rec is None or rec.parked:
+                                continue
+                            key_pids = {pid for pid, owners in pid_owners.items() if key in owners}
+                            if key_pids and key_pids.issubset(wait_result.attached) and not (key_pids & failed_pids):
+                                rec.watch_failures = 0
+                                rec.watch_retry_at = 0.0
+                    if wait_result.unobservable:
+                        affected = {k for pid in wait_result.unobservable for k in pid_owners.get(pid, ())}
+                        changed = False
+                        for key in affected:
+                            rec = _recovered.get(key)
+                            if rec is None or rec.parked:
+                                continue
+                            status_changed, _ = _record_watch_failure_locked(key, rec, now_mono)
+                            changed = changed or status_changed
+                        if changed:
+                            _changed.notify_all()
+                    if wait_result.missing:
+                        for pid in wait_result.missing:
+                            for key in pid_owners.get(pid, ()):
+                                esrch_by_key.setdefault(key, set()).add(pid)
+                    if wait_result.unobservable and not wait_result.missing and _recovery_gen == seen_gen and not _stopping:
+                        remaining_pids = {
+                            pid for pid, owners in pid_owners.items()
+                            if any((r := _recovered.get(k)) is not None and not r.parked and r.watch_retry_at <= now_mono for k in owners)
+                        }
+                        remaining_delays = [
+                            delay for r in _recovered.values() if not r.parked
+                            for ts in (r.watch_retry_at, r.stop_retry_at)
+                            if (delay := ts - now_mono) > 0
+                        ]
+                        if remaining_pids:
+                            watch_pids = remaining_pids
+                            pid_owners = {
+                                pid: {k for k in pid_owners[pid]
+                                      if (r := _recovered.get(k)) is not None and not r.parked and r.watch_retry_at <= now_mono}
+                                for pid in remaining_pids
+                            }
+                            wait_timeout = (min(remaining_delays) + 0.002) if remaining_delays else None
+                            use_proc_wait = True
+                            continue
+                        use_proc_wait = False
+                        watch_pids = set()
+                        pid_owners = {}
+                        wait_timeout = None
+                        if remaining_delays:
+                            _next_probe = now_mono + min(remaining_delays)
+                        elif all(r.parked for r in _recovered.values()):
+                            _next_probe = 0.0
+                if not use_proc_wait:
+                    if all(rec.parked for rec in _recovered.values()):
+                        while not _stopping and _recovered and _recovery_gen == seen_gen and all(rec.parked for rec in _recovered.values()):
+                            _changed.wait()
+                    else:
+                        while not _stopping and _recovered and _recovery_gen == seen_gen and (delay := _next_probe - time.monotonic()) > 0:
+                            _changed.wait(delay)
+                if _stopping or not _recovered:
+                    _watcher = None
+                    return
+                seen_gen = _recovery_gen
+                snapshot = [(k, rec) for k, rec in _recovered.items() if not rec.parked]
+                if not snapshot:
+                    use_proc_wait = False
+                    watch_pids = set()
+                    pid_owners = {}
+                    wait_timeout = None
                     continue
-                if key in settled:
-                    del _recovered[key]
-                    changed = True
-                else:
-                    status = SETTLING if status == groups.DONE else status
-                    if rec.status != status:
-                        rec.status = status
+            table = groups.Groups()
+            found = [(key, rec, *table.status(rec.process)) for key, rec in snapshot]
+            with _changed:
+                now_mono = time.monotonic()
+                found = [item for item in found if _recovered.get(item[0]) is item[1]]
+                # 串行发布可能先重放前置步骤；清理旧组后才让本次发布继续。
+                release_replay = {req.key[0]: req.key[1] for req in _waiting.values() if req.release}
+                # 每轮最多核对并清理一位存活组长。进程读取和信号均在调度锁之外。
+                target = next(((k, rec, leader) for k, rec, _, leader in found
+                               if leader and not rec.stop_exhausted and rec.stop_retry_at <= now_mono
+                               and (rec.exclusive or budget().mode == "enforce")
+                               and (rec.cleanup or k in _waiting or release_replay.get(k[0], k[1]) < k[1])),
+                              None) if not _stopping else None
+            stopped = groups.stop(target[2]) if target and (target[1].exclusive or budget().mode == "enforce") else False
+            # SQLite 提交可能等待写锁。完成持久结算后才在调度锁内释放对应占用。
+            settled = {key for key, rec, status, _ in found
+                       if status == groups.DONE and (not rec.exclusive or _settle_process(key, rec.process))}
+            entry_pids: dict[Key, list[int]] = {}
+            for key, rec, status, _ in found:
+                if key in settled or status not in (groups.LIVE, groups.ORPHANED):
+                    continue
+                pid_text, _, _ = rec.process.strip().partition(" ")
+                if pid_text.isdigit():
+                    members = [p.pid for p in table.members.get(int(pid_text), ()) if not p.state.startswith("Z")]
+                    if members:
+                        entry_pids[key] = members
+            with _changed:
+                now_mono = time.monotonic()
+                changed = False
+                retry_delays: list[float] = []
+                next_pids: set[int] = set()
+                next_owners: dict[int, set[Key]] = defaultdict(set)
+                for key, rec, status, _ in found:
+                    # 只结算对应的快照，不用旧发现释放重放后登记的新组。
+                    if _recovered.get(key) is not rec:
+                        continue
+                    if key in settled:
+                        del _recovered[key]
                         changed = True
-            if target and not stopped and _recovered.get(target[0]) is target[1]:
-                target[1].status = groups.UNKNOWN
-                # 身份或权限校验失败时让其他等待清理的组先得到机会。
-                _recovered[target[0]] = _recovered.pop(target[0])
-                changed = True
-            if changed:
-                _changed.notify_all()
+                        continue
+                    if status == groups.DONE:
+                        rec.probe_failures += 1
+                        if rec.probe_failures > len(RECOVERY_CONFIRM_DELAYS):
+                            rec.parked = True
+                            new_status = SETTLE_FAILED
+                            _logger.warning("RUN-%s 步骤 %s 旧部署进程组已退出但结算持续失败，已停查待核实", *key)
+                        else:
+                            new_status = SETTLING
+                            retry_delays.append(RECOVERY_CONFIRM_DELAYS[rec.probe_failures - 1])
+                        if rec.status != new_status:
+                            rec.status = new_status
+                            changed = True
+                        continue
+                    if status not in (groups.LIVE, groups.ORPHANED) or key not in entry_pids:
+                        rec.probe_failures += 1
+                        if rec.probe_failures > len(RECOVERY_CONFIRM_DELAYS):
+                            rec.parked = True
+                            new_status = PROBE_FAILED
+                            _logger.warning("RUN-%s 步骤 %s 持续无法确认旧部署进程组，已停止周期复查并保留待核实状态", *key)
+                        else:
+                            new_status = groups.UNKNOWN
+                            retry_delays.append(RECOVERY_CONFIRM_DELAYS[rec.probe_failures - 1])
+                        if rec.status != new_status:
+                            rec.status = new_status
+                            changed = True
+                        continue
+                    # 存活复查成功仅清零进程查询失败计数，绝不清零独立的监听失败计数。
+                    rec.probe_failures = 0
+                    stop_failed = bool(target and target[0] == key and target[1] is rec and not stopped)
+                    if stop_failed:
+                        rec.stop_failures += 1
+                        if rec.stop_failures > len(RECOVERY_CONFIRM_DELAYS):
+                            rec.stop_exhausted = True
+                            rec.stop_retry_at = 0.0
+                            new_status = STOP_FAILED
+                            _logger.warning("RUN-%s 步骤 %s 清理旧部署进程组持续失败，停止重试并等待进程退出或人工处理", *key)
+                        else:
+                            stop_delay = RECOVERY_CONFIRM_DELAYS[rec.stop_failures - 1]
+                            rec.stop_retry_at = now_mono + stop_delay
+                            retry_delays.append(stop_delay)
+                            new_status = groups.UNKNOWN
+                            # 身份或权限校验失败时让其他等待清理的组先得到机会。
+                            _recovered[key] = _recovered.pop(key)
+                    else:
+                        if rec.stop_exhausted:
+                            new_status = STOP_FAILED
+                        elif rec.stop_failures > 0 and rec.stop_retry_at > now_mono:
+                            new_status = groups.UNKNOWN
+                        else:
+                            new_status = status
+                        if rec.stop_retry_at > now_mono:
+                            retry_delays.append(rec.stop_retry_at - now_mono)
+                    live_pids = set(entry_pids[key])
+                    if esrch_by_key.get(key, set()) & live_pids:
+                        # 挂载报 ESRCH 但复查仍存活，按独立监听失败累计并退避。
+                        status_changed, watch_delay = _record_watch_failure_locked(key, rec, now_mono)
+                        if rec.parked:
+                            changed = changed or status_changed
+                            continue
+                        if watch_delay is not None:
+                            retry_delays.append(watch_delay)
+                    elif not pw.enabled:
+                        if rec.watch_retry_at > now_mono:
+                            retry_delays.append(rec.watch_retry_at - now_mono)
+                        else:
+                            status_changed, watch_delay = _record_watch_failure_locked(key, rec, now_mono)
+                            if rec.parked:
+                                changed = changed or status_changed
+                                continue
+                            if watch_delay is not None:
+                                retry_delays.append(watch_delay)
+                    elif rec.watch_retry_at > now_mono:
+                        retry_delays.append(rec.watch_retry_at - now_mono)
+                    else:
+                        for pid in entry_pids[key]:
+                            next_pids.add(pid)
+                            next_owners[pid].add(key)
+                    if rec.status != new_status:
+                        rec.status = new_status
+                        changed = True
+                if changed:
+                    _changed.notify_all()
+                if _stopping or not _recovered:
+                    use_proc_wait = False
+                    watch_pids = set()
+                    pid_owners = {}
+                    wait_timeout = None
+                elif _recovery_gen != seen_gen:
+                    # 核对期间出现新的等待、清理或唤醒请求，立即重跑一轮不进入等待。
+                    use_proc_wait = False
+                    watch_pids = set()
+                    pid_owners = {}
+                    wait_timeout = None
+                    _next_probe = 0.0
+                elif retry_delays:
+                    delay = min(retry_delays)
+                    if next_pids and pw.enabled:
+                        use_proc_wait = True
+                        watch_pids = next_pids
+                        pid_owners = dict(next_owners)
+                        wait_timeout = delay + 0.002
+                    else:
+                        use_proc_wait = False
+                        watch_pids = set()
+                        pid_owners = {}
+                        wait_timeout = None
+                        _next_probe = now_mono + delay
+                elif next_pids and pw.enabled:
+                    use_proc_wait = True
+                    watch_pids = next_pids
+                    pid_owners = dict(next_owners)
+                    wait_timeout = None
+                else:
+                    use_proc_wait = False
+                    watch_pids = set()
+                    pid_owners = {}
+                    wait_timeout = None
+                    _next_probe = 0.0
+    finally:
+        with _changed:
+            if _proc_watcher is pw:
+                _proc_watcher = None
+            _watcher = None
+        pw.close()
 
 
 def _start_watcher() -> None:
@@ -159,12 +435,19 @@ def recover() -> set[Key]:
             exclusive = _held(entry)
             if exclusive or (running and enforcing):
                 found[(run.n, step.i)] = _Recovered(step.process, exclusive, cleanup=not running)
+    pw = None
     with _changed:
         for key, rec in found.items():
             if key not in _active:
                 _recovered.setdefault(key, rec)
-        _start_watcher()
-        _changed.notify_all()
+        if _recovered:
+            _rearm_recovered_locked()
+            _start_watcher()
+            pw = _wake_watcher_locked()
+        else:
+            _changed.notify_all()
+    if pw is not None:
+        pw.wake()
     return set(found)
 
 
@@ -173,11 +456,15 @@ def set_stopping(value: bool):
     with _changed:
         _stopping = value
         watcher = _watcher if value else None
+        pw = _proc_watcher
         if value:
             _recovered.clear()
         else:
             _next_probe = 0.0
+            _stopped_runs.clear()
         _changed.notify_all()
+    if pw is not None:
+        pw.wake()
     if watcher is not None:
         watcher.join()
 
@@ -189,13 +476,21 @@ def exclusive(n: int, i: int) -> bool:
 
 def protected(n: int, i: int, *, cleanup: bool = False) -> bool:
     key = n, i
-    # 取消事务可能持有数据库写锁，按当前对象登记清理请求。
-    rec = _recovered.get(key)
-    if rec and (rec.exclusive or budget().mode == "enforce"):
-        if cleanup:
-            rec.cleanup = True
-        return True
-    return key in _exclusive
+    pw = None
+    with _changed:
+        rec = _recovered.get(key)
+        if rec and (rec.exclusive or budget().mode == "enforce"):
+            if cleanup:
+                rec.cleanup = True
+                _rearm_recovered_locked({key})
+                _start_watcher()
+                pw = _wake_watcher_locked()
+            ok = True
+        else:
+            ok = key in _exclusive
+    if pw is not None:
+        pw.wake()
+    return ok
 
 
 def drain(n: int, i: int, pid: int, mark: str) -> None:
@@ -207,16 +502,28 @@ def drain(n: int, i: int, pid: int, mark: str) -> None:
         if not _stopping:
             _recovered[key] = hold
             _start_watcher()
+            if pw := _wake_watcher_locked():
+                pw.wake()
             _changed.wait_for(lambda: _stopping or _recovered.get(key) is not hold)
         if _stopping:
             raise _Stopping
 
 
 def wake(project: str | None = None):
+    global _wake_gen
     if project is not None and not resource_budget.participates(project):
         return
     with _changed:
-        _changed.notify_all()
+        _wake_gen += 1
+        if _recovered:
+            _rearm_recovered_locked()
+            _start_watcher()
+            pw = _wake_watcher_locked()
+        else:
+            pw = _proc_watcher
+            _changed.notify_all()
+    if pw is not None:
+        pw.wake()
 
 
 def _reason(req: Request, cfg: Budget, sample: Sample, at: int) -> str:
@@ -290,21 +597,41 @@ def _request(n: int, i: int, recovered: _Recovered | None) -> Request | None:
                        replay, inherited)
 
 
-def _recheck(reason: str, sample: Sample) -> str:
+def _needs_host_recheck(reason: str, sample: Sample, capacity_tightened: bool = False) -> bool:
+    """仅实际因主机资源压力、Docker 不可用或采样非正常收紧容量阻断时按全局采样周期复查；正常容量已满、普通排队与排他只靠事件唤醒。"""
+    if not reason:
+        return False
+    if capacity_tightened:
+        return True
+    return reason == sample.pressure or reason in _HOST_RECHECK_REASONS
+
+
+def _host_recheck_delay() -> float:
+    remaining = sampler._next - time.monotonic()
+    return max(0.05, remaining) if remaining > 0 else float(INTERVAL)
+
+
+def _recheck(reason: str, sample: Sample, capacity_tightened: bool = False) -> str:
     if reason == sample.pressure:
         return f"连续两次低压，每 {INTERVAL} 秒复查"
-    if reason == "Docker 不可用":
+    if reason in ("Docker 不可用", "Docker 状态不明"):
         return f"Docker 恢复，每 {INTERVAL} 秒复查"
-    return f"释放或配置变化，最长 {INTERVAL} 秒"
+    if capacity_tightened:
+        return f"采样恢复后放行，每 {INTERVAL} 秒复查"
+    return "槽位释放、取消或配置变化时唤醒"
 
 
 def _acquire(req: Request, replay_checked: bool) -> dict | None:
     global _turn
     last = req.previous_reason
     last_recheck = ""
+    seen_wake_gen = _wake_gen
+    rechecking_host = False
     while True:
         cfg = budget()
-        sample = Sample() if cfg.mode == "off" else sampler.sample(background=cfg.mode == "shadow" or req.lane == "light")
+        background = (cfg.mode == "shadow" or req.lane == "light") and not rechecking_host
+        sample = Sample() if cfg.mode == "off" else sampler.sample(background=background)
+        pw_to_wake = None
         with _changed:
             # 采样期间可能已取消或切换模式。不持有平台写锁等槽，也不持有调度锁探测主机。
             if _stopping:
@@ -314,7 +641,9 @@ def _acquire(req: Request, replay_checked: bool) -> dict | None:
             at = now()
             if req.replay and not replay_checked and (req.inherited or cfg.mode == "enforce"):
                 _recovered.setdefault(req.key, _Recovered(req.replay, req.inherited))
+                _rearm_recovered_locked({req.key})
                 _start_watcher()
+                pw_to_wake = _wake_watcher_locked()
                 replay_checked = True
             own = _recovered.get(req.key)
             if own and not own.exclusive and cfg.mode != "enforce":
@@ -334,19 +663,27 @@ def _acquire(req: Request, replay_checked: bool) -> dict | None:
             else:
                 reason = "" if cfg.mode == "off" else _reason(req, cfg, sample, at)
                 wait = bool(reason and cfg.mode == "enforce")
-            used = {k for k, x in _active.items() if x.lane == req.lane}
+            active_used = {k for k, x in _active.items() if x.lane == req.lane}
+            used = set(active_used)
             if req.lane == "heavy":
                 used.update(k for k in _recovered if k != req.key)
+            configured = getattr(cfg, req.lane)
+            capacity_tightened = (
+                cfg.mode == "enforce"
+                and sample.pressure != "正常"
+                and len(active_used) < configured
+                and reason in ("重型槽已满", "轻型槽已满")
+            )
             hold = req.inherited or (not wait and req.kind == "deploy" and cfg.mode == "enforce")
-            recheck = _recheck(reason, sample) if reason else "已放行"
+            recheck = _recheck(reason, sample, capacity_tightened) if reason else "已放行"
             if reason == "部署排他" and cfg.mode != "off" and recovery is None:
                 recovery = next(iter(_recovered.values()), None)
             if probed := own or recovery:
-                recheck = f"{probed.status}（每 {RECOVERY_INTERVAL:g} 秒复查）"
+                recheck = _recovered_recheck(probed)
             decision = {"mode": cfg.mode, "category": req.kind, "state": "waiting" if wait else "admitted",
                         "since": req.since, "wait_ms": max(0, at - req.since), "reason": reason or last or "可运行",
                         "recheck": recheck, "before": asdict(sample), "exclusive": hold,
-                        "capacity": getattr(cfg, req.lane), "used": len(used)}
+                        "capacity": configured, "used": len(used)}
             if not wait:
                 _waiting.pop(req.key)
                 _active[req.key] = req
@@ -361,16 +698,40 @@ def _acquire(req: Request, replay_checked: bool) -> dict | None:
                     _turns[req.lane][req.project] = _turn
                 _changed.notify_all()
                 return decision if cfg.mode != "off" or last or hold else {}
+            if pw_to_wake is not None:
+                pw_to_wake.wake()
+                pw_to_wake = None
+            host_recheck = cfg.mode == "enforce" and _needs_host_recheck(reason, sample, capacity_tightened)
             if reason == last and recheck == last_recheck:
-                with read() as s:
-                    if s.get(Run, req.key[0]).status != "运行中":
-                        return None
-                _changed.wait(INTERVAL)
-                continue
+                need_status_check = _wake_gen != seen_wake_gen or req.key[0] in _stopped_runs
+                seen_wake_gen = _wake_gen
+                if not need_status_check:
+                    # 仅 enforce 下因主机压力、Docker 不可用或采样收紧容量阻断时对齐全局采样周期；正常容量已满与排他只等事件唤醒。
+                    rechecking_host = host_recheck
+                    timeout = _host_recheck_delay() if host_recheck else None
+                    _changed.wait(timeout)
+                    continue
+        if pw_to_wake is not None:
+            pw_to_wake.wake()
+        if reason == last and recheck == last_recheck:
+            # 收到外部唤醒或停机标记后在调度锁外复核 Run 状态，避免锁嵌套。
+            with read() as s:
+                if s.get(Run, req.key[0]).status != "运行中":
+                    return None
+            with _changed:
+                if _stopping:
+                    raise _Stopping
+                if _wake_gen == seen_wake_gen:
+                    rechecking_host = host_recheck
+                    timeout = _host_recheck_delay() if host_recheck else None
+                    _changed.wait(timeout)
+            continue
         # 等待记录写入不能占住调度锁。写完重新判定，避免错过释放或取消唤醒。
         if not _pending(req, decision):
             return None
         last, last_recheck = reason, recheck
+        seen_wake_gen = _wake_gen
+        rechecking_host = False
 
 
 @contextmanager
@@ -385,6 +746,7 @@ def slot(n: int, i: int):
         yield {}
         return
     key = n, i
+    pw = None
     with _changed:
         _changed.wait_for(lambda: _stopping or (key not in _waiting and key not in _active))
         if _stopping:
@@ -393,6 +755,14 @@ def slot(n: int, i: int):
         req = _request(n, i, rec)
         if req:
             _waiting[key] = req
+            # 同步骤重放或同发布前置步骤重放出现等待时，立即唤醒旧组监听执行清理。
+            affected = {k for k in _recovered if k == key or (req.release and k[0] == key[0] and key[1] < k[1])}
+            if affected:
+                _rearm_recovered_locked(affected)
+                _start_watcher()
+                pw = _wake_watcher_locked()
+    if pw is not None:
+        pw.wake()
     if req is None:
         yield None
         return
@@ -419,6 +789,7 @@ def completed(decision: dict):
 
 def stopped(run: Run, steps: list[Step]) -> None:
     """取消或异常终止与等待记录同事务结算，避免终态还显示在排队。"""
+    global _wake_gen
     if not resource_budget.participates(run.project):
         return
     at = run.finished_at
@@ -428,6 +799,12 @@ def stopped(run: Run, steps: list[Step]) -> None:
                for i, d in records.items() if d["state"] == "waiting"}
     if changed:
         root.spec = root.spec | {"admission": records | changed}
+    with _changed:
+        if len(_stopped_runs) >= 256:
+            _stopped_runs.clear()
+        _stopped_runs.add(run.n)
+        _wake_gen += 1
+        _changed.notify_all()
 
 
 def summary(r: Run, steps: list[Step], queue: dict | None = None) -> dict:
@@ -452,7 +829,7 @@ def summary(r: Run, steps: list[Step], queue: dict | None = None) -> dict:
     item = {k: d[k] for k in ("mode", "category", "state", "reason", "wait_ms", "recheck")}
     item["index"] = x.i
     if x.state == "running" and (rec := _recovered.get((r.n, x.i))):
-        item["recheck"] = f"{rec.status}（每 {RECOVERY_INTERVAL:g} 秒复查）"
+        item["recheck"] = _recovered_recheck(rec)
     if item["state"] == "waiting":
         item["wait_ms"] = max(0, (r.finished_at or now()) - d["since"])
         if r.status != "运行中":

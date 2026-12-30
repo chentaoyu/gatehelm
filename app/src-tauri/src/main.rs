@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bootstrap;
+mod event_watch;
 mod inbox;
 mod update;
 mod watch;
@@ -234,7 +235,7 @@ fn bootstrap_cli() -> i32 {
 }
 
 fn show(app: &AppHandle, path: Option<&str>) {
-    app.state::<watch::Wake>().notify();
+    app.state::<watch::Wake>().notify_user();
     let Some(w) = app.get_webview_window("main") else { return };
     if let Some(url) = path.and_then(|p| board_url(&app.state::<Config>().base, p).parse().ok()) {
         let _ = w.navigate(url);

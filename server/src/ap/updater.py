@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -149,9 +150,102 @@ class BadPackage(RuntimeError):
 FROZEN_ERROR = "更新中，暂不接受新操作"
 
 
+_WAIT_TIMEOUT = 900.0
+
+
+def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
+    return a.st_dev == b.st_dev and a.st_ino == b.st_ino
+
+
+def _wait_unfrozen_kqueue(data: Path, deadline: float) -> bool:
+    marker_path = data / "update-active"
+    state_path = data / "update.json"
+    open_flags = getattr(os, "O_EVTONLY", os.O_RDONLY) | getattr(os, "O_CLOEXEC", 0)
+    marker_events = (
+        select.KQ_NOTE_DELETE
+        | select.KQ_NOTE_LINK
+        | select.KQ_NOTE_RENAME
+        | select.KQ_NOTE_REVOKE
+    )
+    state_events = marker_events | select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND
+
+    waited = False
+    kq = None
+    try:
+        while True:
+            fd_marker = -1
+            fd_state = -1
+            try:
+                try:
+                    fd_marker = os.open(marker_path, open_flags)
+                    fd_state = os.open(state_path, open_flags)
+                except FileNotFoundError:
+                    return waited
+
+                if kq is None:
+                    kq = select.kqueue()
+                kq.control(
+                    [
+                        select.kevent(
+                            fd_marker,
+                            filter=select.KQ_FILTER_VNODE,
+                            flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                            fflags=marker_events,
+                        ),
+                        select.kevent(
+                            fd_state,
+                            filter=select.KQ_FILTER_VNODE,
+                            flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                            fflags=state_events,
+                        ),
+                    ],
+                    0,
+                    0,
+                )
+
+                try:
+                    marker_stat = os.stat(marker_path)
+                    state_stat = os.stat(state_path)
+                except FileNotFoundError:
+                    return waited
+
+                if not _same_inode(marker_stat, os.fstat(fd_marker)) or not _same_inode(state_stat, os.fstat(fd_state)):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("等待更新超时，请运行 ap update --status")
+                    continue
+
+                state = _read(data)
+                if state.get("status") == "manual":
+                    raise RuntimeError("更新需要手工恢复，请运行 ap update --status")
+                if not state.get("frozen"):
+                    return waited
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("等待更新超时，请运行 ap update --status")
+
+                waited = True
+                while True:
+                    if kq.control(None, 4, remaining):
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError("等待更新超时，请运行 ap update --status")
+            finally:
+                if fd_state >= 0:
+                    os.close(fd_state)
+                if fd_marker >= 0:
+                    os.close(fd_marker)
+    finally:
+        if kq is not None:
+            kq.close()
+
+
 def wait_unfrozen(data: Path) -> bool:
     """由独立入口和已启动的 CLI 共用。下载时仍可执行命令。"""
-    deadline = time.monotonic() + 900
+    deadline = time.monotonic() + _WAIT_TIMEOUT
+    if hasattr(select, "kqueue"):
+        return _wait_unfrozen_kqueue(data, deadline)
     waited = False
     while (data / "update-active").exists():
         state = _read(data)
