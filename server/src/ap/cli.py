@@ -787,30 +787,30 @@ def close(task: str, risk_left: Annotated[Text, typer.Option(help="剩余风险�
     """关闭任务。缺证据时会被拒绝。"""
     out(call("close", task=task, risk_left=risk_left))
 
-
 @app.command("return")
 def return_(task: str, reason: Annotated[str, typer.Option()]):
     """退回返修。"""
     out(call("send_back", task=task, reason=reason))
-
 
 @app.command()
 def pause(project: str):
     """暂停项目的新派工、合入和部署。再次执行恢复。"""
     out(call("pause", project=project))
 
-
 @app.command()
 def archive(task: str):
     """归档并清理工作目录。"""
     out(call("archive", task=task))
 
+@app.command()
+def cleanup(project: str, task: Many = None, confirm: bool = False):
+    """只读预览回收。执行须指定 --task（可重复）并加 --confirm，验证数据保留至合入满 24 小时。"""
+    out(call("cleanup", project=project, tasks=task, confirm=confirm))
 
 @app.command()
 def ask(task: str, question: str, option: Annotated[list[str], typer.Option()], why: str = "", recommend: str = ""):
     """把问题交给主会话决定。"""
     out(call("ask", task=task, question=question, option=option, why=why, recommend=recommend))
-
 
 @app.command()
 def answer(question: str, answer: str, reason: Annotated[str, typer.Option(help="主会话作出决定的理由")]):

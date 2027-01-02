@@ -13,7 +13,7 @@ import typer
 from sqlalchemy import select
 
 from . import git as g
-from . import handoff, limits, monitor_events, proofs, review_policy
+from . import handoff, limits, monitor_events, proofs, review_policy, worker_space
 from .clients import UPDATE_GUARD
 from .config import DATA, PORT, PROJECTS, Refused, digest, install_mode, scope_matches
 from .core import (
@@ -30,6 +30,7 @@ from .core import (
     trusted_config,
 )
 from .db import Artifact, Dispatch, Event, Project, Run, Task, log, now, read, tx
+from .worker_space import folder
 
 # Worker 能做的事。令牌只对一次派工有效，结束后失效
 COMMON = {"show", "progress", "test", "run_status", "excerpt", "ask"}
@@ -39,10 +40,6 @@ ALLOWED = {"实现": COMMON | {"submit"}, "返修": COMMON | {"submit"}, "审查
 STARTING = "正在启动"
 START_UNKNOWN = "启动结果不明，需要核实"
 PREPARE_FAILED = "没有准备好任务书"
-
-
-def folder(n: int) -> Path:
-    return DATA / "workers" / f"D-{n}"
 
 
 def worker_actor(token: str) -> Actor | None:
@@ -125,7 +122,12 @@ def brief(s, d: Dispatch, t: Task) -> str:
         *([] if d.kind != "审查" or not summary else ["## 交付说明", "", "实现者自述，须核实，不是裁决。", "", fence, summary, fence, ""]),
         *([] if not t.findings else ["之前提出的问题：", *[f"{i}. {f['text']}{'（已处理）' if f.get('resolution') else ''}" for i, f in enumerate(t.findings, 1)], ""]),
         *attachments,
+        "## 验证临时目录", "",
+        f"可再生验证输出只放在 `{folder(d.n) / 'scratch'}`，每次派工软预算 {worker_space.BUDGET_BYTES // 1024**2} MiB。",
+        f"正式验收附件、交付摘要、审查意见和复现脚本等持久文件放在 `{folder(d.n)}` 下，留在 scratch 之外。",
+        "按流比较新旧数据，只保留汇总、差异样本和复现命令。超预算先收缩可再生输出。平台核对预算时不会删除文件或阻止交付。任务合入满 24 小时后，平台才会自动回收 scratch 中可识别的可再生文件。", "",
         "## 平台命令", "", f"只用这个命令，它带有你的身份：`{ap}`",
+        f"- 自查本次派工用量：`{ap} show {t.id}`，查看 scratch 字段。提交或登记审查时也会核对一次。",
         f"- 报告进展：`{ap} note {t.id} '正在…'`",
         f"- 试跑测试：先 `git commit` 再运行 `{ap} test {t.id} --trial --wait`（流水线只测试已提交的 HEAD）。不要自己跑全量测试",
         f"- 看日志片段：`{ap} excerpt A-编号 --grep 关键字`。不要读取截图、录像和完整日志{exception}",
@@ -192,7 +194,7 @@ def _issue_worker(s, actor, t, d, dispatch, quota_waived):
     token = secrets.token_urlsafe(32)
     d.token_hash, d.action = digest(token.encode()), STARTING
     home = folder(d.n)
-    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    worker_space.prepare(d.n)
     (home / "token").touch(mode=0o600)
     (home / "token").write_text(token)
     script = home / "ap"

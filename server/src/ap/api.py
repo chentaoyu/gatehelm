@@ -34,6 +34,7 @@ from . import (  # noqa: F401
     services,
     state_cache,
     state_events,
+    storage_schedule,
     timing,
     topics,
     updater,
@@ -157,7 +158,7 @@ def do(name: str, request: Request, args: dict = Body(default={})):
         result = f(actor, **{k: v for k, v in args.items() if k != "actor"})
         if name == "queue_config":
             state_events.notify_targets(("queue_config",))
-        if actor.kind == "agent":
+        if actor.kind == "agent" and not (name == "cleanup" and result["preview"]):
             target = {"project": result["project"]} if name == "project_add" else args
             coordinator_usage.record(actor.session, client, name, target, at)
         return result
@@ -477,10 +478,12 @@ def serve():
     pipeline.clean_expired()
     monitor.start()
     services.start()
+    storage_schedule.start()
     print(f"{APP_NAME} 已启动：{URL}", flush=True)
     try:
         uvicorn.Server(uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=3)).run([sock])
     finally:
+        storage_schedule.stop()
         log_stream.close_all()
         pod_logs.close_all()
         monitor.stop()

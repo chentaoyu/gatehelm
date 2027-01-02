@@ -97,11 +97,11 @@ def resolve_project(s: Session, name: str, args: dict) -> str | None:
 
 
 # 这些命令在业务写事务内核对并续租，拒绝时一并回滚续租。
-ADMIN_WRITES = {"project_config_save", "trust", "task_add", "task_edit", "task_cancel", "restore", "task_amend",
+ADMIN_WRITES = {"cleanup", "project_config_save", "trust", "task_add", "task_edit", "task_cancel", "restore", "task_amend",
                 "topic_add", "topic_edit", "topic_plan_check", "topic_exit_check", "topic_recheck"}
 
 
-def check_writer(s: Session, actor: Actor, project: str) -> None:
+def check_writer(s: Session, actor: Actor, project: str, *, renew: bool = True) -> None:
     if actor.kind != "agent":
         raise Refused("Worker 不能执行这个操作")
     t = now()
@@ -113,6 +113,8 @@ def check_writer(s: Session, actor: Actor, project: str) -> None:
             f"项目 {project} 主控租约由 {row.actor}（{row.session_id[:16]}）持有，当前会话只读",
             next=f"接管主控：ap claim {project} --takeover",
         )
+    if not renew:
+        return
     row.last_seen_at = t
     row.expires_at = max(row.expires_at, t + DEFAULT_TTL * 1000)
     expires_at = row.expires_at

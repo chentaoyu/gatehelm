@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session
 from . import deploy as dp
 from . import git as g
 from . import pipeline as pl
-from . import precheck, queue_limits
+from . import precheck, queue_limits, storage_schedule
 from . import verification_scope as vs
 from .config import DATA, Refused, in_window
 from .core import CLOSED, Actor, command, config_hash, get, number, require_active, require_manager, trusted_config
@@ -266,6 +266,7 @@ def _land(s: Session, item: Integration, branch: str, inside: list[Task], actor:
     item.status, item.merged_at, item.updated_at, item.error = "已合入", now(), now(), _notes(item, _todo(item))
     for t in inside:
         t.delivery = {**t.delivery, "merged": True}
+    storage_schedule.enqueue(s, item, inside)
     note = f"，{_notes(item)}" if _notes(item) else ""
     if actor:
         log(s, item.project, f"INT-{item.n}（{item.topic}）已 fast-forward 合入原仓库 {branch} → {item.commit[:7]}{note}",

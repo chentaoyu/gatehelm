@@ -9,7 +9,7 @@ from pydantic import validate_call
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import config, limits, outcome
+from . import config, limits, outcome, worker_space
 from . import git as g
 from . import proofs as evidence
 from . import review_policy as policy
@@ -405,8 +405,8 @@ def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_
     if missing:
         refuse(pid, task, "交付", [*missing, *scan.additions], admission.hint(actor, task) if scan.additions else None)
     high = g.changed(wt, base, *cfg["risk_high"]) if cfg.get("risk_high") else set()
-    with (evidence.prepare(t, commit, proofs) as (records, stage), hold_writes(),
-          evidence.rollback_on_error() as undo, tx() as s):
+    space = worker_space.receipt(actor)
+    with evidence.prepare(t, commit, proofs) as (records, stage), hold_writes(), evidence.rollback_on_error() as undo, tx() as s:
         t = get(s, Task, task, "任务")
         if t.status != "running":
             raise Refused(f"任务是“{LABEL[t.status]}”，不能交付")
@@ -431,17 +431,17 @@ def submit(actor: Actor, task: str, summary: str, tokens: int | None = None, no_
             t.risk = "high"
             log(s, pid, f"改动了高风险文件，风险等级自动调为高：{sorted(high)[0]}", task=task)
         move(s, t, "review", actor, f"交付提交 {commit[:7]}，改动 {len(files)} 个文件")
-        return {"task": task, "commit": commit[:7], "files": len(files), "risk": t.risk, "tests": tests[:8], **admitted,
+        return {"task": task, "commit": commit[:7], "files": len(files), "risk": t.risk, "tests": tests[:8], **admitted, **space,
                 **({"experiment": exp} if exp else {}), "next": f"派独立审查：ap dispatch {task} --review --agent …", **receipt}
 
 
 @command
 def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: str = "", family: str = "", model: str = "未提供",
-           note: str = "", finding: list[str] = [], resolved: list[int] = [], exempt: str | None = None,
-           tokens: int | None = None, no_tokens: str | None = None, suggestions: list[str] = [],
-           blocker_key: str | None = None, experiment: dict | None = None) -> dict:
+           note: str = "", finding: list[str] = [], resolved: list[int] = [], exempt: str | None = None, tokens: int | None = None,
+           no_tokens: str | None = None, suggestions: list[str] = [], blocker_key: str | None = None, experiment: dict | None = None) -> dict:
     """登记审查。通过时同时锁定当前测试代码，之后测试再改动，查验失效。"""
     limits.check(("--note", note, limits.REVIEW_NOTE), *((f"第 {i} 条 --finding", f, limits.FINDING) for i, f in enumerate(finding, 1)))
+    space = worker_space.receipt(actor)
     with tx(bounded=True) as s:
         t = get(s, Task, task, "任务")
         if t.status not in ("review", "accept"):
@@ -499,14 +499,14 @@ def review(actor: Actor, task: str, verdict: Literal["pass", "changes"], tool: s
                 last.outcome = "需返修"
             t.test_review, t.verified, t.criteria = None, None, [{"text": c["text"], "state": "pending"} for c in t.criteria]
             move(s, t, "ready", actor, f"审查要求返修：{'；'.join(opened)[:300]}")
-            return {"task": task, "status": LABEL["ready"], "next": f"ap dispatch {task} --tool …", **rec()}
+            return {"task": task, "status": LABEL["ready"], "next": f"ap dispatch {task} --tool …", **rec(), **space}
         if opened:
             raise Refused("还有阻断问题没处理", opened, next="用 --resolved 序号 标明已处理的问题")
         if last:
             last.outcome = "通过"
         t.test_review = {"by": by, "hash": current_tests(s, t), "commit": t.delivery["commit"], **({"dispatch": mine.n} if rule else {})}
         move(s, t, "accept", actor, f"审查通过（{by}），测试代码已锁定{f'，{rule}' if rule else ''}")
-        return {"task": task, "status": LABEL["accept"], "next": f"ap test {task} --wait", **rec()}
+        return {"task": task, "status": LABEL["accept"], "next": f"ap test {task} --wait", **rec(), **space}
 
 
 @command
@@ -706,7 +706,7 @@ def show(actor: Actor, task: str, rework_threshold: int = 2) -> dict:
                 "commit": t.delivery["commit"][:7] if t.delivery else None, "last_run": f"RUN-{r.n} {r.status}" if r else None,
                 "open_findings": [f["text"] for f in t.findings if f["blocking"] and not f.get("resolution")],
                 "missing_for_close": missing_for_close(s, t)[:8] if t.status == "accept" else None,
-                **handoff.show_fields(t), **rework.show_fields(s, t, rework_threshold), "url": f"{URL}/#/task/{t.id}"}
+                **worker_space.receipt(actor), **handoff.show_fields(t), **rework.show_fields(s, t, rework_threshold), "url": f"{URL}/#/task/{t.id}"}
 
 
 @command
